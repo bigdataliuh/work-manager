@@ -139,12 +139,14 @@ export function getHierarchyRank(user) {
   if (!user) return 99;
   const title = String(user.jobTitle ?? user.job_title ?? "").trim();
   const isTopExec = Boolean(user.role === "admin" && isSuperAdmin(user) && !user.departmentId);
-  if (title.includes("董事长")) return 10;
-  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 15;
+  const isAssistantLike = /助理|秘书|实习/.test(title);
+  if (!isAssistantLike && title.includes("董事长")) return 10;
+  if (!isAssistantLike && (title === "总经理" || (title.includes("总经理") && !title.includes("副")))) return 15;
   if (isTopExec) return 18;
-  if (title.includes("副总经理") || title.includes("财务总监")) return 20;
+  if (!isAssistantLike && (title.includes("副总经理") || title.includes("财务总监"))) return 20;
   if (
     isDepartmentManager(user) &&
+    !isAssistantLike &&
     (
       title.includes("市场总监") ||
       title.includes("部长") ||
@@ -310,10 +312,12 @@ function sessionExpiresAt() {
 
 export function getSessionCookieOptions() {
   const maxAge = SESSION_TTL_DAYS * 24 * 60 * 60 * 1000;
+  const secure = process.env.COOKIE_SECURE === "true" ||
+    (process.env.NODE_ENV === "production" && process.env.COOKIE_SECURE !== "false");
   return {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.COOKIE_SECURE === "true",
+    secure,
     path: "/",
     maxAge
   };
@@ -520,9 +524,13 @@ export function readSessionCookie(request) {
   for (const pair of pairs) {
     const index = pair.indexOf("=");
     if (index < 0) continue;
-    const key = decodeURIComponent(pair.slice(0, index));
-    if (key === SESSION_COOKIE) {
-      return decodeURIComponent(pair.slice(index + 1));
+    try {
+      const key = decodeURIComponent(pair.slice(0, index));
+      if (key === SESSION_COOKIE) {
+        return decodeURIComponent(pair.slice(index + 1));
+      }
+    } catch {
+      // Ignore malformed percent-encoding in unrelated cookies
     }
   }
   return "";
@@ -638,7 +646,7 @@ export async function createUser({
   if (ROOT_STEALTH_ALIAS && username === ROOT_STEALTH_ALIAS && username !== SUPER_ADMIN_USERNAME) {
     throw Object.assign(new Error("Username already exists."), { code: "USERNAME_EXISTS" });
   }
-  validatePassword(password, { minLength: allowShortInitialPassword ? 4 : 8 });
+  validatePassword(password, { minLength: allowShortInitialPassword ? 6 : 8 });
 
   const normalizedRole = role === "admin" ? "admin" : "user";
   const normalizedSuper = normalizedRole === "admin" && Boolean(superAdminFlag);
@@ -659,6 +667,9 @@ export async function createUser({
   } catch (error) {
     if (error?.code === "ER_DUP_ENTRY") {
       throw Object.assign(new Error("Username already exists."), { code: "USERNAME_EXISTS" });
+    }
+    if (error?.code === "ER_NO_REFERENCED_ROW_2") {
+      throw Object.assign(new Error("指定的部门不存在"), { code: "INVALID_DEPARTMENT" });
     }
     throw error;
   }
@@ -690,10 +701,18 @@ export async function updateUser(userId, { displayName, role, adminLevel, isSupe
     );
     if (!nextActive) {
       await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
+      // Disable offboarded user's DingTalk webhooks so terminated accounts never continue receiving pushed summaries
+      await connection.query(
+        "UPDATE dingtalk_webhooks SET is_enabled = 0 WHERE created_by_user_id = ? OR (scope_type = 'personal' AND scope_id = ?)",
+        [userId, userId]
+      ).catch(() => {});
     }
     await connection.commit();
   } catch (error) {
     await connection.rollback();
+    if (error?.code === "ER_NO_REFERENCED_ROW_2") {
+      throw Object.assign(new Error("指定的部门不存在"), { code: "INVALID_DEPARTMENT" });
+    }
     throw error;
   } finally {
     connection.release();
@@ -709,6 +728,30 @@ export async function deleteUser(userId) {
   }
 
   const pool = getDbPool();
+  // Guard against destructive ON DELETE CASCADE on shared projects and org-level DingTalk webhooks
+  const [ownedProjects] = await pool.query(
+    "SELECT id, name FROM projects WHERE owner_user_id = ? LIMIT 3",
+    [userId]
+  ).catch(() => [[]]);
+  if (ownedProjects.length) {
+    const names = ownedProjects.map((p) => p.name).join("、");
+    throw Object.assign(
+      new Error(`该账号名下仍有跨部门项目组（${names}），为防止级联清空项目数据，请先停用账号或先移交/清理项目后再删除`),
+      { code: "USER_HAS_DEPENDENCIES" }
+    );
+  }
+  const [orgWebhooks] = await pool.query(
+    "SELECT id, name FROM dingtalk_webhooks WHERE created_by_user_id = ? AND scope_type <> 'personal' LIMIT 3",
+    [userId]
+  ).catch(() => [[]]);
+  if (orgWebhooks.length) {
+    const names = orgWebhooks.map((w) => w.name).join("、");
+    throw Object.assign(
+      new Error(`该账号创建了团队/项目级钉钉机器人（${names}），为避免误删群推送，请先停用账号或由管理员重建机器人后再删除`),
+      { code: "USER_HAS_DEPENDENCIES" }
+    );
+  }
+
   await pool.query("DELETE FROM users WHERE id = ?", [userId]);
   return target;
 }
@@ -726,12 +769,19 @@ export async function changeOwnPassword(userId, currentPassword, newPassword, ke
   }
 
   const passwordHash = await hashPassword(newPassword);
+  const newSessionToken = keepSessionToken ? crypto.randomBytes(32).toString("hex") : null;
   const connection = await pool.getConnection();
   try {
     await connection.beginTransaction();
     await connection.query("UPDATE users SET password_hash = ?, must_change_password = 0 WHERE id = ?", [passwordHash, userId]);
-    // Sign out every other device.
-    await connection.query("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?", [userId, hashSessionToken(keepSessionToken || "")]);
+    // Rotate session token and revoke all other devices
+    await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
+    if (newSessionToken) {
+      await connection.query(
+        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
+        [hashSessionToken(newSessionToken), userId, sessionExpiresAt()]
+      );
+    }
     await connection.commit();
   } catch (error) {
     await connection.rollback();
@@ -739,10 +789,11 @@ export async function changeOwnPassword(userId, currentPassword, newPassword, ke
   } finally {
     connection.release();
   }
+  return { newSessionToken };
 }
 
 export async function resetUserPassword(userId, password, { mustChangePassword = true } = {}) {
-  validatePassword(password, { minLength: 4 });
+  validatePassword(password, { minLength: 8 });
 
   const target = await getUserById(userId);
   if (!target) {

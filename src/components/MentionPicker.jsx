@@ -29,6 +29,7 @@ export function MentionPicker({
   const [query, setQuery] = useState("");
   const [deptFilter, setDeptFilter] = useState("all");
   const [recentIds, setRecentIds] = useState(() => loadRecentMentionIds());
+  const [activeSearchIdx, setActiveSearchIdx] = useState(0);
 
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
@@ -38,6 +39,15 @@ export function MentionPicker({
     () => (Array.isArray(users) ? users.filter((u) => u && (u.displayName || u.username)) : []),
     [users]
   );
+
+  const duplicateNames = useMemo(() => {
+    const counts = new Map();
+    for (const u of validUsers) {
+      const name = String(u?.displayName || "").trim();
+      if (name) counts.set(name, (counts.get(name) || 0) + 1);
+    }
+    return counts;
+  }, [validUsers]);
 
   const selectedIdSet = useMemo(
     () => new Set((mentionedUsers || []).map((u) => u?.id).filter((id) => id !== undefined && id !== null)),
@@ -73,6 +83,7 @@ export function MentionPicker({
 
   const closePopover = useCallback(() => {
     setOpen(false);
+    window.setTimeout(() => triggerRef.current?.focus(), 0);
   }, []);
 
   const popRefs = useMemo(() => [triggerRef, popoverRef], []);
@@ -89,9 +100,14 @@ export function MentionPicker({
     if (!open) return;
     setQuery("");
     setDeptFilter("all");
+    setActiveSearchIdx(0);
     setRecentIds(loadRecentMentionIds());
     window.setTimeout(() => searchRef.current?.focus(), 20);
   }, [open]);
+
+  useEffect(() => {
+    setActiveSearchIdx(0);
+  }, [query]);
 
   if (!validUsers.length) return null;
 
@@ -109,29 +125,46 @@ export function MentionPicker({
   }
 
   function handleSearchKeyDown(event) {
-    if (event.key === "Enter" && query.trim() && searchResults.length > 0) {
+    if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
+    if (!query.trim() || !searchResults.length) return;
+    if (event.key === "ArrowDown") {
       event.preventDefault();
-      handleToggleUser(searchResults[0]);
+      setActiveSearchIdx((i) => (i + 1) % searchResults.length);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveSearchIdx((i) => (i - 1 + searchResults.length) % searchResults.length);
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      handleToggleUser(searchResults[activeSearchIdx] || searchResults[0]);
       setQuery("");
     }
   }
 
-  function renderUserRow(user, showDeptBadge = false) {
+  function renderUserRow(user, showDeptBadge = false, isHighlighted = false) {
     const label = getMentionLabel(user);
     const checked = selectedIdSet.has(user.id);
+    const isDup = user.displayName && (duplicateNames.get(user.displayName) || 0) > 1;
+    const subParts = [user.jobTitle, isDup ? `@${user.username}` : ""].filter(Boolean).join(" · ");
     return (
       <div
         key={user.id}
         role="option"
+        tabIndex={0}
         aria-selected={checked}
-        className={`mention-picker-row ${checked ? "selected" : ""}`}
+        className={`mention-picker-row ${checked ? "selected" : ""} ${isHighlighted ? "active" : ""}`}
         onClick={() => handleToggleUser(user)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleToggleUser(user);
+          }
+        }}
       >
         <Checkbox checked={checked} readOnly />
         <Avatar name={label} seed={user.username || label} size={22} />
         <div className="mention-picker-row-info">
           <span className="mention-picker-row-name">{label}</span>
-          {user.jobTitle ? <span className="mention-picker-row-title">{user.jobTitle}</span> : null}
+          {subParts ? <span className="mention-picker-row-title">{subParts}</span> : null}
         </div>
         {showDeptBadge && user.departmentName ? (
           <span className="mention-option-dept">{user.departmentName}</span>
@@ -223,6 +256,7 @@ export function MentionPicker({
                   aria-label="按部门筛选"
                   onWheel={(e) => {
                     if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                      e.preventDefault();
                       e.currentTarget.scrollLeft += e.deltaY;
                     }
                   }}
@@ -255,7 +289,7 @@ export function MentionPicker({
               <div className="mention-picker-list" role="listbox" aria-multiselectable="true">
                 {query.trim() ? (
                   searchResults.length > 0 ? (
-                    searchResults.map((u) => renderUserRow(u, true))
+                    searchResults.map((u, idx) => renderUserRow(u, true, idx === activeSearchIdx))
                   ) : (
                     <div className="mention-picker-empty">未找到匹配「{query.trim()}」的同事</div>
                   )

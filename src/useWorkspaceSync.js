@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { defaultData, loadWorkspaceCache, normalizeData, sameContent, saveWorkspaceCache } from "./data.js";
-import { loadWorkspaceMeta, loadWorkspaceState, saveWorkspaceState, saveWorkspaceStateOnExit } from "./sync.js";
+import { getUtf8ByteLength, loadWorkspaceMeta, loadWorkspaceState, saveWorkspaceState, saveWorkspaceStateOnExit } from "./sync.js";
 
 const PUSH_DEBOUNCE_MS = 1200;
 const CACHE_DEBOUNCE_MS = 400;
@@ -111,21 +111,39 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     }
 
     const key = meta.key;
+    const savedUserId = meta.userId;
+    const savedWorkspaceId = meta.workspaceId;
     const seq = meta.editSeq;
     const snapshot = dataRef.current;
     meta.pushing = true;
     setStatus("syncing");
 
     try {
-      const result = await saveWorkspaceState(meta.workspaceId, snapshot, meta.baseRevision);
+      const result = await saveWorkspaceState(savedWorkspaceId, snapshot, meta.baseRevision);
       retryCountRef.current = 0;
       window.clearTimeout(retryTimerRef.current);
-      if (metaRef.current.key !== key) return;
-      meta.baseRevision = result.revision;
-      if (result.merged && result.state && meta.editSeq === seq) {
-        applyRemote(result.state, result.revision);
-        callbacksRef.current.onNotice?.("已自动合并协作同事的最新修改");
+      if (metaRef.current.key !== key) {
+        // Workspace switched mid-flight: still mark the previous workspace's cache clean so it isn't stuck dirty
+        saveWorkspaceCache(savedUserId, savedWorkspaceId, {
+          data: result.merged && result.state ? normalizeData(result.state) : snapshot,
+          baseRevision: result.revision,
+          dirty: false
+        });
+        return;
+      }
+      if (result.merged && result.state) {
+        if (meta.editSeq === seq) {
+          applyRemote(result.state, result.revision);
+          callbacksRef.current.onNotice?.("已自动合并协作同事的最新修改");
+        } else {
+          // CRITICAL (BIZ-01): User kept editing while a 3-way merge was in flight.
+          // Do NOT advance baseRevision without adopting result.state — keep prior baseRevision and
+          // immediately schedule another push so the server cleanly 3-way merges against the new head!
+          meta.pushAgain = true;
+          writeCacheNow();
+        }
       } else {
+        meta.baseRevision = result.revision;
         if (meta.editSeq === seq) meta.dirty = false;
         writeCacheNow();
       }
@@ -145,7 +163,9 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
           ? `数据校验失败：${error.message}`
           : error?.status === 401
             ? "登录已过期，请重新登录"
-            : "网络或服务异常，修改已保存在本机，稍后自动重试";
+            : error?.status >= 500
+              ? "服务器暂时开小差，修改已保存在本机，稍后自动重试"
+              : "网络异常，修改已保存在本机，稍后自动重试";
       setErrorMessage(message);
       setStatus("error");
       if (error?.status !== 401) scheduleRetry(() => push());
@@ -164,26 +184,39 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     const meta = metaRef.current;
     try {
       const remote = await loadWorkspaceState(meta.workspaceId);
-      if (metaRef.current.key !== key) return false;
+      if (metaRef.current.key !== key) return { ok: false, status: 0 };
       retryCountRef.current = 0;
       reconcile(remote);
       setErrorMessage("");
-      return true;
+      return { ok: true, status: 200 };
     } catch (error) {
-      if (metaRef.current.key !== key) return false;
+      if (metaRef.current.key !== key) return { ok: false, status: 0 };
       console.error(error);
-      setErrorMessage(error?.status === 401 ? "登录已过期，请重新登录" : "无法连接服务器，正在使用本机缓存，稍后自动重试");
+      const msg = error?.status === 401
+        ? "登录已过期，请重新登录"
+        : error?.status >= 500
+          ? "服务器暂时不可用，正在使用本机缓存，稍后自动重试"
+          : "无法连接服务器，正在使用本机缓存，稍后自动重试";
+      setErrorMessage(msg);
       setStatus("error");
-      return false;
+      return { ok: false, status: error?.status || 0 };
     }
   }, [reconcile]);
 
   // 1) Workspace activation: show the local cache immediately, then reconcile with the server.
   useEffect(() => {
     if (!userId || !workspaceId) {
-      metaRef.current = { ...metaRef.current, key: "", userId: null, workspaceId: null };
+      window.clearTimeout(pushTimerRef.current);
+      window.clearTimeout(retryTimerRef.current);
+      window.clearTimeout(cacheTimerRef.current);
+      pushTimerRef.current = null;
+      retryTimerRef.current = null;
+      cacheTimerRef.current = null;
+      retryCountRef.current = 0;
+      metaRef.current = { key: "", userId: null, workspaceId: null, baseRevision: 0, dirty: false, editSeq: 0, pushing: false, pushAgain: false };
       setReadyState(false);
       setConflictState(null);
+      setErrorMessage("");
       setStatus("idle");
       return undefined;
     }
@@ -217,13 +250,13 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     let cancelled = false;
     const attempt = async () => {
       if (cancelled) return;
-      const ok = await fetchAndReconcile(key);
+      const result = await fetchAndReconcile(key);
       if (cancelled || metaRef.current.key !== key) return;
-      if (ok) {
+      if (result.ok) {
         setReadyState(true);
         setInitialLoading(false);
         if (metaRef.current.dirty && !conflictRef.current) push();
-      } else {
+      } else if (result.status !== 401) {
         scheduleRetry(attempt);
       }
     };
@@ -239,7 +272,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     if (!metaRef.current.key) return undefined;
     window.clearTimeout(cacheTimerRef.current);
     cacheTimerRef.current = window.setTimeout(writeCacheNow, CACHE_DEBOUNCE_MS);
-    return undefined;
+    return () => window.clearTimeout(cacheTimerRef.current);
   }, [data, writeCacheNow]);
 
   // 3) Debounced push of local edits.
@@ -268,7 +301,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
         await fetchAndReconcile(key);
         if (!wasDirty && !conflictRef.current) callbacksRef.current.onNotice?.("已同步其他设备上的最新修改");
       } catch (error) {
-        console.error(error);
+        if (error?.status !== 401) console.error(error);
       } finally {
         checking = false;
       }
@@ -276,7 +309,13 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
 
     const timer = window.setInterval(check, POLL_INTERVAL_MS);
     const onVisible = () => {
-      if (!document.hidden) check();
+      if (!document.hidden) {
+        check();
+        // Resume pushing if edits remained pending when tab was backgrounded
+        if (metaRef.current.dirty && !metaRef.current.pushing && !conflictRef.current) {
+          push();
+        }
+      }
     };
     const onOnline = () => {
       check();
@@ -291,27 +330,49 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     };
   }, [ready, fetchAndReconcile, push]);
 
-  // 5) When the page is hidden or closed, persist locally and try one last save.
+  // 5) On tab hide, run normal push() (keeps baseRevision accurate); on pagehide, use keepalive; warn on beforeunload if unsaved & unsafe.
   useEffect(() => {
-    const flush = () => {
+    let lastExitSeq = -1;
+    const onPageHide = () => {
+      const meta = metaRef.current;
+      if (!meta.key) return;
+      writeCacheNow();
+      if (meta.dirty && readyRef.current && !conflictRef.current && !meta.pushing && lastExitSeq !== meta.editSeq) {
+        const sent = saveWorkspaceStateOnExit(meta.workspaceId, dataRef.current, meta.baseRevision);
+        if (sent) {
+          lastExitSeq = meta.editSeq;
+          window.clearTimeout(pushTimerRef.current);
+        }
+      }
+    };
+    const onHidden = () => {
+      if (document.visibilityState !== "hidden") return;
       const meta = metaRef.current;
       if (!meta.key) return;
       writeCacheNow();
       if (meta.dirty && readyRef.current && !conflictRef.current && !meta.pushing) {
         window.clearTimeout(pushTimerRef.current);
-        saveWorkspaceStateOnExit(meta.workspaceId, dataRef.current, meta.baseRevision);
+        push();
       }
     };
-    const onHidden = () => {
-      if (document.visibilityState === "hidden") flush();
+    const onBeforeUnload = (event) => {
+      const meta = metaRef.current;
+      if (!meta.key || !meta.dirty) return;
+      const payloadBytes = getUtf8ByteLength(JSON.stringify({ state: dataRef.current, baseRevision: meta.baseRevision }));
+      if (conflictRef.current || payloadBytes > 60000 || !navigator.onLine) {
+        event.preventDefault();
+        event.returnValue = "";
+      }
     };
-    window.addEventListener("pagehide", flush);
+    window.addEventListener("pagehide", onPageHide);
     document.addEventListener("visibilitychange", onHidden);
+    window.addEventListener("beforeunload", onBeforeUnload);
     return () => {
-      window.removeEventListener("pagehide", flush);
+      window.removeEventListener("pagehide", onPageHide);
       document.removeEventListener("visibilitychange", onHidden);
+      window.removeEventListener("beforeunload", onBeforeUnload);
     };
-  }, [writeCacheNow]);
+  }, [push, writeCacheNow]);
 
   useEffect(() => () => {
     window.clearTimeout(pushTimerRef.current);
@@ -346,37 +407,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     setStatus("ok");
   }, [applyRemote, setConflictState]);
 
-  // Explicit "restore from cloud": discard local edits (after backing them up).
-  const pullLatest = useCallback(async () => {
-    const meta = metaRef.current;
-    const key = meta.key;
-    setStatus("syncing");
-    const remote = await loadWorkspaceState(meta.workspaceId);
-    if (metaRef.current.key !== key) return false;
-    callbacksRef.current.onBackup?.(dataRef.current, "从云端恢复前自动备份");
-    applyRemote(remote.state, remote.revision);
-    setConflictState(null);
-    setStatus("ok");
-    return true;
-  }, [applyRemote, setConflictState]);
-
-  const retry = useCallback(() => {
-    retryCountRef.current = 0;
-    if (!readyRef.current) {
-      const key = metaRef.current.key;
-      fetchAndReconcile(key).then((ok) => {
-        if (ok && metaRef.current.key === key) {
-          setReadyState(true);
-          setInitialLoading(false);
-          push();
-        }
-      });
-      return;
-    }
-    push();
-  }, [fetchAndReconcile, push, setReadyState]);
-
-  // Try to push pending edits now (used before logout). Resolves true when nothing is left unsynced.
+  // Try to push pending edits now (used before logout / workspace switch / external mutations).
   const flushNow = useCallback(async () => {
     window.clearTimeout(pushTimerRef.current);
     writeCacheNow();
@@ -386,6 +417,66 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     await push();
     return !metaRef.current.dirty;
   }, [push, writeCacheNow]);
+
+  // Explicit "restore from cloud" or post-mutation refresh:
+  // When flushFirst is true, safely pushes any unsaved local debounce edits before pulling cloud state.
+  const pullLatest = useCallback(async ({ flushFirst = false } = {}) => {
+    const meta = metaRef.current;
+    const key = meta.key;
+    if (!key || !meta.workspaceId) return false;
+    window.clearTimeout(pushTimerRef.current);
+    if (flushFirst && meta.dirty && readyRef.current && !conflictRef.current) {
+      await flushNow();
+      if (metaRef.current.key !== key) return false;
+      if (metaRef.current.dirty || conflictRef.current) return false;
+    }
+    setStatus("syncing");
+    try {
+      const remote = await loadWorkspaceState(meta.workspaceId);
+      if (metaRef.current.key !== key) return false;
+      if (!flushFirst && metaRef.current.dirty) {
+        callbacksRef.current.onBackup?.(dataRef.current, "从云端恢复前自动备份");
+      }
+      applyRemote(remote.state, remote.revision);
+      setConflictState(null);
+      setErrorMessage("");
+      setStatus("ok");
+      return true;
+    } catch (error) {
+      if (metaRef.current.key !== key) return false;
+      console.error(error);
+      setErrorMessage(error?.message || "拉取云端数据失败，请稍后重试");
+      setStatus("error");
+      return false;
+    }
+  }, [applyRemote, flushNow, setConflictState]);
+
+  // Apply an already-returned server snapshot (e.g. from Time Machine restore) directly without extra round-trip
+  const applyServerSnapshot = useCallback((state, revision) => {
+    const meta = metaRef.current;
+    if (!meta.key || !state) return;
+    window.clearTimeout(pushTimerRef.current);
+    applyRemote(state, Number(revision || 0));
+    setConflictState(null);
+    setErrorMessage("");
+    setStatus("ok");
+  }, [applyRemote, setConflictState]);
+
+  const retry = useCallback(() => {
+    retryCountRef.current = 0;
+    if (!readyRef.current) {
+      const key = metaRef.current.key;
+      fetchAndReconcile(key).then((result) => {
+        if (result.ok && metaRef.current.key === key) {
+          setReadyState(true);
+          setInitialLoading(false);
+          push();
+        }
+      });
+      return;
+    }
+    push();
+  }, [fetchAndReconcile, push, setReadyState]);
 
   return {
     status,
@@ -397,6 +488,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     keepLocal,
     useCloud,
     pullLatest,
+    applyServerSnapshot,
     retry,
     flushNow
   };

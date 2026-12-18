@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 
 import { maskUsernameForActor } from "./auth-repository.js";
+import { clampInt, safeClipUnicode } from "./date-utils.js";
 import { getDbPool } from "./db.js";
 
 const SUPER_ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
@@ -62,7 +63,7 @@ function textHash(parts) {
     .slice(0, 20);
 }
 
-const MENTION_STOP_RE = /[\s@,，。；;:：、()[\]{}<>《》"'“”‘’!?！？]/;
+const MENTION_STOP_RE = /[\s@,，。；;:：、()（）[\]【】「」『』{}<>《》"'“”‘’!?！？/—–·~]/;
 const EMAIL_LOCAL_RE = /[A-Za-z0-9._+-]/;
 const CJK_RE = /[\u4e00-\u9fff]/;
 
@@ -108,13 +109,26 @@ export function buildUserMentionMap(users = []) {
   const chinesePrefixes = [];
   const seenPrefix = new Set();
 
+  // Detect duplicate display names so ambiguous @姓名 never silently routes to the wrong employee
+  const displayNameCounts = new Map();
+  users.forEach((user) => {
+    const displayName = normalizeMentionIdentifier(user.display_name ?? user.displayName ?? "");
+    if (displayName) {
+      displayNameCounts.set(displayName, (displayNameCounts.get(displayName) || 0) + 1);
+    }
+  });
+
   users.forEach((user) => {
     const username = normalizeMentionIdentifier(user.username);
     const displayNameRaw = String(user.display_name ?? user.displayName ?? "").trim();
     const displayName = normalizeMentionIdentifier(displayNameRaw);
-    if (username) exactMap.set(username, user);
-    if (username === SUPER_ADMIN_USERNAME && ROOT_STEALTH_ALIAS) exactMap.set(ROOT_STEALTH_ALIAS, user);
-    if (displayName) {
+    // Avoid exposing stealth root login alias via @admin when ROOT_STEALTH_ALIAS is active
+    if (username === SUPER_ADMIN_USERNAME && ROOT_STEALTH_ALIAS) {
+      exactMap.set(ROOT_STEALTH_ALIAS, user);
+    } else if (username) {
+      exactMap.set(username, user);
+    }
+    if (displayName && displayNameCounts.get(displayName) === 1) {
       exactMap.set(displayName, user);
       if (CJK_RE.test(displayNameRaw) && displayNameRaw.length >= 2 && !seenPrefix.has(displayName)) {
         seenPrefix.add(displayName);
@@ -169,25 +183,45 @@ function normalizePlanMap(task = {}) {
 }
 
 function clip(value, max) {
-  const text = String(value ?? "");
-  return text.length > max ? text.slice(0, max) : text;
+  return safeClipUnicode(value, max);
 }
 
 async function insertNotifications(connection, notifications) {
-  if (!notifications.length) return;
-  const rows = notifications
-    .filter((notification) => notification.sourceKey.length <= 160)
-    .map((notification) => [
-      notification.recipientUserId,
-      notification.actorUserId,
-      notification.workspaceUserId,
-      notification.sourceType,
-      notification.sourceKey,
-      clip(notification.sourceTitle, 255),
-      clip(notification.sourceContent, 10000),
-      clip(notification.sourceMeta, 255)
-    ]);
-  if (!rows.length) return;
+  const valid = (notifications || []).filter((n) => n && n.sourceKey && n.sourceKey.length <= 160);
+  if (!valid.length) return [];
+
+  // Check which (recipient, sourceKey) pairs already exist so callers only dispatch DingTalk for truly new notifications
+  const uniqueKeys = [...new Set(valid.map((n) => n.sourceKey))];
+  const uniqueRecipients = [...new Set(valid.map((n) => Number(n.recipientUserId)))];
+  const [existingRows] = await connection.query(
+    `SELECT recipient_user_id, source_key
+       FROM notifications
+      WHERE recipient_user_id IN (?)
+        AND source_key IN (?)`,
+    [uniqueRecipients, uniqueKeys]
+  );
+  const existingSet = new Set(existingRows.map((r) => `${r.recipient_user_id}::${r.source_key}`));
+  const trulyNew = [];
+  const batchSeen = new Set();
+  for (const n of valid) {
+    const pairKey = `${Number(n.recipientUserId)}::${n.sourceKey}`;
+    if (existingSet.has(pairKey) || batchSeen.has(pairKey)) continue;
+    batchSeen.add(pairKey);
+    trulyNew.push(n);
+  }
+  if (!trulyNew.length) return [];
+
+  const rows = trulyNew.map((notification) => [
+    notification.recipientUserId,
+    notification.actorUserId,
+    notification.workspaceUserId,
+    notification.sourceType,
+    notification.sourceKey,
+    clip(notification.sourceTitle, 255),
+    clip(notification.sourceContent, 10000),
+    clip(notification.sourceMeta, 255)
+  ]);
+
   await connection.query(
     `INSERT INTO notifications
       (recipient_user_id, actor_user_id, workspace_user_id, source_type, source_key, source_title, source_content, source_meta)
@@ -195,6 +229,7 @@ async function insertNotifications(connection, notifications) {
      ON DUPLICATE KEY UPDATE id = id`,
     [rows]
   );
+  return trulyNew;
 }
 
 function collectMentionNotifications(target, users, notification) {
@@ -281,48 +316,94 @@ export async function createMentionNotifications(connection, { actorUserId, work
   const [users] = await connection.query(
     "SELECT id, username, display_name FROM users WHERE is_active = 1"
   );
-  if (!users.length) return;
+  if (!users.length) return [];
 
   const mentionMap = buildUserMentionMap(users);
   const beforeTasks = normalizeTaskMap(beforeState);
+  // Also index previously archived tasks so unarchiving an already-mentioned task does not re-spam existing mentions
+  const beforeArchivedTasks = new Map();
+  for (const t of Array.isArray(beforeState?.archivedTasks) ? beforeState.archivedTasks : []) {
+    if (t?.id) beforeArchivedTasks.set(String(t.id), t);
+  }
   const afterTasks = normalizeTaskMap(afterState);
   const pending = [];
 
   for (const [taskId, task] of afterTasks.entries()) {
     const currentTaskText = taskText(task);
     const currentTaskSignature = taskSignature(task);
-    const previousTask = beforeTasks.get(taskId);
+    const previousTask = beforeTasks.get(taskId) || beforeArchivedTasks.get(taskId);
 
+    const prevTaskMentioned = previousTask ? resolveMentionedUsers(taskText(previousTask), mentionMap) : new Map();
+    const currTaskMentioned = resolveMentionedUsers(currentTaskText, mentionMap);
+
+    // Only notify NEWLY added @mentioned recipients on task edits (prevents autosave notification/DingTalk spam)
     if (currentTaskSignature !== taskSignature(previousTask)) {
-      const mentionedUsers = resolveMentionedUsers(currentTaskText, mentionMap);
-      collectMentionNotifications(pending, mentionedUsers, {
-        actorUserId,
-        workspaceUserId,
-        sourceType: "task",
-        sourceKey: `${workspaceUserId}:task:${taskId}:${currentTaskSignature}`,
-        sourceTitle: task.name || "未命名任务",
-        sourceContent: [
-          task.responsible ? `负责人：${task.responsible}` : "",
-          task.participants ? `参与人：${task.participants}` : "",
-          task.description ? `说明：${clip(task.description, 200)}` : ""
-        ]
-          .filter(Boolean)
-          .join("\n"),
-        sourceMeta: task.category || ""
-      });
+      const newlyMentioned = new Map();
+      for (const [uid, u] of currTaskMentioned.entries()) {
+        if (!prevTaskMentioned.has(uid)) newlyMentioned.set(uid, u);
+      }
+      if (newlyMentioned.size > 0) {
+        collectMentionNotifications(pending, newlyMentioned, {
+          actorUserId,
+          workspaceUserId,
+          sourceType: "task",
+          sourceKey: `${workspaceUserId}:task:${taskId}:${currentTaskSignature}`,
+          sourceTitle: task.name || "未命名任务",
+          sourceContent: [
+            task.responsible ? `负责人：${task.responsible}` : "",
+            task.participants ? `参与人：${task.participants}` : "",
+            task.description ? `说明：${clip(task.description, 200)}` : ""
+          ]
+            .filter(Boolean)
+            .join("\n"),
+          sourceMeta: task.category || ""
+        });
+      }
     }
 
-    const previousPlans = normalizePlanMap(previousTask);
-    const currentPlans = normalizePlanMap(task);
+    // Revoke unread task-mention grants if an accidental @mention was removed before being read
+    const removedTaskRecipientIds = [];
+    for (const uid of prevTaskMentioned.keys()) {
+      if (!currTaskMentioned.has(uid)) removedTaskRecipientIds.push(uid);
+    }
+    if (removedTaskRecipientIds.length) {
+      await connection.query(
+        `DELETE FROM notifications
+          WHERE workspace_user_id = ?
+            AND recipient_user_id IN (?)
+            AND source_type = 'task'
+            AND read_at IS NULL
+            AND completed_at IS NULL
+            AND source_key LIKE ? ESCAPE '\\\\'`,
+        [workspaceUserId, removedTaskRecipientIds, `${escapeLike(`${workspaceUserId}:task:${taskId}:`)}%`]
+      );
+    }
 
+    // Compare plans by day + recipient set (independent of array index so reordering/deleting plan[0] never spams)
+    const prevPlansByDay = new Map();
+    for (const [, p] of normalizePlanMap(previousTask).entries()) {
+      if (p.item?.status === "canceled") continue;
+      if (!prevPlansByDay.has(p.day)) prevPlansByDay.set(p.day, new Set());
+      const mentioned = resolveMentionedUsers(planText(p.item), mentionMap);
+      for (const uid of mentioned.keys()) prevPlansByDay.get(p.day).add(uid);
+    }
+
+    const currentPlans = normalizePlanMap(task);
     for (const [planKey, plan] of currentPlans.entries()) {
+      if (plan.item?.status === "canceled") continue;
       const currentPlanText = planText(plan.item);
       const currentPlanSignature = planSignature(plan.item);
-      const previousPlan = previousPlans.get(planKey);
-      if (currentPlanSignature === planSignature(previousPlan?.item)) continue;
+      const currMentioned = resolveMentionedUsers(currentPlanText, mentionMap);
+      if (!currMentioned.size) continue;
 
-      const mentionedUsers = resolveMentionedUsers(currentPlanText, mentionMap);
-      collectMentionNotifications(pending, mentionedUsers, {
+      const prevDayRecipients = prevPlansByDay.get(plan.day) || new Set();
+      const newlyMentioned = new Map();
+      for (const [uid, u] of currMentioned.entries()) {
+        if (!prevDayRecipients.has(uid)) newlyMentioned.set(uid, u);
+      }
+      if (!newlyMentioned.size) continue;
+
+      collectMentionNotifications(pending, newlyMentioned, {
         actorUserId,
         workspaceUserId,
         sourceType: "plan",
@@ -334,17 +415,25 @@ export async function createMentionNotifications(connection, { actorUserId, work
     }
   }
 
-  await insertNotifications(connection, pending);
-  return pending;
+  return insertNotifications(connection, pending);
 }
 
-export async function createCommentNotifications(connection, { commentId, actorUserId, workspaceUserId, taskId, taskName, content }) {
+export async function createCommentNotifications(
+  connection,
+  { commentId, actorUserId, workspaceUserId, taskId, taskName, content, allowedRecipientIds = null }
+) {
   const [users] = await connection.query("SELECT id, username, display_name FROM users WHERE is_active = 1");
   if (!users.length) return [];
 
   const mentionMap = buildUserMentionMap(users);
-  const recipients = resolveMentionedUsers(content, mentionMap);
-  // Also notify the workspace owner when someone else comments on their task
+  const rawRecipients = resolveMentionedUsers(content, mentionMap);
+  const recipients = new Map();
+  for (const [uid, user] of rawRecipients.entries()) {
+    // Prevent viaMention-only guests from expanding confidential task ACLs to third-party outsiders
+    if (allowedRecipientIds && !allowedRecipientIds.has(Number(uid))) continue;
+    recipients.set(uid, user);
+  }
+  // Always notify the workspace owner when someone else comments on their task
   if (Number(workspaceUserId) !== Number(actorUserId)) {
     const owner = users.find((u) => Number(u.id) === Number(workspaceUserId));
     if (owner) recipients.set(Number(owner.id), owner);
@@ -361,8 +450,7 @@ export async function createCommentNotifications(connection, { commentId, actorU
     sourceMeta: "任务评论"
   });
 
-  await insertNotifications(connection, pending);
-  return pending;
+  return insertNotifications(connection, pending);
 }
 
 export async function hasNotificationForTask(userId, workspaceUserId, taskId) {
@@ -374,23 +462,56 @@ export async function hasNotificationForTask(userId, workspaceUserId, taskId) {
        FROM notifications
       WHERE recipient_user_id = ?
         AND workspace_user_id = ?
-        AND (source_key LIKE ? OR source_key LIKE ? OR source_key LIKE ? OR source_key LIKE ?)
+        AND (
+          source_key LIKE ? ESCAPE '\\\\'
+          OR source_key LIKE ? ESCAPE '\\\\'
+          OR source_key LIKE ? ESCAPE '\\\\'
+          OR source_key LIKE ? ESCAPE '\\\\'
+        )
       LIMIT 1`,
     [
       userId,
       workspaceUserId,
-      escapeLike(`${workspaceUserId}:task:${safeTaskId}:`) + "%",
-      escapeLike(`${workspaceUserId}:plan:${safeTaskId}:`) + "%",
-      escapeLike(`${workspaceUserId}:comment:${safeTaskId}:`) + "%",
-      escapeLike(`${workspaceUserId}:receipt:${safeTaskId}:`) + "%"
+      `${escapeLike(`${workspaceUserId}:task:${safeTaskId}:`)}%`,
+      `${escapeLike(`${workspaceUserId}:plan:${safeTaskId}:`)}%`,
+      `${escapeLike(`${workspaceUserId}:comment:${safeTaskId}:`)}%`,
+      `${escapeLike(`${workspaceUserId}:receipt:${safeTaskId}:`)}%`
     ]
   );
   return rows.length > 0;
 }
 
-export async function listNotifications(userId, { limit = 50, actor = null } = {}) {
+export async function listExistingTaskCollaboratorIds(connection, workspaceUserId, taskId) {
+  const safeTaskId = String(taskId || "").trim();
+  const ids = new Set([Number(workspaceUserId)]);
+  if (!safeTaskId) return ids;
+  const [rows] = await connection.query(
+    `SELECT DISTINCT recipient_user_id, actor_user_id
+       FROM notifications
+      WHERE workspace_user_id = ?
+        AND (
+          source_key LIKE ? ESCAPE '\\\\'
+          OR source_key LIKE ? ESCAPE '\\\\'
+          OR source_key LIKE ? ESCAPE '\\\\'
+        )`,
+    [
+      workspaceUserId,
+      `${escapeLike(`${workspaceUserId}:task:${safeTaskId}:`)}%`,
+      `${escapeLike(`${workspaceUserId}:plan:${safeTaskId}:`)}%`,
+      `${escapeLike(`${workspaceUserId}:comment:${safeTaskId}:`)}%`
+    ]
+  );
+  for (const r of rows) {
+    if (r.recipient_user_id) ids.add(Number(r.recipient_user_id));
+    if (r.actor_user_id) ids.add(Number(r.actor_user_id));
+  }
+  return ids;
+}
+
+export async function listNotifications(userId, { limit = 50, offset = 0, actor = null } = {}) {
   const pool = getDbPool();
-  const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
+  const safeLimit = clampInt(limit, 50, 1, 100);
+  const safeOffset = clampInt(offset, 0, 0, 5000);
   const [rows] = await pool.query(
     `SELECT notifications.*,
             actor.username AS actor_username,
@@ -405,9 +526,12 @@ export async function listNotifications(userId, { limit = 50, actor = null } = {
        LEFT JOIN users completed_by ON completed_by.id = notifications.completed_by_user_id
       WHERE notifications.recipient_user_id = ?
       ORDER BY notifications.created_at DESC, notifications.id DESC
-      LIMIT ?`,
-    [userId, safeLimit]
+      LIMIT ? OFFSET ?`,
+    [userId, safeLimit + 1, safeOffset]
   );
+
+  const hasMore = rows.length > safeLimit;
+  const pageRows = hasMore ? rows.slice(0, safeLimit) : rows;
 
   const [countRows] = await pool.query(
     "SELECT COUNT(*) AS total FROM notifications WHERE recipient_user_id = ? AND read_at IS NULL",
@@ -415,8 +539,9 @@ export async function listNotifications(userId, { limit = 50, actor = null } = {
   );
 
   return {
-    notifications: rows.map((row) => normalizeNotification(row, actor)),
-    unreadCount: Number(countRows[0]?.total || 0)
+    notifications: pageRows.map((row) => normalizeNotification(row, actor)),
+    unreadCount: Number(countRows[0]?.total || 0),
+    hasMore
   };
 }
 
@@ -439,25 +564,37 @@ export async function completeNotificationSourceById(userId, notificationId) {
   }
 
   const origin = rows[0];
+  // Only mark read_at for the acting recipient — never mark other recipients' unseen notifications as read
   await pool.query(
+    "UPDATE notifications SET read_at = COALESCE(read_at, CURRENT_TIMESTAMP) WHERE id = ? AND recipient_user_id = ?",
+    [id, userId]
+  );
+
+  // Atomically claim completion so concurrent clicks never emit duplicate receipts
+  const [completeResult] = await pool.query(
     `UPDATE notifications
-        SET completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP),
-            completed_by_user_id = COALESCE(completed_by_user_id, ?),
-            read_at = COALESCE(read_at, CURRENT_TIMESTAMP)
-      WHERE source_key = ?`,
+        SET completed_at = CURRENT_TIMESTAMP,
+            completed_by_user_id = ?
+      WHERE source_key = ?
+        AND completed_at IS NULL`,
     [userId, origin.source_key]
   );
 
-  // Send a completion receipt back to the original sender so collaboration closes the loop
-  if (!origin.completed_at && origin.source_type !== "mention_done" && Number(origin.actor_user_id) !== Number(userId)) {
+  // Send a single completion receipt back to the original sender keyed by source_key hash
+  if (
+    Number(completeResult.affectedRows || 0) > 0 &&
+    origin.source_type !== "mention_done" &&
+    Number(origin.actor_user_id) !== Number(userId)
+  ) {
     const location = parseSourceLocation(origin.source_type, origin.source_key);
     const taskId = location.sourceTaskId || "item";
+    const receiptHash = textHash([origin.source_key]);
     await insertNotifications(pool, [{
       recipientUserId: Number(origin.actor_user_id),
       actorUserId: Number(userId),
       workspaceUserId: Number(origin.workspace_user_id),
       sourceType: "mention_done",
-      sourceKey: `${origin.workspace_user_id}:receipt:${taskId}:${origin.id}`,
+      sourceKey: `${origin.workspace_user_id}:receipt:${taskId}:${receiptHash}`,
       sourceTitle: origin.source_title,
       sourceContent: origin.source_content ? `已完成协作事项：${origin.source_content}` : "已完成你提及的协作事项",
       sourceMeta: origin.source_meta || "完成回执"
@@ -480,7 +617,7 @@ export async function completeNotificationSourceByTask({ actorUserId, workspaceU
             completed_by_user_id = COALESCE(completed_by_user_id, ?)
       WHERE workspace_user_id = ?
         AND source_type = 'task'
-        AND source_key LIKE ?`,
+        AND source_key LIKE ? ESCAPE '\\\\'`,
     [actorUserId, safeWorkspaceUserId, `${escapeLike(sourcePrefix)}%`]
   );
 
@@ -511,11 +648,28 @@ export async function completeNotificationSourceByPlan({ actorUserId, workspaceU
             completed_by_user_id = COALESCE(completed_by_user_id, ?)
       WHERE workspace_user_id = ?
         AND source_type = 'plan'
-        AND source_key LIKE ?`,
+        AND source_key LIKE ? ESCAPE '\\\\'`,
     [actorUserId, safeWorkspaceUserId, `${escapeLike(sourcePrefix)}%`]
   );
 
-  return Number(result.affectedRows || 0);
+  let affected = Number(result.affectedRows || 0);
+  // Fallback: if items on that day were reordered after mention creation, complete pending plan notifications for that day
+  if (affected === 0) {
+    const dayPrefix = `${safeWorkspaceUserId}:plan:${safeTaskId}:${safeDay}:`;
+    const [fallbackRes] = await pool.query(
+      `UPDATE notifications
+          SET completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP),
+              completed_by_user_id = COALESCE(completed_by_user_id, ?)
+        WHERE workspace_user_id = ?
+          AND source_type = 'plan'
+          AND completed_at IS NULL
+          AND source_key LIKE ? ESCAPE '\\\\'`,
+      [actorUserId, safeWorkspaceUserId, `${escapeLike(dayPrefix)}%`]
+    );
+    affected = Number(fallbackRes.affectedRows || 0);
+  }
+
+  return affected;
 }
 
 export async function markNotificationsRead(userId, ids = []) {

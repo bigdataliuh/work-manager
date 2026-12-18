@@ -1,16 +1,56 @@
 const RECENT_MENTIONS_KEY = "wm_recent_mentions_v1";
 const MAX_RECENT_MENTIONS = 8;
 
-const MENTION_STOP_RE = /[\s@,，。；;:：、()[\]{}<>《》"'“”‘’!?！？]/;
+const MENTION_STOP_RE = /[\s@,，。；;:：、()（）[\]【】「」『』{}<>《》"'“”‘’!?！？/—–·~]/;
 const EMAIL_LOCAL_RE = /[A-Za-z0-9._+-]/;
 const CJK_RE = /[\u4e00-\u9fff]/;
+
+let activeRecentScopeUserId = null;
+
+export function setRecentMentionsScope(userId) {
+  activeRecentScopeUserId = userId ? String(userId) : null;
+}
+
+function getRecentStorageKey(userId = activeRecentScopeUserId) {
+  return userId ? `${RECENT_MENTIONS_KEY}:${userId}` : RECENT_MENTIONS_KEY;
+}
+
+export function clearRecentMentions(userId = activeRecentScopeUserId) {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) return;
+    if (userId) window.localStorage.removeItem(getRecentStorageKey(userId));
+    // Also clean legacy global unscoped key so shared browsers never leak previous users' contacts
+    window.localStorage.removeItem(RECENT_MENTIONS_KEY);
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export function getMentionLabel(user) {
   if (!user) return "";
   return String(user.displayName || user.display_name || user.username || "").trim();
 }
 
-export function formatMentionToken(user) {
+export function isDuplicateDisplayName(user, users = []) {
+  if (!user || !Array.isArray(users) || users.length < 2) return false;
+  const label = getMentionLabel(user).toLowerCase();
+  if (!label) return false;
+  let count = 0;
+  for (const u of users) {
+    if (getMentionLabel(u).toLowerCase() === label) {
+      count += 1;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
+
+export function formatMentionToken(user, users = []) {
+  if (!user) return "";
+  // When two active colleagues share the exact same Chinese displayName, fall back to unique @username
+  if (users.length && isDuplicateDisplayName(user, users) && user.username) {
+    return `@${String(user.username).trim()}`;
+  }
   const label = getMentionLabel(user);
   return label ? `@${label}` : "";
 }
@@ -51,10 +91,26 @@ export function findMentionTriggerAtCaret(text, caret) {
   return null;
 }
 
+function sameUser(a, b) {
+  if (!a || !b) return false;
+  if (a.id !== undefined && b.id !== undefined) return Number(a.id) === Number(b.id);
+  const au = String(a.username || "").trim().toLowerCase();
+  const bu = String(b.username || "").trim().toLowerCase();
+  if (au && bu) return au === bu;
+  return getMentionLabel(a).toLowerCase() === getMentionLabel(b).toLowerCase();
+}
+
 function buildUserLookup(users = []) {
   const exactMap = new Map();
   const chinesePrefixes = [];
   const seenPrefix = new Set();
+
+  const displayCounts = new Map();
+  for (const user of users) {
+    if (!user) continue;
+    const d = String(user.displayName || user.display_name || "").trim().toLowerCase();
+    if (d) displayCounts.set(d, (displayCounts.get(d) || 0) + 1);
+  }
 
   for (const user of users) {
     if (!user) continue;
@@ -62,11 +118,12 @@ function buildUserLookup(users = []) {
     const displayName = String(user.displayName || user.display_name || "").trim();
     const displayLower = displayName.toLowerCase();
     if (username) exactMap.set(username, user);
-    if (displayLower) {
+    // Only bind Chinese displayName when unique (prevents ambiguous routing on duplicate names)
+    if (displayLower && displayCounts.get(displayLower) === 1) {
       exactMap.set(displayLower, user);
       if (CJK_RE.test(displayName) && displayName.length >= 2 && !seenPrefix.has(displayLower)) {
         seenPrefix.add(displayLower);
-        chinesePrefixes.push({ name: displayLower, user });
+        chinesePrefixes.push({ name: displayLower, rawLen: displayName.length, user });
       }
     }
   }
@@ -75,20 +132,26 @@ function buildUserLookup(users = []) {
   return { exactMap, chinesePrefixes };
 }
 
+function resolveOccurrence(token, lookup) {
+  const lower = String(token || "").toLowerCase();
+  if (!lower) return null;
+  const direct = lookup.exactMap.get(lower);
+  if (direct) return { user: direct, matchedLen: token.length };
+  const prefixEntry = lookup.chinesePrefixes.find((entry) => lower.startsWith(entry.name));
+  if (prefixEntry) return { user: prefixEntry.user, matchedLen: prefixEntry.rawLen };
+  return null;
+}
+
 export function findMentionedUsers(text, users = []) {
   if (!text || !Array.isArray(users) || !users.length) return [];
-  const { exactMap, chinesePrefixes } = buildUserLookup(users);
+  const lookup = buildUserLookup(users);
   const found = [];
   const seenIds = new Set();
 
   for (const { token } of scanMentionOccurrences(text)) {
-    const lower = token.toLowerCase();
-    let matched = exactMap.get(lower);
-    if (!matched) {
-      const prefixEntry = chinesePrefixes.find((entry) => lower.startsWith(entry.name));
-      if (prefixEntry) matched = prefixEntry.user;
-    }
-    if (matched) {
+    const resolved = resolveOccurrence(token, lookup);
+    if (resolved?.user) {
+      const matched = resolved.user;
       const key = matched.id ?? matched.username ?? matched.displayName;
       if (!seenIds.has(key)) {
         seenIds.add(key);
@@ -111,8 +174,17 @@ function collectUserAliases(user) {
   return list;
 }
 
-export function isUserMentionedInText(text, user) {
+export function isUserMentionedInText(text, user, users = []) {
   if (!text || !user) return false;
+  if (Array.isArray(users) && users.length) {
+    // Longest-match resolution across full roster prevents @张三 from falsely matching @张三丰
+    const lookup = buildUserLookup(users);
+    for (const { token } of scanMentionOccurrences(text)) {
+      const resolved = resolveOccurrence(token, lookup);
+      if (resolved?.user && sameUser(resolved.user, user)) return true;
+    }
+    return false;
+  }
   const aliases = collectUserAliases(user);
   if (!aliases.length) return false;
   for (const { token } of scanMentionOccurrences(text)) {
@@ -126,37 +198,47 @@ export function isUserMentionedInText(text, user) {
   return false;
 }
 
-export function appendUserMention(text, user) {
+export function appendUserMention(text, user, users = []) {
   const base = String(text || "");
-  const token = formatMentionToken(user);
+  const token = formatMentionToken(user, users);
   if (!token) return base;
-  if (isUserMentionedInText(base, user)) return base;
+  if (isUserMentionedInText(base, user, users)) return base;
   const trimmedEnd = base.replace(/\s+$/, "");
   return trimmedEnd ? `${trimmedEnd} ${token}` : token;
 }
 
-export function removeUserMention(text, user) {
+export function removeUserMention(text, user, users = []) {
   const input = String(text || "");
   if (!input || !user) return input;
-  const aliases = collectUserAliases(user);
-  if (!aliases.length) return input;
+  const useRosterLookup = Array.isArray(users) && users.length > 0;
+  const lookup = useRosterLookup ? buildUserLookup(users) : null;
+  const aliases = useRosterLookup ? null : collectUserAliases(user);
+  if (!useRosterLookup && !aliases.length) return input;
 
   const occurrences = scanMentionOccurrences(input);
   let output = input;
 
   for (let idx = occurrences.length - 1; idx >= 0; idx -= 1) {
     const occ = occurrences[idx];
-    const lower = occ.token.toLowerCase();
     let matchedLen = 0;
 
-    for (const alias of aliases) {
-      if (lower === alias.lower) {
-        matchedLen = occ.token.length;
-        break;
+    if (useRosterLookup) {
+      // Only remove when the longest-matching colleague for this @token IS the target user (protects @张三丰 when removing 张三!)
+      const resolved = resolveOccurrence(occ.token, lookup);
+      if (resolved?.user && sameUser(resolved.user, user)) {
+        matchedLen = resolved.matchedLen;
       }
-      if (alias.isCjk && lower.startsWith(alias.lower)) {
-        matchedLen = alias.raw.length;
-        break;
+    } else {
+      const lower = occ.token.toLowerCase();
+      for (const alias of aliases) {
+        if (lower === alias.lower) {
+          matchedLen = occ.token.length;
+          break;
+        }
+        if (alias.isCjk && lower.startsWith(alias.lower)) {
+          matchedLen = alias.raw.length;
+          break;
+        }
       }
     }
 
@@ -164,10 +246,14 @@ export function removeUserMention(text, user) {
     let cutStart = occ.start;
     let cutEnd = occ.start + 1 + matchedLen;
 
-    // Clean adjacent single space cleanly without breaking surrounding text or punctuation
+    // Clean adjacent single space or dangling Chinese pause punctuation cleanly
     if (cutEnd < output.length && output[cutEnd] === " ") {
       cutEnd += 1;
     } else if (cutStart > 0 && output[cutStart - 1] === " ") {
+      cutStart -= 1;
+    } else if (cutStart === 0 && cutEnd < output.length && output[cutEnd] === "、") {
+      cutEnd += 1;
+    } else if (cutStart > 0 && output[cutStart - 1] === "、") {
       cutStart -= 1;
     }
 
@@ -177,10 +263,10 @@ export function removeUserMention(text, user) {
   return output.replace(/[ \t]{2,}/g, " ").trim();
 }
 
-export function loadRecentMentionIds() {
+export function loadRecentMentionIds(userId = activeRecentScopeUserId) {
   try {
     if (typeof window === "undefined" || !window.localStorage) return [];
-    const raw = window.localStorage.getItem(RECENT_MENTIONS_KEY);
+    const raw = window.localStorage.getItem(getRecentStorageKey(userId));
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0) : [];
@@ -189,14 +275,14 @@ export function loadRecentMentionIds() {
   }
 }
 
-export function recordRecentMention(userId) {
+export function recordRecentMention(userId, scopeUserId = activeRecentScopeUserId) {
   const id = Number(userId);
   if (!Number.isInteger(id) || id <= 0) return;
   try {
     if (typeof window === "undefined" || !window.localStorage) return;
-    const prev = loadRecentMentionIds().filter((item) => item !== id);
+    const prev = loadRecentMentionIds(scopeUserId).filter((item) => item !== id);
     const next = [id, ...prev].slice(0, MAX_RECENT_MENTIONS);
-    window.localStorage.setItem(RECENT_MENTIONS_KEY, JSON.stringify(next));
+    window.localStorage.setItem(getRecentStorageKey(scopeUserId), JSON.stringify(next));
   } catch {
     // ignore storage errors
   }

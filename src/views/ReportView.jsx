@@ -1,8 +1,41 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { buildWorkReport, dateKey, getMonday, getMonthBounds, shiftDayKey } from "../data.js";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { buildWorkReport, dateKey, getIsoWeekInfo, getMonday, getMonthBounds, shiftDayKey } from "../data.js";
 import { aiPolishReport, getTeamReport, listDingTalkWebhooks, pushReportToDingTalk } from "../sync.js";
 import { CustomDatePicker, CustomMonthPicker, CustomSelect, CustomWeekPicker, Switch } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
+
+const WEBHOOK_SCOPE_LABEL = {
+  personal: "个人专属群",
+  project: "项目协作群",
+  department: "部门群",
+  company: "全公司大群"
+};
+
+function pickSmartWebhookId(list, { scope, departmentId, projectId }) {
+  if (!Array.isArray(list) || !list.length) return "";
+  if (scope === "project" && projectId) {
+    const exact = list.find((w) => w.scopeType === "project" && Number(w.scopeId) === Number(projectId));
+    if (exact) return String(exact.id);
+    return "";
+  }
+  if (scope === "department") {
+    if (departmentId) {
+      const exact = list.find((w) => w.scopeType === "department" && Number(w.scopeId) === Number(departmentId));
+      if (exact) return String(exact.id);
+    }
+    const anyDept = list.find((w) => w.scopeType === "department");
+    if (anyDept) return String(anyDept.id);
+    // Do not auto-select company webhook blindly unless no dept/personal match and scope is whole-company
+    if (!departmentId) {
+      const comp = list.find((w) => w.scopeType === "company");
+      if (comp) return String(comp.id);
+    }
+    return "";
+  }
+  // Personal report: ONLY auto-select a personal webhook — never default to a company/department group!
+  const personal = list.find((w) => w.scopeType === "personal");
+  return personal ? String(personal.id) : "";
+}
 
 export function ReportView({
   data,
@@ -13,8 +46,11 @@ export function ReportView({
   departments = [],
   projects = [],
   initialScope = "personal", // "personal" | "department" | "project"
+  initialMode = "weekly", // "daily" | "weekly" | "monthly"
   initialDepartmentId = null,
   initialProjectId = null,
+  onAskConfirm,
+  onRefreshAiStatus,
   onToast
 }) {
   const [scope, setScope] = useState(initialScope);
@@ -22,11 +58,11 @@ export function ReportView({
   const [projectId, setProjectId] = useState(() => (initialProjectId ? String(initialProjectId) : (projects[0] ? String(projects[0].id) : "")));
   const [groupBy, setGroupBy] = useState("member"); // member | category
 
-  const [mode, setMode] = useState("weekly"); // daily | weekly | monthly
+  const [mode, setMode] = useState(initialMode || "weekly"); // daily | weekly | monthly
   const [dayKey, setDayKey] = useState(todayKey);
   const [selectedMonday, setSelectedMonday] = useState(() => dateKey(getMonday(new Date(`${todayKey}T00:00:00`))));
   const [monthKey, setMonthKey] = useState(() => todayKey.slice(0, 7));
-  const [format, setFormat] = useState("chat"); // chat | markdown | compact
+  const [format, setFormat] = useState("chat"); // chat | formal | compact
   const [includeUpcoming, setIncludeUpcoming] = useState(true);
   const [includeRisks, setIncludeRisks] = useState(true);
   const [copied, setCopied] = useState(false);
@@ -34,39 +70,64 @@ export function ReportView({
   // Remote team/project report
   const [remoteReport, setRemoteReport] = useState(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
+  const reportSeqRef = useRef(0);
+  const reportAbortRef = useRef(null);
 
   // AI Polish state
   const [aiStyle, setAiStyle] = useState("executive"); // executive | team | dingtalk
   const [aiBusy, setAiBusy] = useState(false);
   const [aiInsights, setAiInsights] = useState(null);
+  const aiSeqRef = useRef(0);
+  const aiAbortRef = useRef(null);
 
   // DingTalk Push state
   const [webhooks, setWebhooks] = useState([]);
   const [selectedWebhookId, setSelectedWebhookId] = useState("");
+  const [webhookManualPicked, setWebhookManualPicked] = useState(false);
   const [pushBusy, setPushBusy] = useState(false);
+  const [lastPushInfo, setLastPushInfo] = useState(null);
+
+  // User-edit dirty tracking (never silently overwrite manual edits!)
+  const [isUserEdited, setIsUserEdited] = useState(false);
 
   useEffect(() => {
     if (initialScope) setScope(initialScope);
+    if (initialMode) setMode(initialMode);
     if (initialDepartmentId !== undefined) setDepartmentId(initialDepartmentId ? String(initialDepartmentId) : "");
     if (initialProjectId) setProjectId(String(initialProjectId));
-  }, [initialScope, initialDepartmentId, initialProjectId]);
+  }, [initialScope, initialMode, initialDepartmentId, initialProjectId]);
 
   useEffect(() => {
+    let active = true;
     listDingTalkWebhooks()
       .then((res) => {
+        if (!active) return;
         const list = (res?.webhooks || []).filter((w) => w.isEnabled);
         setWebhooks(list);
-        if (list.length && !selectedWebhookId) setSelectedWebhookId(String(list[0].id));
       })
       .catch(() => {});
-  }, [selectedWebhookId]);
+    return () => { active = false; };
+  }, []);
 
   const weekStart = selectedMonday;
   const weekEnd = useMemo(() => shiftDayKey(selectedMonday, 6), [selectedMonday]);
+  const isoWeekInfo = useMemo(() => getIsoWeekInfo(selectedMonday), [selectedMonday]);
   const monthBounds = useMemo(() => {
     const [yy, mm] = String(monthKey || todayKey.slice(0, 7)).split("-").map(Number);
     return getMonthBounds(yy, mm);
   }, [monthKey, todayKey]);
+
+  const effectiveProjectId = projectId || (projects[0] ? String(projects[0].id) : "");
+
+  // Update smart default webhook when scope/target changes (unless user explicitly picked one)
+  useEffect(() => {
+    setWebhookManualPicked(false);
+  }, [scope, departmentId, effectiveProjectId]);
+
+  useEffect(() => {
+    if (webhookManualPicked && webhooks.some((w) => String(w.id) === selectedWebhookId)) return;
+    setSelectedWebhookId(pickSmartWebhookId(webhooks, { scope, departmentId, projectId: effectiveProjectId }));
+  }, [webhooks, scope, departmentId, effectiveProjectId, webhookManualPicked, selectedWebhookId]);
 
   const personalGenerated = useMemo(() => buildWorkReport(data, {
     mode,
@@ -81,11 +142,23 @@ export function ReportView({
     authorName
   }), [data, mode, dayKey, weekStart, weekEnd, monthBounds.start, monthBounds.end, format, includeUpcoming, includeRisks, authorName]);
 
-  const effectiveProjectId = projectId || (projects[0] ? String(projects[0].id) : "");
-
   const loadRemoteReport = useCallback(async () => {
-    if (scope === "personal") return;
-    if (scope === "project" && !effectiveProjectId) return;
+    if (reportAbortRef.current) {
+      reportAbortRef.current.abort();
+      reportAbortRef.current = null;
+    }
+    if (scope === "personal") {
+      setRemoteLoading(false);
+      return;
+    }
+    if (scope === "project" && !effectiveProjectId) {
+      setRemoteReport(null);
+      setRemoteLoading(false);
+      return;
+    }
+    const seq = ++reportSeqRef.current;
+    const controller = new AbortController();
+    reportAbortRef.current = controller;
     setRemoteLoading(true);
     try {
       const res = await getTeamReport({
@@ -102,30 +175,65 @@ export function ReportView({
         format,
         includeUpcoming,
         includeRisks
-      });
+      }, { signal: controller.signal });
+      if (seq !== reportSeqRef.current) return;
       setRemoteReport(res);
     } catch (err) {
+      if (err?.code === "ABORTED" || seq !== reportSeqRef.current) return;
       onToast?.(err?.message || "汇总汇报生成失败", "error");
     } finally {
-      setRemoteLoading(false);
+      if (reportAbortRef.current === controller) reportAbortRef.current = null;
+      if (seq === reportSeqRef.current) setRemoteLoading(false);
     }
   }, [scope, departmentId, effectiveProjectId, mode, dayKey, weekStart, weekEnd, monthBounds.start, monthBounds.end, groupBy, format, includeUpcoming, includeRisks, onToast]);
 
   useEffect(() => {
     loadRemoteReport();
+    return () => {
+      if (reportAbortRef.current) {
+        reportAbortRef.current.abort();
+        reportAbortRef.current = null;
+      }
+      if (aiAbortRef.current) {
+        aiAbortRef.current.abort();
+        aiAbortRef.current = null;
+      }
+    };
   }, [loadRemoteReport]);
 
   const activeGenerated = scope === "personal"
     ? personalGenerated
-    : (remoteReport || { text: remoteLoading ? "正在汇总团队进展…" : "", stats: { doneCount: 0, inProgressCount: 0, nextPlanCount: 0, riskCount: 0 } });
+    : (remoteReport || { text: "", stats: { doneCount: 0, inProgressCount: 0, nextPlanCount: 0, riskCount: 0 } });
 
-  const [draft, setDraft] = useState(activeGenerated.text);
+  const [draft, setDraft] = useState(() => activeGenerated.text || "");
+  const [hasNewerGenerated, setHasNewerGenerated] = useState(false);
+
   useEffect(() => {
-    setDraft(activeGenerated.text || "");
-    setAiInsights(null);
+    // Cancel in-flight AI polish when scope/range/mode changes
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+      setAiBusy(false);
+    }
+    if (!isUserEdited) {
+      setDraft(activeGenerated.text || "");
+      setAiInsights(null);
+      setHasNewerGenerated(false);
+    } else if ((activeGenerated.text || "") !== draft) {
+      setHasNewerGenerated(true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeGenerated.text]);
 
+  function applyLatestGenerated() {
+    setDraft(activeGenerated.text || "");
+    setAiInsights(null);
+    setIsUserEdited(false);
+    setHasNewerGenerated(false);
+  }
+
   async function copyReport() {
+    if (remoteLoading || aiBusy || !draft.trim()) return;
     try {
       await navigator.clipboard.writeText(draft);
       setCopied(true);
@@ -137,7 +245,11 @@ export function ReportView({
   }
 
   async function handleAiPolish() {
-    if (!draft.trim() || aiBusy) return;
+    if (!draft.trim() || aiBusy || remoteLoading) return;
+    if (aiAbortRef.current) aiAbortRef.current.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    const seq = ++aiSeqRef.current;
     setAiBusy(true);
     try {
       const scopeLabel = scope === "personal" ? "个人" : scope === "project" ? "项目组" : "部门/团队";
@@ -147,8 +259,11 @@ export function ReportView({
         style: aiStyle,
         format,
         scopeLabel
-      });
+      }, { signal: controller.signal });
+      if (seq !== aiSeqRef.current) return;
       setDraft(res.polishedText);
+      setIsUserEdited(true);
+      setHasNewerGenerated(false);
       setAiInsights({
         model: res.model,
         highlights: res.highlights || [],
@@ -157,14 +272,19 @@ export function ReportView({
       });
       onToast?.("AI 已完成汇报润色与复盘提炼");
     } catch (err) {
+      if (err?.code === "ABORTED" || seq !== aiSeqRef.current) return;
       onToast?.(err?.message || "AI 润色失败", "error");
     } finally {
-      setAiBusy(false);
+      if (aiAbortRef.current === controller) aiAbortRef.current = null;
+      if (seq === aiSeqRef.current) setAiBusy(false);
+      onRefreshAiStatus?.();
     }
   }
 
-  async function handlePushDingTalk() {
-    if (!selectedWebhookId || !draft.trim() || pushBusy) return;
+  const selectedWebhook = webhooks.find((w) => String(w.id) === selectedWebhookId) || null;
+
+  async function executePushDingTalk() {
+    if (!selectedWebhookId || !draft.trim() || pushBusy || remoteLoading || aiBusy) return;
     setPushBusy(true);
     try {
       const firstLine = draft.split("\n").find((l) => l.trim()) || "工作汇报";
@@ -172,11 +292,31 @@ export function ReportView({
         title: firstLine.replace(/^#+\s*/, ""),
         text: draft
       });
+      const timeStr = new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+      setLastPushInfo({ name: res.webhookName || selectedWebhook?.name || "钉钉群", time: timeStr });
       onToast?.(`已推送到钉钉群「${res.webhookName}」`);
     } catch (err) {
       onToast?.(err?.message || "钉钉推送失败", "error");
     } finally {
       setPushBusy(false);
+    }
+  }
+
+  function handlePushDingTalk() {
+    if (!selectedWebhookId || !draft.trim() || pushBusy || remoteLoading || aiBusy) return;
+    const scopeText = WEBHOOK_SCOPE_LABEL[selectedWebhook?.scopeType] || "钉钉群";
+    const firstLine = (draft.split("\n").find((l) => l.trim()) || "工作汇报").slice(0, 60);
+    const isBroadScope = selectedWebhook?.scopeType === "company" || selectedWebhook?.scopeType === "department";
+    if (onAskConfirm) {
+      onAskConfirm({
+        title: `确认推送到「${selectedWebhook?.name || "所选钉钉群"}」？`,
+        message: `目标群类型：${scopeText}。即将发送标题为「${firstLine}」的汇报内容（共 ${draft.length} 字），发送后不可撤回。`,
+        confirmLabel: "确认发送",
+        confirmTone: isBroadScope ? "danger" : "primary",
+        onConfirm: executePushDingTalk
+      });
+    } else {
+      executePushDingTalk();
     }
   }
 
@@ -215,7 +355,7 @@ export function ReportView({
                 </div>
               ) : null}
 
-              {scope === "department" && isSuperAdmin && departments.length > 0 ? (
+              {scope === "department" && canAccessTeam && departments.length > 0 ? (
                 <div className="field">
                   <label className="field-label" htmlFor="report-dept">选择部门</label>
                   <CustomSelect
@@ -223,7 +363,7 @@ export function ReportView({
                     value={departmentId}
                     onChange={setDepartmentId}
                     options={[
-                      { value: "", label: "全公司汇总" },
+                      { value: "", label: isSuperAdmin ? "全公司汇总" : "全部管辖部门汇总" },
                       ...departments.map((d) => ({ value: String(d.id), label: d.name }))
                     ]}
                     ariaLabel="选择部门"
@@ -285,7 +425,9 @@ export function ReportView({
                 </div>
               ) : mode === "weekly" ? (
                 <div className="field">
-                  <label className="field-label" htmlFor="report-week">统计周次（{selectedMonday.slice(0, 4)}年 · 点击任选整周）</label>
+                  <label className="field-label" htmlFor="report-week">
+                    统计周次（{isoWeekInfo.year}年 第 {isoWeekInfo.week} 周 · 点击任选整周）
+                  </label>
                   <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                     <button
                       type="button"
@@ -396,7 +538,7 @@ export function ReportView({
 
               {/* AI Polish Control */}
               <div style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--border)" }}>
-                <span className="field-label">AI 智能润色风格（滴答清单同款复盘）</span>
+                <span className="field-label">AI 智能润色与复盘风格</span>
                 <div className="segmented full" style={{ marginBottom: 8 }}>
                   {[
                     { key: "executive", label: "管理层版" },
@@ -418,14 +560,15 @@ export function ReportView({
           {/* Live Editable Preview + DingTalk Push */}
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
             <div className="card">
-              <div className="card-header" style={{ flexWrap: "wrap" }}>
+              <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div className="card-title">
                   <Icon.FileText size={15} />
                   <span>汇报预览（支持微调、AI 润色、一键发钉钉）</span>
+                  {remoteLoading ? <span className="badge badge-active" style={{ marginLeft: 4 }}>汇总加载中…</span> : null}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
-                  {draft !== activeGenerated.text ? (
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setDraft(activeGenerated.text || ""); setAiInsights(null); }}>
+                  {(draft !== (activeGenerated.text || "") || isUserEdited) ? (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={applyLatestGenerated}>
                       <Icon.RotateCcw size={13} /> 还原原文
                     </button>
                   ) : null}
@@ -433,28 +576,62 @@ export function ReportView({
                     <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
                       <CustomSelect
                         variant="compact"
-                        style={{ maxWidth: 188 }}
+                        style={{ maxWidth: 210 }}
                         value={selectedWebhookId}
-                        onChange={setSelectedWebhookId}
-                        options={webhooks.map((w) => ({ value: String(w.id), label: w.name }))}
+                        onChange={(val) => {
+                          setSelectedWebhookId(val);
+                          setWebhookManualPicked(true);
+                        }}
+                        placeholder="选择目标钉钉群…"
+                        options={webhooks.map((w) => ({
+                          value: String(w.id),
+                          label: w.name,
+                          sub: WEBHOOK_SCOPE_LABEL[w.scopeType] || w.scopeType
+                        }))}
                         ariaLabel="选择钉钉群机器人"
                       />
-                      <button type="button" className="btn btn-secondary btn-sm" disabled={pushBusy || !draft.trim()} onClick={handlePushDingTalk}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={pushBusy || remoteLoading || aiBusy || !selectedWebhookId || !draft.trim()}
+                        onClick={handlePushDingTalk}
+                      >
                         <Icon.Send size={13} /> {pushBusy ? "推送中…" : "推钉钉群"}
                       </button>
                     </div>
                   ) : null}
-                  <button type="button" className="btn btn-primary" onClick={copyReport}>
+                  <button type="button" className="btn btn-primary" disabled={remoteLoading || aiBusy || !draft.trim()} onClick={copyReport}>
                     {copied ? <Icon.Check size={15} /> : <Icon.Copy size={15} />}
                     {copied ? "已复制" : "一键复制"}
                   </button>
                 </div>
               </div>
+
+              {hasNewerGenerated ? (
+                <div style={{ padding: "8px 16px", background: "var(--warn-soft)", borderBottom: "1px solid var(--border)", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, fontSize: 12.5, color: "var(--warn-text)" }}>
+                  <span>汇报配置或任务数据已更新，当前保留了你的手动编辑内容。</span>
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={applyLatestGenerated}>
+                    采用最新汇总
+                  </button>
+                </div>
+              ) : null}
+
+              {lastPushInfo ? (
+                <div style={{ padding: "6px 16px", background: "var(--success-soft)", borderBottom: "1px solid var(--border)", fontSize: 12, color: "var(--success-text)", display: "flex", alignItems: "center", gap: 6 }}>
+                  <Icon.CheckCircle size={13} />
+                  <span>最近推送：{lastPushInfo.name}（{lastPushInfo.time}）</span>
+                </div>
+              ) : null}
+
               <textarea
                 className="report-textarea"
                 aria-label="汇报内容"
+                placeholder={remoteLoading ? "正在汇总团队进展，请稍候…" : "当前时间范围内暂无任务记录，可直接输入或切换统计范围…"}
                 value={draft}
-                onChange={(event) => setDraft(event.target.value)}
+                onChange={(event) => {
+                  setDraft(event.target.value);
+                  setIsUserEdited(true);
+                }}
               />
             </div>
 

@@ -1,5 +1,13 @@
 export const DEFAULT_WORKSPACE_ID = "primary";
 
+const DEFAULT_TIMEOUT_MS = 20000;
+const AI_TIMEOUT_MS = 45000;
+let unauthorizedHandler = null;
+
+export function setUnauthorizedHandler(fn) {
+  unauthorizedHandler = typeof fn === "function" ? fn : null;
+}
+
 function normalizeApiBase(base) {
   if (!base) return "/api";
   return base.endsWith("/") ? base.slice(0, -1) : base;
@@ -17,14 +25,46 @@ function statePath(workspaceId, suffix = "") {
 
 // Authentication is carried by the httpOnly session cookie only.
 export async function request(path, options = {}) {
-  const response = await fetch(`${getApiBase()}${path}`, {
-    ...options,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(options.headers || {})
+  const { timeoutMs, signal: externalSignal, ...fetchOptions } = options;
+  const effectiveTimeout = timeoutMs ?? (path.startsWith("/ai/") || path.includes("/ai-config/test") ? AI_TIMEOUT_MS : DEFAULT_TIMEOUT_MS);
+
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timerId = effectiveTimeout > 0
+    ? globalThis.setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, effectiveTimeout)
+    : null;
+
+  let response;
+  try {
+    response = await fetch(`${getApiBase()}${path}`, {
+      ...fetchOptions,
+      signal: controller.signal,
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch",
+        ...(fetchOptions.headers || {})
+      }
+    });
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error("请求超时，请检查网络连接后重试");
+      timeoutErr.code = "REQUEST_TIMEOUT";
+      throw timeoutErr;
     }
-  });
+    throw err;
+  } finally {
+    if (timerId !== null) globalThis.clearTimeout(timerId);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
+  }
 
   let payload = null;
   try {
@@ -37,6 +77,9 @@ export async function request(path, options = {}) {
     const error = new Error(payload?.message || `Request failed: ${response.status}`);
     error.status = response.status;
     error.payload = payload;
+    if (response.status === 401 && !path.startsWith("/auth/login") && !path.startsWith("/auth/me")) {
+      unauthorizedHandler?.(error);
+    }
     throw error;
   }
 
@@ -97,7 +140,8 @@ export async function getTeamReport({
   groupBy = "member",
   format = "chat",
   includeUpcoming = true,
-  includeRisks = true
+  includeRisks = true,
+  signal
 } = {}) {
   const params = new URLSearchParams({
     scope,
@@ -114,7 +158,7 @@ export async function getTeamReport({
   if (weekEnd) params.set("weekEnd", weekEnd);
   if (monthStart) params.set("monthStart", monthStart);
   if (monthEnd) params.set("monthEnd", monthEnd);
-  return request(`/team/report?${params.toString()}`);
+  return request(`/team/report?${params.toString()}`, { signal });
 }
 
 // ---- Departments & Cross-department Projects ----
@@ -203,14 +247,14 @@ export async function saveCollabTaskPlans(workspaceUserId, taskId, day, items, b
   });
 }
 
-export async function getAnalyticsOverview({ today, days = 14, departmentId, projectId } = {}) {
+export async function getAnalyticsOverview({ today, days = 14, departmentId, projectId, signal } = {}) {
   const params = new URLSearchParams();
   if (today) params.set("today", today);
   if (days) params.set("days", String(days));
   if (departmentId) params.set("departmentId", String(departmentId));
   if (projectId) params.set("projectId", String(projectId));
   const query = params.toString();
-  return request(`/analytics/overview${query ? `?${query}` : ""}`);
+  return request(`/analytics/overview${query ? `?${query}` : ""}`, { signal });
 }
 
 // ---- Cross-workspace Collaboration & Task Comments ----
@@ -303,24 +347,24 @@ export async function testAdminAiConfig() {
   return request("/admin/ai-config/test", { method: "POST" });
 }
 
-export async function aiParseInput(payload) {
-  return request("/ai/parse-input", { method: "POST", body: JSON.stringify(payload) });
+export async function aiParseInput(payload, { signal } = {}) {
+  return request("/ai/parse-input", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
-export async function aiBreakdownTask(payload) {
-  return request("/ai/breakdown", { method: "POST", body: JSON.stringify(payload) });
+export async function aiBreakdownTask(payload, { signal } = {}) {
+  return request("/ai/breakdown", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
-export async function aiExtractMeeting(payload) {
-  return request("/ai/extract-meeting", { method: "POST", body: JSON.stringify(payload) });
+export async function aiExtractMeeting(payload, { signal } = {}) {
+  return request("/ai/extract-meeting", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
-export async function aiPolishReport(payload) {
-  return request("/ai/polish-report", { method: "POST", body: JSON.stringify(payload) });
+export async function aiPolishReport(payload, { signal } = {}) {
+  return request("/ai/polish-report", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
-export async function aiPlanToday(payload) {
-  return request("/ai/plan-today", { method: "POST", body: JSON.stringify(payload) });
+export async function aiPlanToday(payload, { signal } = {}) {
+  return request("/ai/plan-today", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
 export async function listMentionUsers() {
@@ -359,11 +403,14 @@ export async function resetAdminUserPassword(userId, password) {
   return json.user;
 }
 
-export async function listNotifications(limit = 50) {
-  const json = await request(`/notifications?limit=${encodeURIComponent(limit)}`);
+export async function listNotifications(limit = 50, offset = 0) {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (offset > 0) params.set("offset", String(offset));
+  const json = await request(`/notifications?${params.toString()}`);
   return {
     notifications: json.notifications || [],
-    unreadCount: Number(json.unreadCount || 0)
+    unreadCount: Number(json.unreadCount || 0),
+    hasMore: Boolean(json.hasMore)
   };
 }
 
@@ -440,17 +487,28 @@ export async function saveWorkspaceState(workspaceId, state, baseRevision) {
   }
 }
 
-// Best-effort save while the page is being closed. Browsers cap keepalive bodies at ~64KB.
+export function getUtf8ByteLength(text) {
+  try {
+    return new TextEncoder().encode(String(text || "")).length;
+  } catch {
+    return String(text || "").length * 3;
+  }
+}
+
+// Best-effort save while the page is being closed. Browsers cap keepalive bodies at ~64 KiB UTF-8 bytes.
 export function saveWorkspaceStateOnExit(workspaceId, state, baseRevision) {
   try {
     const body = JSON.stringify({ state, baseRevision });
-    if (body.length > 60000) return false;
+    if (getUtf8ByteLength(body) > 60000) return false;
     fetch(`${getApiBase()}${statePath(workspaceId)}`, {
       method: "PUT",
       body,
       keepalive: true,
       credentials: "include",
-      headers: { "Content-Type": "application/json" }
+      headers: {
+        "Content-Type": "application/json",
+        "X-Requested-With": "fetch"
+      }
     }).catch(() => {});
     return true;
   } catch {

@@ -159,6 +159,9 @@ export async function createDepartment({ name, parentId = null, description = ""
     if (error?.code === "ER_DUP_ENTRY") {
       throw Object.assign(new Error("部门名称已存在"), { code: "DEPARTMENT_EXISTS" });
     }
+    if (error?.code === "ER_NO_REFERENCED_ROW_2") {
+      throw Object.assign(new Error("指定的上级部门不存在"), { code: "INVALID_DEPARTMENT" });
+    }
     throw error;
   }
 }
@@ -206,6 +209,9 @@ export async function updateDepartment(departmentId, { name, parentId, descripti
     if (error?.code === "ER_DUP_ENTRY") {
       throw Object.assign(new Error("部门名称已存在"), { code: "DEPARTMENT_EXISTS" });
     }
+    if (error?.code === "ER_NO_REFERENCED_ROW_2") {
+      throw Object.assign(new Error("指定的上级部门不存在"), { code: "INVALID_DEPARTMENT" });
+    }
     throw error;
   }
 }
@@ -216,10 +222,23 @@ export async function deleteDepartment(departmentId) {
     throw Object.assign(new Error("无效的部门 ID"), { code: "INVALID_DEPARTMENT" });
   }
   const pool = getDbPool();
+  // Prevent ON DELETE SET NULL from turning a department-scoped sub-admin into an unscoped admin
+  const [scopedAdmins] = await pool.query(
+    "SELECT id, display_name FROM users WHERE department_id = ? AND role = 'admin' AND is_super_admin = 0 LIMIT 3",
+    [id]
+  );
+  if (scopedAdmins.length) {
+    const names = scopedAdmins.map((u) => u.display_name).join("、");
+    throw Object.assign(
+      new Error(`该部门下仍有部门管理员（${names}），请先调整其所属部门后再删除`),
+      { code: "INVALID_DEPARTMENT" }
+    );
+  }
   const [result] = await pool.query("DELETE FROM departments WHERE id = ?", [id]);
   if (!result.affectedRows) {
     throw Object.assign(new Error("部门不存在"), { code: "DEPARTMENT_NOT_FOUND" });
   }
+  await pool.query("UPDATE dingtalk_webhooks SET is_enabled = 0 WHERE scope_type = 'department' AND scope_id = ?", [id]).catch(() => {});
   return { id };
 }
 
@@ -405,9 +424,23 @@ export async function setProjectMembers(projectId, members = [], actor = null) {
 
   const connection = await getDbPool().getConnection();
   try {
+    const requestedIds = [...deduped.keys()];
+    const [activeRows] = await connection.query(
+      "SELECT id FROM users WHERE id IN (?) AND is_active = 1",
+      [requestedIds]
+    );
+    const activeSet = new Set(activeRows.map((r) => Number(r.id)));
+    const validEntries = [...deduped.entries()].filter(([uid]) => activeSet.has(uid));
+    if (!validEntries.length) {
+      throw Object.assign(new Error("所选成员不存在或均已停用"), { code: "INVALID_PROJECT" });
+    }
+    if (!validEntries.some(([, role]) => role === "lead")) {
+      validEntries[0][1] = "lead";
+    }
+
     await connection.beginTransaction();
     await connection.query("DELETE FROM project_members WHERE project_id = ?", [current.id]);
-    const rows = [...deduped.entries()].map(([uid, role]) => [current.id, uid, role]);
+    const rows = validEntries.map(([uid, role]) => [current.id, uid, role]);
     await connection.query(
       "INSERT INTO project_members (project_id, user_id, member_role) VALUES ?",
       [rows]
@@ -427,9 +460,11 @@ export async function deleteProject(projectId) {
   if (!Number.isInteger(id) || id <= 0) {
     throw Object.assign(new Error("无效的项目组 ID"), { code: "INVALID_PROJECT" });
   }
-  const [result] = await getDbPool().query("DELETE FROM projects WHERE id = ?", [id]);
+  const pool = getDbPool();
+  const [result] = await pool.query("DELETE FROM projects WHERE id = ?", [id]);
   if (!result.affectedRows) {
     throw Object.assign(new Error("项目组不存在"), { code: "PROJECT_NOT_FOUND" });
   }
+  await pool.query("UPDATE dingtalk_webhooks SET is_enabled = 0 WHERE scope_type = 'project' AND scope_id = ?", [id]).catch(() => {});
   return { id };
 }

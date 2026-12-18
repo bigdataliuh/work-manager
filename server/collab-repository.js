@@ -4,9 +4,10 @@ import {
   maskUsernameForActor,
   resolveAllowedDepartmentIds
 } from "./auth-repository.js";
+import { beijingTodayKey, getWeekBoundsFromDay, isValidIsoDay } from "./date-utils.js";
 import { getDbPool } from "./db.js";
-import { createCommentNotifications, hasNotificationForTask } from "./notification-repository.js";
-import { canViewProject } from "./org-repository.js";
+import { createCommentNotifications, hasNotificationForTask, listExistingTaskCollaboratorIds } from "./notification-repository.js";
+import { canViewProject, getProjectById } from "./org-repository.js";
 import { getSingleRelationalTask, hydrateActionRow, hydrateTaskRow } from "./task-repository.js";
 
 function normalizeComment(row, actor = null) {
@@ -52,7 +53,7 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
 
   const targetUser = await getUserById(wsId);
   if (!targetUser) {
-    throw Object.assign(new Error("目标工作台不存在"), { code: "NOT_FOUND" });
+    throw Object.assign(new Error("你没有权限查看该任务"), { code: "FORBIDDEN" });
   }
 
   const allowedDeptIds = await resolveAllowedDepartmentIds(actor);
@@ -60,10 +61,22 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
   const { task, archived } = await getSingleRelationalTask(wsId, safeTaskId, actor);
 
   if (!task) {
+    if (!canEditWorkspace) {
+      const viaMention = await hasNotificationForTask(actor.id, wsId, safeTaskId);
+      if (!viaMention) {
+        throw Object.assign(new Error("你没有权限查看该任务"), { code: "FORBIDDEN" });
+      }
+    }
     throw Object.assign(new Error("该任务已被删除或不存在"), { code: "NOT_FOUND" });
   }
 
   const viaProject = task.projectId ? await canViewProject(actor, task.projectId) : false;
+  let projectActive = true;
+  if (viaProject && task.projectId) {
+    const project = await getProjectById(task.projectId);
+    projectActive = project?.status === "active";
+  }
+
   if (!canEditWorkspace && !viaProject) {
     const viaMention = await hasNotificationForTask(actor.id, wsId, safeTaskId);
     if (!viaMention) {
@@ -71,8 +84,12 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
     }
   }
 
-  // Project members and workspace owners/managers can co-edit shared tasks directly
-  const canCoEdit = Boolean(canEditWorkspace || viaProject);
+  // Active project members and workspace owners/managers can co-edit non-archived tasks in active projects
+  const canCoEdit = Boolean(
+    targetUser.isActive &&
+    !archived &&
+    (canEditWorkspace || (viaProject && projectActive))
+  );
 
   return {
     task,
@@ -133,6 +150,21 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
 
   try {
     await connection.beginTransaction();
+    // Re-verify task existence inside transaction to prevent orphan comments on concurrent delete
+    const [existsRows] = await connection.query(
+      "SELECT 1 FROM tasks WHERE workspace_user_id = ? AND id = ? LIMIT 1 FOR SHARE",
+      [access.workspaceUser.id, String(taskId)]
+    );
+    if (!existsRows.length) {
+      throw Object.assign(new Error("该任务已被删除或不存在"), { code: "NOT_FOUND" });
+    }
+
+    // If commenter is a viaMention-only guest (not workspace manager or project member),
+    // restrict comment @mentions to existing task collaborators so outsiders cannot gain unauthorized access.
+    const allowedRecipientIds = access.canEditWorkspace || access.viaProject
+      ? null
+      : await listExistingTaskCollaboratorIds(connection, access.workspaceUser.id, String(taskId));
+
     const [result] = await connection.query(
       "INSERT INTO task_comments (workspace_user_id, task_id, author_user_id, content) VALUES (?, ?, ?, ?)",
       [access.workspaceUser.id, String(taskId), actor.id, cleanContent]
@@ -144,7 +176,8 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
       workspaceUserId: access.workspaceUser.id,
       taskId: String(taskId),
       taskName: access.task.name || "未命名任务",
-      content: cleanContent
+      content: cleanContent,
+      allowedRecipientIds
     });
     await connection.commit();
   } catch (error) {
@@ -178,10 +211,17 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
 // Aggregates ONLY tasks tagged with projectId across all members of that project
 // using direct indexed SQL queries on `tasks` and `task_daily_actions`.
 export async function getProjectBoard(project, { todayKey = "", weekStart = "", weekEnd = "", actor = null } = {}) {
-  const memberIds = [...new Set([
-    ...(project.members || []).map((m) => Number(m.userId)),
-    Number(project.ownerUserId)
-  ].filter((id) => Number.isInteger(id) && id > 0))];
+  const safeToday = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+  const defaultWeek = getWeekBoundsFromDay(safeToday);
+  const safeWeekStart = isValidIsoDay(weekStart) ? weekStart : defaultWeek.weekStart;
+  const safeWeekEnd = isValidIsoDay(weekEnd) ? weekEnd : defaultWeek.weekEnd;
+
+  // Use project_members consistently across Board, Report, and Analytics
+  const memberIds = [...new Set(
+    (project.members || [])
+      .map((m) => Number(m.userId))
+      .filter((id) => Number.isInteger(id) && id > 0)
+  )];
 
   if (!memberIds.length) {
     return {
@@ -194,37 +234,50 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
 
   const pool = getDbPool();
   const projectIdNum = Number(project.id);
+  const conn = await pool.getConnection();
+  let taskRows;
+  let actionRows;
+  try {
+    await conn.query("SET TRANSACTION READ ONLY");
+    await conn.beginTransaction();
+    [taskRows] = await conn.query(
+      `SELECT t.*,
+              u.username AS owner_username,
+              u.display_name AS owner_display_name,
+              u.department_id AS owner_department_id,
+              d.name AS owner_department_name,
+              upd.username AS updated_by_username,
+              upd.display_name AS updated_by_display_name
+         FROM tasks t
+         JOIN users u ON u.id = t.workspace_user_id AND u.is_active = 1
+         LEFT JOIN departments d ON d.id = u.department_id
+         LEFT JOIN users upd ON upd.id = t.updated_by_user_id
+        WHERE t.project_id = ?
+          AND t.workspace_user_id IN (?)
+        ORDER BY t.is_archived ASC, t.sort_order ASC, t.created_at ASC`,
+      [projectIdNum, memberIds]
+    );
 
-  const [taskRows] = await pool.query(
-    `SELECT t.*,
-            u.username AS owner_username,
-            u.display_name AS owner_display_name,
-            u.department_id AS owner_department_id,
-            d.name AS owner_department_name,
-            upd.username AS updated_by_username,
-            upd.display_name AS updated_by_display_name
-       FROM tasks t
-       JOIN users u ON u.id = t.workspace_user_id
-       LEFT JOIN departments d ON d.id = u.department_id
-       LEFT JOIN users upd ON upd.id = t.updated_by_user_id
-      WHERE t.project_id = ?
-        AND t.workspace_user_id IN (?)
-      ORDER BY t.is_archived ASC, t.sort_order ASC, t.created_at ASC`,
-    [projectIdNum, memberIds]
-  );
-
-  const [actionRows] = await pool.query(
-    `SELECT tda.workspace_user_id, tda.task_id, tda.day_key, tda.sort_order,
-            tda.title, tda.content, tda.status, tda.done,
-            tda.handled_at, tda.handled_reason, tda.deferred_from
-       FROM task_daily_actions tda
-       JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
-      WHERE t.project_id = ?
-        AND t.workspace_user_id IN (?)
-        AND t.is_archived = 0
-      ORDER BY tda.day_key ASC, tda.sort_order ASC, tda.id ASC`,
-    [projectIdNum, memberIds]
-  );
+    // Include archived tasks' daily actions so archiving completed tasks preserves weekly completion metrics
+    [actionRows] = await conn.query(
+      `SELECT tda.workspace_user_id, tda.task_id, tda.day_key, tda.sort_order,
+              tda.title, tda.content, tda.status, tda.done,
+              tda.handled_at, tda.handled_reason, tda.deferred_from
+         FROM task_daily_actions tda
+         JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
+         JOIN users u ON u.id = t.workspace_user_id AND u.is_active = 1
+        WHERE t.project_id = ?
+          AND t.workspace_user_id IN (?)
+        ORDER BY tda.day_key ASC, tda.sort_order ASC, tda.id ASC`,
+      [projectIdNum, memberIds]
+    );
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
+  }
 
   const actionsByCompositeKey = new Map();
   for (const r of actionRows) {
@@ -258,18 +311,6 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
     const dailyActions = actionsByCompositeKey.get(`${row.workspace_user_id}:${row.id}`) || {};
     const task = hydrateTaskRow(row, dailyActions, actor);
 
-    if (row.is_archived) {
-      completedTasks += 1;
-      archivedList.push({ ...task, workspaceUser: owner });
-      continue;
-    }
-
-    const isDone = task.status === "已完成";
-    if (isDone) completedTasks += 1;
-    if (task.blocked && !isDone) blockedTasks += 1;
-    const isOverdue = !isDone && task.deadlineMode === "date" && task.deadlineDate && todayKey && task.deadlineDate < todayKey;
-    if (isOverdue) overdueTasks += 1;
-
     let taskWeekTotal = 0;
     let taskWeekDone = 0;
     const todayItems = [];
@@ -277,7 +318,7 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
       for (const item of items) {
         if (!item || item.status === "canceled") continue;
         const itemDone = item.status === "done" || Boolean(item.done);
-        if (weekStart && weekEnd && day >= weekStart && day <= weekEnd) {
+        if (day >= safeWeekStart && day <= safeWeekEnd) {
           weekPlanTotal += 1;
           taskWeekTotal += 1;
           if (itemDone) {
@@ -285,15 +326,39 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
             taskWeekDone += 1;
           }
         }
-        if (todayKey && day === todayKey) {
+        if (day === safeToday) {
           todayItems.push({ title: item.title || item.content || "", done: itemDone, status: item.status });
         }
       }
     }
 
+    if (row.is_archived) {
+      completedTasks += 1;
+      const checklist = Array.isArray(task.checklist) ? task.checklist : [];
+      archivedList.push({
+        ...task,
+        isArchived: true,
+        workspaceUser: owner,
+        isOverdue: false,
+        weekPlanTotal: taskWeekTotal,
+        weekPlanDone: taskWeekDone,
+        todayItems,
+        checklistTotal: checklist.length,
+        checklistDone: checklist.filter((c) => c?.done).length
+      });
+      continue;
+    }
+
+    const isDone = task.status === "已完成";
+    if (isDone) completedTasks += 1;
+    if (task.blocked && !isDone) blockedTasks += 1;
+    const isOverdue = !isDone && task.deadlineMode === "date" && task.deadlineDate && task.deadlineDate < safeToday;
+    if (isOverdue) overdueTasks += 1;
+
     const checklist = Array.isArray(task.checklist) ? task.checklist : [];
     activeList.push({
       ...task,
+      isArchived: false,
       workspaceUser: owner,
       isOverdue: Boolean(isOverdue),
       weekPlanTotal: taskWeekTotal,
@@ -304,10 +369,12 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
     });
   }
 
-  // Sort: blocked first, then overdue, then high priority, then name
+  // Sort: active blockers first, then overdue, then high priority, then name
   const pRank = { 高: 0, 中: 1, 低: 2 };
   activeList.sort((a, b) => {
-    if (Boolean(b.blocked) !== Boolean(a.blocked)) return b.blocked ? 1 : -1;
+    const aBlocked = Boolean(a.blocked && a.status !== "已完成");
+    const bBlocked = Boolean(b.blocked && b.status !== "已完成");
+    if (bBlocked !== aBlocked) return bBlocked ? 1 : -1;
     if (Boolean(b.isOverdue) !== Boolean(a.isOverdue)) return b.isOverdue ? 1 : -1;
     const pd = (pRank[a.priority] ?? 9) - (pRank[b.priority] ?? 9);
     if (pd !== 0) return pd;

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 
-import { maskUsernameForActor } from "./auth-repository.js";
+import { isSuperAdmin, maskUsernameForActor } from "./auth-repository.js";
+import { beijingTodayKey, clampInt, isValidIsoDay, safeClipUnicode, shiftIsoDay } from "./date-utils.js";
 import { getDbPool } from "./db.js";
 import { createMentionNotifications } from "./notification-repository.js";
 
@@ -17,9 +18,8 @@ const VALID_PLAN_STATUSES = new Set(["pending", "done", "waiting", "canceled"]);
 const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const STATE_HISTORY_KEEP = 50;
 
-function clip(value, max) {
-  const s = String(value ?? "");
-  return s.length > max ? s.slice(0, max) : s;
+export function clip(value, max) {
+  return safeClipUnicode(value, max);
 }
 
 function genTaskId() {
@@ -71,43 +71,57 @@ function normalizeDailyActionsServer(rawDaily = {}) {
   return out;
 }
 
-function normalizeChecklistServer(items) {
+function normalizeChecklistServer(items, { pure = false } = {}) {
   if (!Array.isArray(items)) return [];
   return items
-    .map((item) => {
+    .map((item, idx) => {
       if (typeof item === "string") {
         const text = item.trim();
-        return text ? { id: genTaskId(), text: clip(text, 300), done: false } : null;
+        return text ? { id: pure ? `c_${idx}` : genTaskId(), text: clip(text, 300), done: false } : null;
       }
       if (!item || typeof item !== "object") return null;
       const text = typeof item.text === "string" ? item.text.trim() : "";
       if (!text) return null;
-      return { id: clip(item.id || genTaskId(), 64), text: clip(text, 300), done: Boolean(item.done) };
+      const fallbackId = pure ? `c_${idx}` : genTaskId();
+      return { id: clip(item.id || fallbackId, 64), text: clip(text, 300), done: Boolean(item.done) };
     })
     .filter(Boolean)
     .slice(0, 100);
 }
 
-function normalizeLinksServer(items) {
+function sanitizeHttpUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return "";
+  // Explicitly reject dangerous schemes (javascript:, data:, vbscript:, file:)
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    if (!/^https?:\/\//i.test(trimmed)) return "";
+    return trimmed;
+  }
+  return `https://${trimmed}`;
+}
+
+function normalizeLinksServer(items, { pure = false } = {}) {
   if (!Array.isArray(items)) return [];
   return items
-    .map((item) => {
+    .map((item, idx) => {
       if (!item || typeof item !== "object") return null;
-      const url = typeof item.url === "string" ? item.url.trim() : "";
+      const rawUrl = typeof item.url === "string" ? item.url.trim() : "";
+      const url = sanitizeHttpUrl(rawUrl);
       if (!url) return null;
       const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : url;
-      return { id: clip(item.id || genTaskId(), 64), title: clip(title, 200), url: clip(url, 1000) };
+      const fallbackId = pure ? `l_${idx}` : genTaskId();
+      return { id: clip(item.id || fallbackId, 64), title: clip(title, 200), url: clip(url, 1000) };
     })
     .filter(Boolean)
     .slice(0, 50);
 }
 
-export function normalizeTaskServer(raw = {}, { isArchived = false, validProjectIds = null } = {}) {
-  const id = clip(String(raw?.id || genTaskId()).trim(), 64) || genTaskId();
+export function normalizeTaskServer(raw = {}, { isArchived = false, validProjectIds = null, preservedProjectId = null, pure = false } = {}) {
+  const id = clip(String(raw?.id || (pure ? "" : genTaskId())).trim(), 64) || (pure ? "" : genTaskId());
   const name = clip(typeof raw?.name === "string" ? raw.name.trim() : "", 500);
   const category = clip(
     typeof raw?.category === "string" && raw.category.trim()
-      ? (raw.category.trim() === "活动" ? "机器人" : raw.category.trim())
+      ? raw.category.trim()
       : DEFAULT_CATEGORIES[0],
     100
   );
@@ -120,24 +134,31 @@ export function normalizeTaskServer(raw = {}, { isArchived = false, validProject
   const rawPid = raw?.projectId !== undefined && raw?.projectId !== null && raw?.projectId !== "" ? Number(raw.projectId) : null;
   let projectId = Number.isInteger(rawPid) && rawPid > 0 ? rawPid : null;
   if (projectId && validProjectIds instanceof Set && !validProjectIds.has(projectId)) {
-    projectId = null;
+    // Preserve an unchanged pre-existing projectId so existing data is never stripped
+    if (preservedProjectId && Number(preservedProjectId) === projectId) {
+      projectId = Number(preservedProjectId);
+    } else {
+      projectId = null;
+    }
   }
   const description = clip(typeof raw?.description === "string" ? raw.description : "", 5000);
-  const checklist = normalizeChecklistServer(raw?.checklist);
-  const links = normalizeLinksServer(raw?.links);
-  const blocked = Boolean(raw?.blocked);
+  const checklist = normalizeChecklistServer(raw?.checklist, { pure });
+  const links = normalizeLinksServer(raw?.links, { pure });
+  // Completed or archived tasks can never remain in a contradictory blocked state
+  const blocked = status === "已完成" || isArchived ? false : Boolean(raw?.blocked);
   const blockerReason = blocked ? clip(typeof raw?.blockerReason === "string" ? raw.blockerReason.trim() : "", 500) : "";
 
   let deadlineMode = VALID_DEADLINE_MODES.has(raw?.deadlineMode) ? raw.deadlineMode : "none";
-  let deadlineDate = deadlineMode === "date" && DAY_KEY_RE.test(String(raw?.deadlineDate || "")) ? String(raw.deadlineDate) : "";
+  let deadlineDate = deadlineMode === "date" && isValidIsoDay(String(raw?.deadlineDate || "")) ? String(raw.deadlineDate).trim() : "";
   let deadlineText = deadlineMode === "text" ? clip(typeof raw?.deadlineText === "string" ? raw.deadlineText.trim() : "", 120) : "";
   if (deadlineMode === "date" && !deadlineDate) deadlineMode = "none";
   if (deadlineMode === "text" && !deadlineText && typeof raw?.deadline === "string" && raw.deadline.trim()) {
     deadlineText = clip(raw.deadline.trim(), 120);
   }
+  if (deadlineMode === "text" && !deadlineText) deadlineMode = "none";
 
   const archivedAt = isArchived
-    ? clip(typeof raw?.archivedAt === "string" && raw.archivedAt ? raw.archivedAt : new Date().toISOString(), 40)
+    ? clip(typeof raw?.archivedAt === "string" && raw.archivedAt ? raw.archivedAt : (pure ? "" : new Date().toISOString()), 40)
     : undefined;
 
   const task = {
@@ -175,7 +196,7 @@ export function normalizeTaskServer(raw = {}, { isArchived = false, validProject
 
 export function taskFieldsFingerprint(task, isArchived = false) {
   if (!task) return "";
-  const norm = normalizeTaskServer(task, { isArchived });
+  const norm = normalizeTaskServer(task, { isArchived, pure: true });
   return JSON.stringify({
     name: norm.name,
     category: norm.category,
@@ -205,11 +226,23 @@ export function dailyActionsFingerprint(dailyActions = {}) {
   return JSON.stringify(canonical);
 }
 
-function stableJson(value) {
-  return JSON.stringify(value ?? null);
+function canonicalizeForJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeForJson);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const k of Object.keys(value).sort()) {
+      if (value[k] !== undefined) out[k] = canonicalizeForJson(value[k]);
+    }
+    return out;
+  }
+  return value ?? null;
 }
 
-const MERGEABLE_TASK_FIELDS = [
+function stableJson(value) {
+  return JSON.stringify(canonicalizeForJson(value));
+}
+
+const INDEPENDENT_MERGE_FIELDS = [
   "name",
   "category",
   "status",
@@ -219,12 +252,12 @@ const MERGEABLE_TASK_FIELDS = [
   "projectId",
   "description",
   "checklist",
-  "links",
-  "blocked",
-  "blockerReason",
-  "deadlineMode",
-  "deadlineDate",
-  "deadlineText"
+  "links"
+];
+
+const COUPLED_MERGE_GROUPS = [
+  ["blocked", "blockerReason"],
+  ["deadlineMode", "deadlineDate", "deadlineText"]
 ];
 
 function mergeSingleTaskThreeWay(ancEntry, srvEntry, cliEntry) {
@@ -242,9 +275,9 @@ function mergeSingleTaskThreeWay(ancEntry, srvEntry, cliEntry) {
     return { ok: false };
   }
 
-  const anc = normalizeTaskServer(ancEntry.task, { isArchived: ancEntry.isArchived });
-  const srv = normalizeTaskServer(srvEntry.task, { isArchived: srvEntry.isArchived });
-  const cli = normalizeTaskServer(cliEntry.task, { isArchived: cliEntry.isArchived });
+  const anc = normalizeTaskServer(ancEntry.task, { isArchived: ancEntry.isArchived, pure: true });
+  const srv = normalizeTaskServer(srvEntry.task, { isArchived: srvEntry.isArchived, pure: true });
+  const cli = normalizeTaskServer(cliEntry.task, { isArchived: cliEntry.isArchived, pure: true });
 
   // Merge archived flag
   let isArchived = srvEntry.isArchived;
@@ -263,18 +296,31 @@ function mergeSingleTaskThreeWay(ancEntry, srvEntry, cliEntry) {
     archivedAt: isArchived ? (cli.archivedAt || srv.archivedAt || new Date().toISOString()) : undefined
   };
 
-  for (const field of MERGEABLE_TASK_FIELDS) {
-    const aVal = anc[field] ?? null;
-    const sVal = srv[field] ?? null;
-    const cVal = cli[field] ?? null;
-    const aStr = stableJson(aVal);
-    const sStr = stableJson(sVal);
-    const cStr = stableJson(cVal);
+  for (const field of INDEPENDENT_MERGE_FIELDS) {
+    const aStr = stableJson(anc[field] ?? null);
+    const sStr = stableJson(srv[field] ?? null);
+    const cStr = stableJson(cli[field] ?? null);
 
     if (cStr === aStr) merged[field] = srv[field];
     else if (sStr === aStr) merged[field] = cli[field];
     else if (cStr === sStr) merged[field] = srv[field];
     else return { ok: false };
+  }
+
+  // Merge coupled field groups atomically (e.g. blocked+blockerReason, deadlineMode+Date+Text)
+  for (const group of COUPLED_MERGE_GROUPS) {
+    const pickGroup = (obj) => group.map((f) => obj[f] ?? null);
+    const aStr = stableJson(pickGroup(anc));
+    const sStr = stableJson(pickGroup(srv));
+    const cStr = stableJson(pickGroup(cli));
+
+    let source;
+    if (cStr === aStr) source = srv;
+    else if (sStr === aStr) source = cli;
+    else if (cStr === sStr) source = srv;
+    else return { ok: false };
+
+    for (const f of group) merged[f] = source[f];
   }
 
   // Day-by-day 3-way merge of dailyActions
@@ -371,7 +417,9 @@ export function mergeWorkspaceStatesThreeWay(ancestor, serverCurrent, clientInco
   const srvIdx = indexTasksForMerge(serverCurrent);
   const cliIdx = indexTasksForMerge(clientIncoming);
 
-  const allIds = [...new Set([...cliIdx.activeOrder, ...srvIdx.activeOrder, ...cliIdx.archivedOrder, ...srvIdx.archivedOrder, ...ancIdx.map.keys()])];
+  // Preserve server-created new top tasks ahead of client order while keeping client ordering for existing tasks
+  const srvNewActive = srvIdx.activeOrder.filter((id) => !ancIdx.map.has(id) && !cliIdx.map.has(id));
+  const allIds = [...new Set([...srvNewActive, ...cliIdx.activeOrder, ...srvIdx.activeOrder, ...cliIdx.archivedOrder, ...srvIdx.archivedOrder, ...ancIdx.map.keys()])];
   const mergedActive = [];
   const mergedArchived = [];
   const conflictingTaskIds = [];
@@ -399,10 +447,22 @@ export function mergeWorkspaceStatesThreeWay(ancestor, serverCurrent, clientInco
     return { ok: false, conflictingTaskIds: ["__inbox__"] };
   }
 
+  // True 3-way merge of categories so deletions/renames on one side are NOT resurrected by the other
+  const ancCats = Array.isArray(ancestor.categories) ? ancestor.categories.filter(Boolean) : [];
+  const srvCats = Array.isArray(serverCurrent.categories) ? serverCurrent.categories.filter(Boolean) : [];
+  const cliCats = Array.isArray(clientIncoming.categories) ? clientIncoming.categories.filter(Boolean) : [];
+  const srvCatSet = new Set(srvCats);
+  const cliCatSet = new Set(cliCats);
+  const cliRemovedCats = new Set(ancCats.filter((c) => !cliCatSet.has(c)));
+  const srvRemovedCats = new Set(ancCats.filter((c) => !srvCatSet.has(c)));
   const categories = [...new Set([
-    ...(Array.isArray(clientIncoming.categories) ? clientIncoming.categories : []),
-    ...(Array.isArray(serverCurrent.categories) ? serverCurrent.categories : [])
-  ].filter(Boolean))];
+    ...cliCats.filter((c) => !srvRemovedCats.has(c)),
+    ...srvCats.filter((c) => !cliRemovedCats.has(c))
+  ])];
+  // Ensure every surviving task's category remains listed
+  for (const t of [...mergedActive, ...mergedArchived]) {
+    if (t?.category && !categories.includes(t.category)) categories.push(t.category);
+  }
 
   const ancColors = ancestor.categoryColors || {};
   const srvColors = serverCurrent.categoryColors || {};
@@ -510,6 +570,86 @@ export async function ensureTaskSchema() {
 async function loadValidProjectIds(conn) {
   const [rows] = await conn.query("SELECT id FROM projects");
   return new Set(rows.map((r) => Number(r.id)));
+}
+
+/**
+ * Returns active project IDs the workspace owner (or super admin actor) is authorized to tag tasks with.
+ * Prevents arbitrary cross-department projectId injection into confidential projects or DingTalk groups.
+ */
+async function loadAllowedProjectIdsForWorkspace(conn, workspaceUserId, actor = null) {
+  if (actor && isSuperAdmin(actor)) {
+    const [rows] = await conn.query("SELECT id FROM projects WHERE status = 'active'");
+    return new Set(rows.map((r) => Number(r.id)));
+  }
+  const [rows] = await conn.query(
+    `SELECT DISTINCT p.id
+       FROM projects p
+       JOIN project_members pm ON pm.project_id = p.id
+      WHERE p.status = 'active'
+        AND pm.user_id = ?`,
+    [Number(workspaceUserId)]
+  );
+  return new Set(rows.map((r) => Number(r.id)));
+}
+
+async function batchInsertTasks(conn, tuples) {
+  for (let offset = 0; offset < tuples.length; offset += 200) {
+    await conn.query(TASK_INSERT_SQL, [tuples.slice(offset, offset + 200)]);
+  }
+}
+
+async function batchInsertDailyActions(conn, tuples) {
+  for (let offset = 0; offset < tuples.length; offset += 500) {
+    await conn.query(DAILY_INSERT_SQL, [tuples.slice(offset, offset + 500)]);
+  }
+}
+
+/**
+ * Safeguard for any unmigrated user_states row (tasks_migrated = 0) inside an active FOR UPDATE lock:
+ * migrates its JSON blob into `tasks` and `task_daily_actions` before any diff or single-task mutation.
+ */
+export async function ensureWorkspaceMigratedInTx(conn, userId, lockedRow) {
+  if (!lockedRow || Number(lockedRow.tasks_migrated) === 1) return false;
+  const validProjectIds = await loadValidProjectIds(conn);
+  const parsed = parseJsonSafe(lockedRow.data_json, {});
+  const seenIds = new Set();
+  const taskTuples = [];
+  const actionTuples = [];
+
+  const rawTasks = Array.isArray(parsed?.tasks) ? parsed.tasks : [];
+  rawTasks.forEach((raw, idx) => {
+    const norm = normalizeTaskServer(raw, { isArchived: false, validProjectIds });
+    if (!norm.name) return;
+    let id = norm.id;
+    while (seenIds.has(id)) id = genTaskId();
+    seenIds.add(id);
+    norm.id = id;
+    taskTuples.push(buildTaskInsertTuple(userId, norm, { isArchived: false, sortOrder: idx, actorUserId: userId }));
+    actionTuples.push(...buildDailyActionTuples(userId, norm.id, norm.dailyActions));
+  });
+
+  const rawArchived = Array.isArray(parsed?.archivedTasks) ? parsed.archivedTasks : [];
+  rawArchived.forEach((raw, idx) => {
+    const norm = normalizeTaskServer(raw, { isArchived: true, validProjectIds });
+    if (!norm.name) return;
+    let id = norm.id;
+    while (seenIds.has(id)) id = genTaskId();
+    seenIds.add(id);
+    norm.id = id;
+    taskTuples.push(buildTaskInsertTuple(userId, norm, { isArchived: true, sortOrder: idx, actorUserId: userId }));
+    actionTuples.push(...buildDailyActionTuples(userId, norm.id, norm.dailyActions));
+  });
+
+  await conn.query("DELETE FROM tasks WHERE workspace_user_id = ?", [userId]);
+  if (taskTuples.length) await batchInsertTasks(conn, taskTuples);
+  if (actionTuples.length) await batchInsertDailyActions(conn, actionTuples);
+
+  const meta = extractMetadataPayload(parsed);
+  await conn.query(
+    "UPDATE user_states SET data_json = ?, tasks_migrated = 1 WHERE user_id = ?",
+    [JSON.stringify(meta), userId]
+  );
+  return true;
 }
 
 function buildTaskInsertTuple(workspaceUserId, task, { isArchived, sortOrder, actorUserId }) {
@@ -650,12 +790,10 @@ export async function migrateJsonWorkspacesToRelational() {
       // Clear any partial prior rows for this user before inserting cleanly
       await conn.query("DELETE FROM tasks WHERE workspace_user_id = ?", [userId]);
       if (taskTuples.length) {
-        await conn.query(TASK_INSERT_SQL, [taskTuples]);
+        await batchInsertTasks(conn, taskTuples);
       }
       if (actionTuples.length) {
-        for (let offset = 0; offset < actionTuples.length; offset += 500) {
-          await conn.query(DAILY_INSERT_SQL, [actionTuples.slice(offset, offset + 500)]);
-        }
+        await batchInsertDailyActions(conn, actionTuples);
       }
 
       const meta = extractMetadataPayload(parsed);
@@ -766,39 +904,72 @@ export async function loadWorkspaceRelationalTasks(conn, userId, actor = null) {
 
   const tasks = [];
   const archivedTasks = [];
+  const sortOrderMap = new Map();
   for (const row of taskRows) {
+    sortOrderMap.set(String(row.id), Number(row.sort_order ?? 0));
     const hydrated = hydrateTaskRow(row, actionsByTask.get(row.id) || {}, actor);
     if (row.is_archived) archivedTasks.push(hydrated);
     else tasks.push(hydrated);
   }
-  return { tasks, archivedTasks };
+  return { tasks, archivedTasks, sortOrderMap };
 }
 
 /**
  * Syncs only added / modified / removed tasks and daily actions into MySQL
  * inside an active transaction, preserving untouched task versions and metadata.
  */
-export async function syncWorkspaceTasksDiff(conn, userId, previousState, nextState, actorUserId) {
-  const validProjectIds = await loadValidProjectIds(conn);
+export async function syncWorkspaceTasksDiff(
+  conn,
+  userId,
+  previousState,
+  nextState,
+  actorUserId,
+  { actor = null, dbSortOrderMap = null } = {}
+) {
+  const validProjectIds = await loadAllowedProjectIdsForWorkspace(conn, userId, actor);
 
   const prevMap = new Map();
   (previousState?.tasks || []).forEach((t, idx) => {
-    if (t?.id) prevMap.set(String(t.id), { task: t, isArchived: false, sortOrder: idx });
+    if (t?.id) {
+      const tid = String(t.id);
+      prevMap.set(tid, {
+        task: t,
+        isArchived: false,
+        sortOrder: dbSortOrderMap instanceof Map && dbSortOrderMap.has(tid) ? dbSortOrderMap.get(tid) : idx
+      });
+    }
   });
   (previousState?.archivedTasks || []).forEach((t, idx) => {
-    if (t?.id && !prevMap.has(String(t.id))) prevMap.set(String(t.id), { task: t, isArchived: true, sortOrder: idx });
+    if (t?.id && !prevMap.has(String(t.id))) {
+      const tid = String(t.id);
+      prevMap.set(tid, {
+        task: t,
+        isArchived: true,
+        sortOrder: dbSortOrderMap instanceof Map && dbSortOrderMap.has(tid) ? dbSortOrderMap.get(tid) : idx
+      });
+    }
   });
 
   const nextEntries = [];
   const seenIds = new Set();
   (nextState?.tasks || []).forEach((raw, idx) => {
-    const norm = normalizeTaskServer(raw, { isArchived: false, validProjectIds });
+    const prev = raw?.id ? prevMap.get(String(raw.id)) : null;
+    const norm = normalizeTaskServer(raw, {
+      isArchived: false,
+      validProjectIds,
+      preservedProjectId: prev?.task?.projectId || null
+    });
     if (!norm.name || seenIds.has(norm.id)) return;
     seenIds.add(norm.id);
     nextEntries.push({ task: norm, isArchived: false, sortOrder: idx });
   });
   (nextState?.archivedTasks || []).forEach((raw, idx) => {
-    const norm = normalizeTaskServer(raw, { isArchived: true, validProjectIds });
+    const prev = raw?.id ? prevMap.get(String(raw.id)) : null;
+    const norm = normalizeTaskServer(raw, {
+      isArchived: true,
+      validProjectIds,
+      preservedProjectId: prev?.task?.projectId || null
+    });
     if (!norm.name || seenIds.has(norm.id)) return;
     seenIds.add(norm.id);
     nextEntries.push({ task: norm, isArchived: true, sortOrder: idx });
@@ -809,14 +980,42 @@ export async function syncWorkspaceTasksDiff(conn, userId, previousState, nextSt
     if (!seenIds.has(prevId)) deletedIds.push(prevId);
   }
   if (deletedIds.length) {
-    await conn.query(
-      "DELETE FROM tasks WHERE workspace_user_id = ? AND id IN (?)",
-      [userId, deletedIds]
-    );
+    for (let offset = 0; offset < deletedIds.length; offset += 200) {
+      const chunk = deletedIds.slice(offset, offset + 200);
+      await conn.query(
+        "DELETE FROM tasks WHERE workspace_user_id = ? AND id IN (?)",
+        [userId, chunk]
+      );
+      await conn.query(
+        "DELETE FROM task_comments WHERE workspace_user_id = ? AND task_id IN (?)",
+        [userId, chunk]
+      );
+    }
+    // Remove unread notifications pointing to deleted tasks so users don't hit 404 dead links
+    for (const delId of deletedIds.slice(0, 50)) {
+      const esc = String(delId).replace(/[\\%_]/g, (c) => `\\${c}`);
+      await conn.query(
+        `DELETE FROM notifications
+          WHERE workspace_user_id = ?
+            AND read_at IS NULL
+            AND (
+              source_key LIKE ? ESCAPE '\\\\'
+              OR source_key LIKE ? ESCAPE '\\\\'
+              OR source_key LIKE ? ESCAPE '\\\\'
+            )`,
+        [
+          userId,
+          `${userId}:task:${esc}:%`,
+          `${userId}:plan:${esc}:%`,
+          `${userId}:comment:${esc}:%`
+        ]
+      );
+    }
   }
 
   const insertTaskTuples = [];
   const insertActionTuples = [];
+  const sortOrderOnlyUpdates = [];
 
   for (const entry of nextEntries) {
     const { task, isArchived, sortOrder } = entry;
@@ -874,28 +1073,43 @@ export async function syncWorkspaceTasksDiff(conn, userId, previousState, nextSt
         insertActionTuples.push(...buildDailyActionTuples(userId, task.id, task.dailyActions));
       }
     } else if (orderChanged) {
-      await conn.query(
-        "UPDATE tasks SET sort_order = ? WHERE workspace_user_id = ? AND id = ?",
-        [sortOrder, userId, task.id]
-      );
+      sortOrderOnlyUpdates.push({ id: task.id, sortOrder });
     }
   }
 
+  // Batch sort_order-only updates in a single CASE statement per chunk, preserving untouched updated_at timestamps
+  for (let offset = 0; offset < sortOrderOnlyUpdates.length; offset += 200) {
+    const chunk = sortOrderOnlyUpdates.slice(offset, offset + 200);
+    const caseParts = [];
+    const params = [];
+    const ids = [];
+    for (const item of chunk) {
+      caseParts.push("WHEN ? THEN ?");
+      params.push(item.id, item.sortOrder);
+      ids.push(item.id);
+    }
+    params.push(userId, ids);
+    await conn.query(
+      `UPDATE tasks
+          SET sort_order = CASE id ${caseParts.join(" ")} END,
+              updated_at = updated_at
+        WHERE workspace_user_id = ? AND id IN (?)`,
+      params
+    );
+  }
+
   if (insertTaskTuples.length) {
-    await conn.query(TASK_INSERT_SQL, [insertTaskTuples]);
+    await batchInsertTasks(conn, insertTaskTuples);
   }
   if (insertActionTuples.length) {
-    for (let offset = 0; offset < insertActionTuples.length; offset += 500) {
-      await conn.query(DAILY_INSERT_SQL, [insertActionTuples.slice(offset, offset + 500)]);
-    }
+    await batchInsertDailyActions(conn, insertActionTuples);
   }
 }
 
 // ---- Single-Task Atomic Co-Editing (Project & Multi-User Safe) ----
 
-export async function getSingleRelationalTask(workspaceUserId, taskId, actor = null) {
-  const pool = getDbPool();
-  const [rows] = await pool.query(
+async function querySingleRelationalTaskOnConn(conn, workspaceUserId, taskId, actor = null) {
+  const [rows] = await conn.query(
     `SELECT t.*,
             upd.username AS updated_by_username,
             upd.display_name AS updated_by_display_name
@@ -907,7 +1121,7 @@ export async function getSingleRelationalTask(workspaceUserId, taskId, actor = n
   );
   if (!rows.length) return { task: null, archived: false };
 
-  const [actionRows] = await pool.query(
+  const [actionRows] = await conn.query(
     `SELECT day_key, sort_order, title, content, status, done, handled_at, handled_reason, deferred_from
        FROM task_daily_actions
       WHERE workspace_user_id = ? AND task_id = ?
@@ -927,17 +1141,56 @@ export async function getSingleRelationalTask(workspaceUserId, taskId, actor = n
   };
 }
 
-async function snapshotWorkspaceHistoryBeforeMutation(conn, workspaceUserId, actorUserId) {
-  await conn.query(
+export async function getSingleRelationalTask(workspaceUserId, taskId, actor = null, externalConn = null) {
+  if (externalConn) {
+    return querySingleRelationalTaskOnConn(externalConn, workspaceUserId, taskId, actor);
+  }
+  const pool = getDbPool();
+  const conn = await pool.getConnection();
+  try {
+    await conn.query("SET TRANSACTION READ ONLY");
+    await conn.beginTransaction();
+    const result = await querySingleRelationalTaskOnConn(conn, workspaceUserId, taskId, actor);
+    await conn.commit();
+    return result;
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function ensureUserStateRowExists(workspaceUserId) {
+  const pool = getDbPool();
+  await pool.query(
     "INSERT IGNORE INTO user_states (user_id, data_json, revision, tasks_migrated) VALUES (?, '{}', 0, 1)",
     [workspaceUserId]
   );
+}
+
+async function lockAndEnsureWorkspaceInTx(conn, workspaceUserId) {
   const [wsRows] = await conn.query(
-    "SELECT data_json, revision FROM user_states WHERE user_id = ? FOR UPDATE",
+    "SELECT data_json, revision, tasks_migrated FROM user_states WHERE user_id = ? FOR UPDATE",
     [workspaceUserId]
   );
-  const currentRevision = Number(wsRows[0]?.revision || 0);
-  const meta = extractMetadataPayload(parseJsonSafe(wsRows[0]?.data_json, {}));
+  if (!wsRows.length) {
+    throw Object.assign(new Error("目标工作台不存在"), { code: "NOT_FOUND" });
+  }
+  if (Number(wsRows[0].tasks_migrated) === 0) {
+    await ensureWorkspaceMigratedInTx(conn, workspaceUserId, wsRows[0]);
+    const [refreshed] = await conn.query(
+      "SELECT data_json, revision, tasks_migrated FROM user_states WHERE user_id = ? FOR UPDATE",
+      [workspaceUserId]
+    );
+    return refreshed[0];
+  }
+  return wsRows[0];
+}
+
+async function commitWorkspaceHistorySnapshot(conn, workspaceUserId, lockedRow, actorUserId) {
+  const currentRevision = Number(lockedRow?.revision || 0);
+  const meta = extractMetadataPayload(parseJsonSafe(lockedRow?.data_json, {}));
   const { tasks, archivedTasks } = await loadWorkspaceRelationalTasks(conn, workspaceUserId);
   const fullBeforeState = { ...meta, tasks, archivedTasks };
 
@@ -975,13 +1228,15 @@ export async function patchTaskRelational({
 }) {
   const wsId = Number(workspaceUserId);
   const safeTaskId = String(taskId || "").trim();
+  await ensureUserStateRowExists(wsId);
   const pool = getDbPool();
   const conn = await pool.getConnection();
 
   try {
     await conn.beginTransaction();
 
-    const { nextRevision, fullBeforeState } = await snapshotWorkspaceHistoryBeforeMutation(conn, wsId, actorUserId);
+    // Lock workspace row & ensure relational migration first (consistent lock ordering: user_states -> tasks)
+    const lockedWs = await lockAndEnsureWorkspaceInTx(conn, wsId);
 
     const [rows] = await conn.query(
       "SELECT * FROM tasks WHERE workspace_user_id = ? AND id = ? FOR UPDATE",
@@ -1011,10 +1266,19 @@ export async function patchTaskRelational({
       });
     }
 
-    const validProjectIds = allowProjectChange ? await loadValidProjectIds(conn) : null;
+    const wasArchived = Boolean(row.is_archived);
     const isArchived = patch.isArchived !== undefined && allowProjectChange
       ? Boolean(patch.isArchived)
-      : Boolean(row.is_archived);
+      : wasArchived;
+
+    // Prevent silent no-op edits or co-editor mutations on archived tasks
+    if (wasArchived && isArchived) {
+      throw Object.assign(new Error("已归档任务处于只读状态，请先恢复到进行中后再编辑"), { code: "INVALID_TASK" });
+    }
+
+    const validProjectIds = allowProjectChange
+      ? await loadAllowedProjectIdsForWorkspace(conn, wsId, actor)
+      : null;
 
     const mergedRaw = {
       ...existingTask,
@@ -1035,10 +1299,31 @@ export async function patchTaskRelational({
       ...(allowProjectChange && patch.projectId !== undefined ? { projectId: patch.projectId } : {})
     };
 
-    const nextTask = normalizeTaskServer(mergedRaw, { isArchived, validProjectIds });
+    const nextTask = normalizeTaskServer(mergedRaw, {
+      isArchived,
+      validProjectIds,
+      preservedProjectId: existingTask.projectId || null
+    });
     if (!nextTask.name) {
       throw Object.assign(new Error("任务名称不能为空"), { code: "INVALID_TASK" });
     }
+
+    // No-op guard: skip redundant history snapshot & version bump if nothing actually changed
+    if (
+      wasArchived === isArchived &&
+      taskFieldsFingerprint(existingTask, wasArchived) === taskFieldsFingerprint(nextTask, isArchived)
+    ) {
+      await conn.commit();
+      return {
+        task: existingTask,
+        archived: isArchived,
+        revision: Number(lockedWs.revision || 0),
+        events: { createdMentions: [], newlyBlocked: [] }
+      };
+    }
+
+    // Only write history snapshot AFTER all validations & conflict checks succeed
+    const { nextRevision, fullBeforeState } = await commitWorkspaceHistorySnapshot(conn, wsId, lockedWs, actorUserId);
 
     await conn.query(
       `UPDATE tasks
@@ -1071,11 +1356,15 @@ export async function patchTaskRelational({
       ]
     );
 
+    const hasInActive = fullBeforeState.tasks.some((t) => t.id === safeTaskId);
+    const afterTasksForMentions = isArchived
+      ? fullBeforeState.tasks.filter((t) => t.id !== safeTaskId)
+      : (hasInActive
+          ? fullBeforeState.tasks.map((t) => (t.id === safeTaskId ? nextTask : t))
+          : [nextTask, ...fullBeforeState.tasks]);
     const afterStateForMentions = {
       ...fullBeforeState,
-      tasks: isArchived
-        ? fullBeforeState.tasks.filter((t) => t.id !== safeTaskId)
-        : fullBeforeState.tasks.map((t) => (t.id === safeTaskId ? nextTask : t))
+      tasks: afterTasksForMentions
     };
     const createdMentions = await createMentionNotifications(conn, {
       actorUserId,
@@ -1084,7 +1373,7 @@ export async function patchTaskRelational({
       afterState: afterStateForMentions
     });
 
-    const newlyBlocked = nextTask.blocked && nextTask.status !== "已完成" && (!existingTask.blocked || existingTask.blockerReason !== nextTask.blockerReason)
+    const newlyBlocked = !isArchived && nextTask.blocked && nextTask.status !== "已完成" && (!existingTask.blocked || existingTask.blockerReason !== nextTask.blockerReason)
       ? [nextTask]
       : [];
 
@@ -1124,18 +1413,19 @@ export async function saveTaskDayPlansRelational({
   const wsId = Number(workspaceUserId);
   const safeTaskId = String(taskId || "").trim();
   const safeDay = String(day || "").trim();
-  if (!DAY_KEY_RE.test(safeDay)) {
+  if (!isValidIsoDay(safeDay)) {
     throw Object.assign(new Error("日期格式必须为 YYYY-MM-DD"), { code: "INVALID_DAY" });
   }
 
   const normalizedItems = (Array.isArray(items) ? items : [items]).map(normalizePlanItemServer).filter(Boolean).slice(0, 50);
+  await ensureUserStateRowExists(wsId);
   const pool = getDbPool();
   const conn = await pool.getConnection();
 
   try {
     await conn.beginTransaction();
 
-    const { nextRevision, fullBeforeState } = await snapshotWorkspaceHistoryBeforeMutation(conn, wsId, actorUserId);
+    const lockedWs = await lockAndEnsureWorkspaceInTx(conn, wsId);
 
     const [rows] = await conn.query(
       "SELECT * FROM tasks WHERE workspace_user_id = ? AND id = ? FOR UPDATE",
@@ -1146,14 +1436,21 @@ export async function saveTaskDayPlansRelational({
     }
 
     const row = rows[0];
+    if (row.is_archived) {
+      throw Object.assign(new Error("已归档任务处于只读状态，请先恢复后再修改排期"), { code: "INVALID_TASK" });
+    }
+
     const currentVersion = Number(row.version || 1);
     if (baseVersion !== null && baseVersion !== undefined && Number(baseVersion) !== currentVersion) {
-      const latest = await getSingleRelationalTask(wsId, safeTaskId, actor);
+      // Read latest task on the SAME transaction connection `conn` (fixes connection-pool deadlock!)
+      const latest = await querySingleRelationalTaskOnConn(conn, wsId, safeTaskId, actor);
       throw Object.assign(new Error("该任务已被其他成员更新，请刷新后重试"), {
         code: "TASK_CONFLICT",
         latestTask: latest.task
       });
     }
+
+    const { nextRevision, fullBeforeState } = await commitWorkspaceHistorySnapshot(conn, wsId, lockedWs, actorUserId);
 
     await conn.query(
       "DELETE FROM task_daily_actions WHERE workspace_user_id = ? AND task_id = ? AND day_key = ?",
@@ -1230,32 +1527,68 @@ export async function saveTaskDayPlansRelational({
 }
 
 export async function createProjectTaskRelational({ actor, projectId, payload = {} }) {
-  const wsId = Number(actor.id);
   const pid = Number(projectId);
+  const requestedAssignee = payload.assigneeUserId !== undefined && payload.assigneeUserId !== null && payload.assigneeUserId !== ""
+    ? Number(payload.assigneeUserId)
+    : Number(actor.id);
+  const wsId = Number.isInteger(requestedAssignee) && requestedAssignee > 0 ? requestedAssignee : Number(actor.id);
+
+  await ensureUserStateRowExists(wsId);
   const pool = getDbPool();
   const conn = await pool.getConnection();
 
   try {
     await conn.beginTransaction();
 
-    const { nextRevision, fullBeforeState } = await snapshotWorkspaceHistoryBeforeMutation(conn, wsId, actor.id);
-    const validProjectIds = await loadValidProjectIds(conn);
-    if (!validProjectIds.has(pid)) {
+    // Validate active project & assignee membership BEFORE snapshotting history
+    const [projRows] = await conn.query(
+      "SELECT id, status FROM projects WHERE id = ? LIMIT 1",
+      [pid]
+    );
+    if (!projRows.length) {
       throw Object.assign(new Error("项目组不存在"), { code: "PROJECT_NOT_FOUND" });
     }
+    if (projRows[0].status !== "active") {
+      throw Object.assign(new Error("已归档项目无法新建任务，请先重新启用项目"), { code: "INVALID_TASK" });
+    }
+
+    // Assignee must be an active member of this project (or self if actor is super admin)
+    const [assigneeRows] = await conn.query(
+      `SELECT u.id, u.display_name, u.username, u.is_active,
+              EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id = ? AND pm.user_id = u.id) AS is_member
+         FROM users u
+        WHERE u.id = ?
+        LIMIT 1`,
+      [pid, wsId]
+    );
+    if (!assigneeRows.length || !assigneeRows[0].is_active) {
+      throw Object.assign(new Error("指定的任务归属成员不存在或已停用"), { code: "INVALID_TASK" });
+    }
+    if (!assigneeRows[0].is_member && !(wsId === Number(actor.id) && isSuperAdmin(actor))) {
+      throw Object.assign(new Error("只能将项目任务指派给当前项目组成员"), { code: "FORBIDDEN" });
+    }
+
+    const assignee = assigneeRows[0];
+    const defaultResponsible = assignee.display_name || assignee.username || actor.displayName || actor.username || "我";
 
     const task = normalizeTaskServer(
       {
         ...payload,
         id: genTaskId(),
         projectId: pid,
-        responsible: payload.responsible || actor.displayName || actor.username || "我"
+        version: 1,
+        responsible: payload.responsible || defaultResponsible
       },
-      { isArchived: false, validProjectIds }
+      { isArchived: false, validProjectIds: new Set([pid]) }
     );
+    // Force initial version = 1 (guards against INT UNSIGNED overflow from client payloads)
+    task.version = 1;
     if (!task.name) {
       throw Object.assign(new Error("任务名称不能为空"), { code: "INVALID_TASK" });
     }
+
+    const lockedWs = await lockAndEnsureWorkspaceInTx(conn, wsId);
+    const { nextRevision, fullBeforeState } = await commitWorkspaceHistorySnapshot(conn, wsId, lockedWs, actor.id);
 
     const [orderRows] = await conn.query(
       "SELECT COALESCE(MIN(sort_order), 0) - 1 AS next_sort FROM tasks WHERE workspace_user_id = ? AND is_archived = 0",
@@ -1266,7 +1599,7 @@ export async function createProjectTaskRelational({ actor, projectId, payload = 
     await conn.query(TASK_INSERT_SQL, [[buildTaskInsertTuple(wsId, task, { isArchived: false, sortOrder, actorUserId: actor.id })]]);
     const actionTuples = buildDailyActionTuples(wsId, task.id, task.dailyActions);
     if (actionTuples.length) {
-      await conn.query(DAILY_INSERT_SQL, [actionTuples]);
+      await batchInsertDailyActions(conn, actionTuples);
     }
 
     const afterState = { ...fullBeforeState, tasks: [task, ...fullBeforeState.tasks] };
@@ -1289,6 +1622,7 @@ export async function createProjectTaskRelational({ actor, projectId, payload = 
     await conn.commit();
     return {
       task: hydrateTaskRow(inserted[0], task.dailyActions, actor),
+      workspaceUserId: wsId,
       revision: nextRevision,
       events: { createdMentions, newlyBlocked }
     };
@@ -1302,24 +1636,20 @@ export async function createProjectTaskRelational({ actor, projectId, payload = 
 
 // ---- Pure SQL Indexed BI Analytics Engine ----
 
-function shiftIsoDayLocal(dayStr, delta) {
-  const dt = new Date(`${dayStr}T00:00:00`);
-  if (Number.isNaN(dt.getTime())) return dayStr;
-  dt.setDate(dt.getDate() + delta);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
-}
-
-export async function getAnalyticsOverview({ users = [], projectId = null, todayKey = "", days = 14 }) {
-  const safeDays = Math.max(7, Math.min(Number(days) || 14, 30));
-  const today = DAY_KEY_RE.test(todayKey) ? todayKey : new Date().toISOString().slice(0, 10);
-  const startDay = shiftIsoDayLocal(today, -(safeDays - 1));
-  const soonEnd = shiftIsoDayLocal(today, 3);
+export async function getAnalyticsOverview({ users = [], projectId = null, visibleProjectIds = null, todayKey = "", days = 14 }) {
+  const safeDays = clampInt(days, 14, 7, 30);
+  const today = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+  const startDay = shiftIsoDay(today, -(safeDays - 1));
+  const soonEnd = shiftIsoDay(today, 3);
   const userIds = users.map((u) => Number(u.id)).filter((id) => Number.isInteger(id) && id > 0);
   const pid = projectId ? Number(projectId) : null;
+  const visiblePidList = Array.isArray(visibleProjectIds)
+    ? visibleProjectIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)
+    : (visibleProjectIds instanceof Set ? [...visibleProjectIds].map(Number).filter((id) => Number.isInteger(id) && id > 0) : null);
 
   const emptyTrend = [];
   for (let i = 0; i < safeDays; i += 1) {
-    emptyTrend.push({ day: shiftIsoDayLocal(startDay, i), total: 0, done: 0 });
+    emptyTrend.push({ day: shiftIsoDay(startDay, i), total: 0, done: 0 });
   }
 
   if (!userIds.length) {
@@ -1349,66 +1679,139 @@ export async function getAnalyticsOverview({ users = [], projectId = null, today
   const projectClause = pid ? " AND t.project_id = ?" : "";
   const baseParams = pid ? [userIds, pid] : [userIds];
 
-  // 1. Summary KPIs
-  const [summaryRows] = await pool.query(
-    `SELECT
-       COALESCE(SUM(CASE WHEN t.is_archived = 0 THEN 1 ELSE 0 END), 0) AS active_tasks,
-       COALESCE(SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END), 0) AS completed_tasks,
-       COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS blocked_tasks,
-       COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END), 0) AS overdue_tasks,
-       COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date BETWEEN ? AND ? THEN 1 ELSE 0 END), 0) AS due_soon_tasks
-     FROM tasks t
-    WHERE t.workspace_user_id IN (?)${projectClause}`,
-    [today, today, soonEnd, ...baseParams]
-  );
+  // Build projectBreakdown query with visibility scoping (prevents leaking confidential project names)
+  const runProjectBreakdown = async () => {
+    if (visiblePidList && !visiblePidList.length) return [[]];
+    const extraClauses = [];
+    const params = [today, userIds];
+    if (pid) {
+      extraClauses.push("AND t.project_id = ?");
+      params.push(pid);
+    } else {
+      extraClauses.push("AND p.status = 'active'");
+    }
+    if (visiblePidList) {
+      extraClauses.push("AND p.id IN (?)");
+      params.push(visiblePidList);
+    }
+    return pool.query(
+      `SELECT p.id AS project_id, p.name, p.color, p.code,
+              COUNT(*) AS total_tasks,
+              SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS active_tasks,
+              SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END) AS completed_tasks,
+              SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS blocked_tasks,
+              SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END) AS overdue_tasks
+         FROM tasks t
+         JOIN projects p ON p.id = t.project_id
+        WHERE t.workspace_user_id IN (?) ${extraClauses.join(" ")}
+        GROUP BY p.id, p.name, p.color, p.code
+        ORDER BY active_tasks DESC, total_tasks DESC
+        LIMIT 12`,
+      params
+    );
+  };
 
-  // 2. Status breakdown (active tasks)
-  const [statusRows] = await pool.query(
-    `SELECT t.status, COUNT(*) AS cnt
+  // Run independent BI aggregations concurrently via Promise.all
+  const [
+    [summaryRows],
+    [statusRows],
+    [priorityRows],
+    [categoryRows],
+    [trendRows],
+    [deptTaskRows],
+    [deptPlanRows],
+    [projectRows]
+  ] = await Promise.all([
+    // 1. Summary KPIs (unified: activeTasks strictly excludes status = '已完成' to avoid double counting)
+    pool.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS active_tasks,
+         COALESCE(SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END), 0) AS completed_tasks,
+         COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS blocked_tasks,
+         COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END), 0) AS overdue_tasks,
+         COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date BETWEEN ? AND ? THEN 1 ELSE 0 END), 0) AS due_soon_tasks
        FROM tasks t
-      WHERE t.workspace_user_id IN (?) AND t.is_archived = 0${projectClause}
-      GROUP BY t.status`,
-    baseParams
-  );
-
-  // 3. Priority breakdown (active unfinished tasks)
-  const [priorityRows] = await pool.query(
-    `SELECT t.priority, COUNT(*) AS cnt
-       FROM tasks t
-      WHERE t.workspace_user_id IN (?) AND t.is_archived = 0 AND t.status <> '已完成'${projectClause}
-      GROUP BY t.priority`,
-    baseParams
-  );
-
-  // 4. Category distribution (top 10)
-  const [categoryRows] = await pool.query(
-    `SELECT t.category,
-            COUNT(*) AS total_cnt,
-            SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS active_cnt,
-            SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END) AS done_cnt,
-            SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS blocked_cnt
-       FROM tasks t
-      WHERE t.workspace_user_id IN (?)${projectClause}
-      GROUP BY t.category
-      ORDER BY total_cnt DESC
-      LIMIT 10`,
-    baseParams
-  );
-
-  // 5. Daily plan trend over last N days
-  const [trendRows] = await pool.query(
-    `SELECT tda.day_key,
-            COUNT(*) AS total_plans,
-            SUM(CASE WHEN tda.done = 1 OR tda.status = 'done' THEN 1 ELSE 0 END) AS done_plans
-       FROM task_daily_actions tda
-       JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
-      WHERE tda.workspace_user_id IN (?)
-        AND tda.status <> 'canceled'
-        AND tda.day_key BETWEEN ? AND ?${projectClause}
-      GROUP BY tda.day_key
-      ORDER BY tda.day_key ASC`,
-    pid ? [userIds, startDay, today, pid] : [userIds, startDay, today]
-  );
+      WHERE t.workspace_user_id IN (?)${projectClause}`,
+      [today, today, soonEnd, ...baseParams]
+    ),
+    // 2. Status breakdown (non-archived tasks)
+    pool.query(
+      `SELECT t.status, COUNT(*) AS cnt
+         FROM tasks t
+        WHERE t.workspace_user_id IN (?) AND t.is_archived = 0${projectClause}
+        GROUP BY t.status`,
+      baseParams
+    ),
+    // 3. Priority breakdown (active unfinished tasks)
+    pool.query(
+      `SELECT t.priority, COUNT(*) AS cnt
+         FROM tasks t
+        WHERE t.workspace_user_id IN (?) AND t.is_archived = 0 AND t.status <> '已完成'${projectClause}
+        GROUP BY t.priority`,
+      baseParams
+    ),
+    // 4. Category distribution (top 10)
+    pool.query(
+      `SELECT t.category,
+              COUNT(*) AS total_cnt,
+              SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS active_cnt,
+              SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END) AS done_cnt,
+              SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS blocked_cnt
+         FROM tasks t
+        WHERE t.workspace_user_id IN (?)${projectClause}
+        GROUP BY t.category
+        ORDER BY total_cnt DESC
+        LIMIT 10`,
+      baseParams
+    ),
+    // 5. Daily plan trend over last N days (includes archived tasks' daily actions)
+    pool.query(
+      `SELECT tda.day_key,
+              COUNT(*) AS total_plans,
+              SUM(CASE WHEN tda.done = 1 OR tda.status = 'done' THEN 1 ELSE 0 END) AS done_plans
+         FROM task_daily_actions tda
+         JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
+        WHERE tda.workspace_user_id IN (?)
+          AND tda.status <> 'canceled'
+          AND tda.day_key BETWEEN ? AND ?${projectClause}
+        GROUP BY tda.day_key
+        ORDER BY tda.day_key ASC`,
+      pid ? [userIds, startDay, today, pid] : [userIds, startDay, today]
+    ),
+    // 6a. Department workload & completion breakdown
+    pool.query(
+      `SELECT u.department_id AS dept_id,
+              d.name AS dept_name,
+              COUNT(DISTINCT u.id) AS active_members,
+              COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS active_tasks,
+              COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND (t.is_archived = 1 OR t.status = '已完成') THEN 1 ELSE 0 END), 0) AS completed_tasks,
+              COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS blocked_tasks,
+              COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END), 0) AS overdue_tasks
+         FROM users u
+         LEFT JOIN departments d ON d.id = u.department_id
+         LEFT JOIN tasks t ON t.workspace_user_id = u.id${pid ? " AND t.project_id = ?" : ""}
+        WHERE u.id IN (?)
+        GROUP BY u.department_id, d.name
+        ORDER BY active_tasks DESC, active_members DESC`,
+      pid ? [today, pid, userIds] : [today, userIds]
+    ),
+    // 6b. Department daily plans
+    pool.query(
+      `SELECT u.department_id AS dept_id,
+              COUNT(*) AS plan_total,
+              SUM(CASE WHEN tda.done = 1 OR tda.status = 'done' THEN 1 ELSE 0 END) AS plan_done
+         FROM task_daily_actions tda
+         JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
+         JOIN users u ON u.id = tda.workspace_user_id
+        WHERE tda.workspace_user_id IN (?)
+          AND tda.status <> 'canceled'
+          AND tda.day_key BETWEEN ? AND ?${projectClause}
+        GROUP BY u.department_id`,
+      pid ? [userIds, startDay, today, pid] : [userIds, startDay, today]
+    ),
+    // 7. Scoped project breakdown
+    runProjectBreakdown()
+  ]);
 
   const trendMap = new Map(trendRows.map((r) => [r.day_key, { total: Number(r.total_plans || 0), done: Number(r.done_plans || 0) }]));
   let periodPlanTotal = 0;
@@ -1422,37 +1825,6 @@ export async function getAnalyticsOverview({ users = [], projectId = null, today
     return { day: slot.day, total, done };
   });
 
-  // 6. Department workload & completion breakdown
-  const [deptTaskRows] = await pool.query(
-    `SELECT u.department_id AS dept_id,
-            d.name AS dept_name,
-            COUNT(DISTINCT u.id) AS active_members,
-            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS active_tasks,
-            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND (t.is_archived = 1 OR t.status = '已完成') THEN 1 ELSE 0 END), 0) AS completed_tasks,
-            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS blocked_tasks,
-            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END), 0) AS overdue_tasks
-       FROM users u
-       LEFT JOIN departments d ON d.id = u.department_id
-       LEFT JOIN tasks t ON t.workspace_user_id = u.id${pid ? " AND t.project_id = ?" : ""}
-      WHERE u.id IN (?)
-      GROUP BY u.department_id, d.name
-      ORDER BY active_tasks DESC, active_members DESC`,
-    pid ? [today, pid, userIds] : [today, userIds]
-  );
-
-  const [deptPlanRows] = await pool.query(
-    `SELECT u.department_id AS dept_id,
-            COUNT(*) AS plan_total,
-            SUM(CASE WHEN tda.done = 1 OR tda.status = 'done' THEN 1 ELSE 0 END) AS plan_done
-       FROM task_daily_actions tda
-       JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
-       JOIN users u ON u.id = tda.workspace_user_id
-      WHERE tda.workspace_user_id IN (?)
-        AND tda.status <> 'canceled'
-        AND tda.day_key BETWEEN ? AND ?${projectClause}
-      GROUP BY u.department_id`,
-    pid ? [userIds, startDay, today, pid] : [userIds, startDay, today]
-  );
   const deptPlanMap = new Map(deptPlanRows.map((r) => [Number(r.dept_id || 0), { total: Number(r.plan_total || 0), done: Number(r.plan_done || 0) }]));
 
   const departmentBreakdown = deptTaskRows.map((r) => {
@@ -1460,7 +1832,7 @@ export async function getAnalyticsOverview({ users = [], projectId = null, today
     const plans = deptPlanMap.get(deptId) || { total: 0, done: 0 };
     return {
       departmentId: deptId || null,
-      departmentName: r.dept_name || "公司管理层 / 未分配",
+      departmentName: r.dept_name || "管理层 / 未分配部门",
       memberCount: Number(r.active_members || 0),
       activeTasks: Number(r.active_tasks || 0),
       completedTasks: Number(r.completed_tasks || 0),
@@ -1471,23 +1843,6 @@ export async function getAnalyticsOverview({ users = [], projectId = null, today
       completionRate: plans.total > 0 ? Math.round((plans.done / plans.total) * 100) : null
     };
   });
-
-  // 7. Project breakdown across visible tasks
-  const [projectRows] = await pool.query(
-    `SELECT p.id AS project_id, p.name, p.color, p.code,
-            COUNT(*) AS total_tasks,
-            SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS active_tasks,
-            SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END) AS completed_tasks,
-            SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS blocked_tasks,
-            SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END) AS overdue_tasks
-       FROM tasks t
-       JOIN projects p ON p.id = t.project_id
-      WHERE t.workspace_user_id IN (?) AND p.status = 'active'${projectClause}
-      GROUP BY p.id, p.name, p.color, p.code
-      ORDER BY active_tasks DESC, total_tasks DESC
-      LIMIT 12`,
-    [today, ...baseParams]
-  );
 
   const s = summaryRows[0] || {};
   return {

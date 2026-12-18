@@ -31,28 +31,40 @@ export function PlanDrawer({
   currentUser,
   onClose,
   onRequestCloseWithDirty,
+  onAskConfirm,
   onSave,
   onClear,
   onMoveItem,
-  onCompleteMentionPlan
+  onCompleteMentionPlan,
+  onToast
 }) {
   const [items, setItems] = useState(() => [makeEditorItem()]);
   const [rescheduleIndex, setRescheduleIndex] = useState(null);
   const [rescheduleDate, setRescheduleDate] = useState("");
   const initialSnapshotRef = useRef("");
+  const initKeyRef = useRef("");
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !task?.id || !day) {
+      initKeyRef.current = "";
+      return;
+    }
+    const nextKey = `${task.id}:${day}`;
+    if (initKeyRef.current === nextKey) return;
+    initKeyRef.current = nextKey;
     const prepared = initialItems?.length ? initialItems.map((item) => makeEditorItem(item)) : [makeEditorItem()];
     setItems(prepared);
     initialSnapshotRef.current = JSON.stringify(normalizePlanItems(prepared));
     setRescheduleIndex(null);
     setRescheduleDate(day ? shiftDayKey(day, 1) : "");
-  }, [open, initialItems, day]);
+  }, [open, task?.id, day, initialItems]);
+
+  function isDirty() {
+    return JSON.stringify(normalizePlanItems(items)) !== initialSnapshotRef.current;
+  }
 
   function handleCloseAttempt() {
-    const currentSnapshot = JSON.stringify(normalizePlanItems(items));
-    if (currentSnapshot !== initialSnapshotRef.current) {
+    if (isDirty()) {
       onRequestCloseWithDirty?.(() => onClose());
       return;
     }
@@ -76,8 +88,8 @@ export function PlanDrawer({
     setItems((current) => current.map((item, idx) => {
       if (idx !== index) return item;
       const combined = [item.title, item.content].filter(Boolean).join(" ");
-      if (isUserMentionedInText(combined, user)) return item;
-      return { ...item, content: appendUserMention(item.content, user) };
+      if (isUserMentionedInText(combined, user, mentionUsers)) return item;
+      return { ...item, content: appendUserMention(item.content, user, mentionUsers) };
     }));
   }
 
@@ -86,8 +98,8 @@ export function PlanDrawer({
       if (idx !== index) return item;
       return {
         ...item,
-        title: removeUserMention(item.title, user),
-        content: removeUserMention(item.content, user)
+        title: removeUserMention(item.title, user, mentionUsers),
+        content: removeUserMention(item.content, user, mentionUsers)
       };
     }));
   }
@@ -122,7 +134,35 @@ export function PlanDrawer({
 
   function handleSave() {
     const valid = normalizePlanItems(items);
+    initialSnapshotRef.current = JSON.stringify(valid);
     onSave(task.id, day, valid);
+  }
+
+  function handleClearClick() {
+    if (!task?.id) return;
+    const doClear = () => {
+      initialSnapshotRef.current = "[]";
+      onClear(task.id, day);
+    };
+    if (onAskConfirm) {
+      onAskConfirm({
+        title: `清空 ${day} 的全部计划？`,
+        description: `将移除「${task.name}」在 ${day} 下的所有计划条（可通过 Ctrl+Z 撤销）。`,
+        danger: true,
+        confirmText: "确认清空",
+        onConfirm: doClear
+      });
+    } else {
+      doClear();
+    }
+  }
+
+  function handleCompleteMention(index) {
+    if (isDirty()) {
+      onToast?.("当前计划有未保存的改动，请先点击「保存计划」后再发送完成回执", "warning");
+      return;
+    }
+    onCompleteMentionPlan?.(task.id, day, index);
   }
 
   return (
@@ -136,7 +176,7 @@ export function PlanDrawer({
           <button
             type="button"
             className="btn btn-danger btn-sm"
-            onClick={() => onClear(task.id, day)}
+            onClick={handleClearClick}
           >
             <Icon.Trash size={14} /> 清空当日
           </button>
@@ -237,7 +277,7 @@ export function PlanDrawer({
               <button
                 type="button"
                 className="btn btn-success btn-sm"
-                onClick={() => onCompleteMentionPlan?.(task.id, day, index)}
+                onClick={() => handleCompleteMention(index)}
               >
                 <Icon.CheckCircle size={13} /> 通知 @ 已完成
               </button>

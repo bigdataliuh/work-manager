@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, formatDateInput, genId, getCellItems } from "../data.js";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, formatDateInput, genId, getCellItems, isValidDayKey } from "../data.js";
 import { appendUserMention, findMentionedUsers, removeUserMention } from "../mentions.js";
 import { addTaskComment, getCollabItem, patchCollabTask, saveCollabTaskPlans } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
@@ -7,6 +7,14 @@ import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { MentionPicker } from "./MentionPicker.jsx";
 import { Avatar, DeadlineChip, Drawer, PriorityBadge, StatusBadge } from "./UI.jsx";
+
+function safeExternalUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  if (/^https?:\/\//i.test(s)) return s;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return null;
+  return `https://${s}`;
+}
 
 export function CollabDetailDrawer({
   open,
@@ -33,51 +41,76 @@ export function CollabDetailDrawer({
   const [metaDraft, setMetaDraft] = useState(null);
   const [newCheckText, setNewCheckText] = useState("");
   const [newPlanText, setNewPlanText] = useState("");
+  const [planDay, setPlanDay] = useState(todayKey);
   const [blockerInput, setBlockerInput] = useState("");
+  const [showLinkForm, setShowLinkForm] = useState(false);
+  const [newLinkTitle, setNewLinkTitle] = useState("");
+  const [newLinkUrl, setNewLinkUrl] = useState("");
 
   // Comments
   const [commentText, setCommentText] = useState("");
   const [sending, setSending] = useState(false);
 
+  const targetKey = open && target?.workspaceUserId && target?.taskId
+    ? `${target.workspaceUserId}:${target.taskId}`
+    : "";
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
+
   const loadDetail = useCallback(() => {
+    setCommentText("");
+    setNewCheckText("");
+    setNewPlanText("");
+    setShowLinkForm(false);
+    setNewLinkTitle("");
+    setNewLinkUrl("");
+    setMetaDraft(null);
+    setEditingMeta(false);
+    setConflictTask(null);
+    setPlanDay(target?.day || todayKey);
+
     if (!open || !target?.workspaceUserId || !target?.taskId) {
       setDetail(null);
       setError("");
-      setConflictTask(null);
-      setEditingMeta(false);
+      setLoading(false);
       return () => {};
     }
     let active = true;
+    const reqKey = `${target.workspaceUserId}:${target.taskId}`;
     setLoading(true);
     setError("");
-    setConflictTask(null);
     getCollabItem({
       workspaceUserId: target.workspaceUserId,
       taskId: target.taskId,
       day: target.day || undefined
     })
       .then((res) => {
-        if (!active) return;
+        if (!active || targetKeyRef.current !== reqKey) return;
         setDetail(res);
         setBlockerInput(res?.task?.blockerReason || "");
         setEditingMeta(false);
       })
       .catch((err) => {
-        if (active) setError(err?.message || "无法加载该协同任务详情");
+        if (active && targetKeyRef.current === reqKey) {
+          setDetail(null);
+          setError(err?.message || "无法加载该协同任务详情");
+        }
       })
       .finally(() => {
-        if (active) setLoading(false);
+        if (active && targetKeyRef.current === reqKey) setLoading(false);
       });
     return () => { active = false; };
-  }, [open, target?.workspaceUserId, target?.taskId, target?.day]);
+  }, [open, target?.workspaceUserId, target?.taskId, target?.day, todayKey]);
 
   useEffect(() => loadDetail(), [loadDetail]);
 
   const task = detail?.task;
   const owner = detail?.workspaceUser;
   const canCoEdit = Boolean(detail?.canCoEdit && !detail?.archived && task && owner);
+  const coEditBlocked = savingTask || Boolean(conflictTask);
   const project = task?.projectId ? projects.find((p) => Number(p.id) === Number(task.projectId)) : null;
   const notification = target?.notification;
+  const isOwnTask = Boolean(owner && currentUser && Number(owner.id) === Number(currentUser.id));
 
   const mentionedDraftUsers = useMemo(
     () => findMentionedUsers(metaDraft?.participants || "", mentionUsers),
@@ -85,17 +118,20 @@ export function CollabDetailDrawer({
   );
 
   async function applyPatch(patch, successMessage) {
-    if (!canCoEdit || savingTask) return false;
+    if (!canCoEdit || coEditBlocked) return false;
+    const reqKey = targetKeyRef.current;
     setSavingTask(true);
     setConflictTask(null);
     try {
       const res = await patchCollabTask(owner.id, task.id, patch, task.version ?? null);
+      if (targetKeyRef.current !== reqKey) return false;
       setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
       setBlockerInput(res.task?.blockerReason || "");
       onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
       if (successMessage) onToast?.(successMessage);
       return true;
     } catch (err) {
+      if (targetKeyRef.current !== reqKey) return false;
       if (err?.status === 409 && err?.payload?.latestTask) {
         setConflictTask(err.payload.latestTask);
         onToast?.("其他成员刚刚更新了该任务，请先加载最新版本", "warning");
@@ -104,12 +140,12 @@ export function CollabDetailDrawer({
       }
       return false;
     } finally {
-      setSavingTask(false);
+      if (targetKeyRef.current === reqKey) setSavingTask(false);
     }
   }
 
   function openMetaEditor() {
-    if (!task) return;
+    if (!task || coEditBlocked) return;
     setMetaDraft({
       name: task.name || "",
       responsible: task.responsible || "",
@@ -125,30 +161,76 @@ export function CollabDetailDrawer({
   async function handleSaveMeta(event) {
     event.preventDefault();
     if (!metaDraft?.name?.trim()) return;
-    const ok = await applyPatch(metaDraft, "任务属性已协同更新");
+    let deadlineMode = metaDraft.deadlineMode || "none";
+    let deadlineDate = metaDraft.deadlineDate || "";
+    let deadlineText = String(metaDraft.deadlineText || "").trim();
+    if (deadlineMode === "date" && !deadlineDate) deadlineMode = "none";
+    if (deadlineMode === "text" && !deadlineText) deadlineMode = "none";
+    if (deadlineMode === "none") {
+      deadlineDate = "";
+      deadlineText = "";
+    }
+    const ok = await applyPatch({
+      ...metaDraft,
+      name: metaDraft.name.trim(),
+      deadlineMode,
+      deadlineDate,
+      deadlineText
+    }, "任务属性已协同更新");
     if (ok) setEditingMeta(false);
   }
 
   async function handleToggleChecklist(itemId) {
-    if (!canCoEdit) return;
+    if (!canCoEdit || coEditBlocked) return;
     const next = (task.checklist || []).map((c) => (c.id === itemId ? { ...c, done: !c.done } : c));
     await applyPatch({ checklist: next });
+  }
+
+  async function handleRemoveChecklist(itemId) {
+    if (!canCoEdit || coEditBlocked) return;
+    const next = (task.checklist || []).filter((c) => c.id !== itemId);
+    await applyPatch({ checklist: next }, "已移除子任务");
   }
 
   async function handleAddChecklist(event) {
     event?.preventDefault();
     const text = newCheckText.trim();
-    if (!text || !canCoEdit) return;
+    if (!text || !canCoEdit || coEditBlocked) return;
     const next = [...(task.checklist || []), { id: genId(), text, done: false }];
     const ok = await applyPatch({ checklist: next }, "已添加子任务");
     if (ok) setNewCheckText("");
   }
 
-  async function handleTogglePlanItem(day, idx) {
-    if (!canCoEdit || savingTask) return;
+  async function handleAddLink(event) {
+    event?.preventDefault();
+    if (!canCoEdit || coEditBlocked) return;
+    const safeUrl = safeExternalUrl(newLinkUrl);
+    if (!safeUrl) {
+      onToast?.("仅支持 http:// 或 https:// 链接地址", "warning");
+      return;
+    }
+    const next = [...(task.links || []), { id: genId(), title: newLinkTitle.trim() || safeUrl, url: safeUrl }];
+    const ok = await applyPatch({ links: next }, "已添加关联链接");
+    if (ok) {
+      setNewLinkTitle("");
+      setNewLinkUrl("");
+      setShowLinkForm(false);
+    }
+  }
+
+  async function handleRemoveLink(linkId) {
+    if (!canCoEdit || coEditBlocked) return;
+    const next = (task.links || []).filter((l) => l.id !== linkId);
+    await applyPatch({ links: next }, "已移除关联链接");
+  }
+
+  async function handleTogglePlanItem(day, rawIdx) {
+    if (!canCoEdit || coEditBlocked) return;
+    const reqKey = targetKeyRef.current;
     const items = getCellItems(task, day, { includeCanceled: true }) || [];
+    if (rawIdx < 0 || rawIdx >= items.length) return;
     const nextItems = items.map((it, i) => {
-      if (i !== idx) return it;
+      if (i !== rawIdx) return it;
       const nextDone = !(it.done || it.status === "done");
       return {
         ...it,
@@ -161,71 +243,87 @@ export function CollabDetailDrawer({
     setConflictTask(null);
     try {
       const res = await saveCollabTaskPlans(owner.id, task.id, day, nextItems, task.version ?? null);
+      if (targetKeyRef.current !== reqKey) return;
       setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
       onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
     } catch (err) {
+      if (targetKeyRef.current !== reqKey) return;
       if (err?.status === 409 && err?.payload?.latestTask) {
         setConflictTask(err.payload.latestTask);
-        onToast?.("其他成员刚刚更新了该任务，请加载最新版本", "warning");
+        onToast?.("其他成员刚刚更新了该任务，请先加载最新版本", "warning");
       } else {
         onToast?.(err?.message || "更新排期状态失败", "error");
       }
     } finally {
-      setSavingTask(false);
+      if (targetKeyRef.current === reqKey) setSavingTask(false);
     }
   }
 
   async function handleAddTodayPlan(event) {
     event.preventDefault();
     const title = newPlanText.trim();
-    if (!title || !canCoEdit || savingTask) return;
-    const targetDay = target?.day || todayKey;
+    if (!title || !canCoEdit || coEditBlocked) return;
+    const reqKey = targetKeyRef.current;
+    const targetDay = isValidDayKey(planDay) ? planDay : (target?.day || todayKey);
     const existing = getCellItems(task, targetDay, { includeCanceled: true }) || [];
     const nextItems = [...existing, { title, content: "", done: false, status: "pending" }];
     setSavingTask(true);
     setConflictTask(null);
     try {
       const res = await saveCollabTaskPlans(owner.id, task.id, targetDay, nextItems, task.version ?? null);
+      if (targetKeyRef.current !== reqKey) return;
       setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
       setNewPlanText("");
       onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
       onToast?.(`已协同排入 ${targetDay}`);
     } catch (err) {
+      if (targetKeyRef.current !== reqKey) return;
       if (err?.status === 409 && err?.payload?.latestTask) {
         setConflictTask(err.payload.latestTask);
-        onToast?.("其他成员刚刚更新了该任务，请加载最新版本", "warning");
+        onToast?.("其他成员刚刚更新了该任务，请先加载最新版本", "warning");
       } else {
         onToast?.(err?.message || "添加排期失败", "error");
       }
     } finally {
-      setSavingTask(false);
+      if (targetKeyRef.current === reqKey) setSavingTask(false);
     }
   }
 
   async function handleSendComment(event) {
-    event.preventDefault();
+    event?.preventDefault();
     const content = commentText.trim();
     if (!content || !detail || sending) return;
+    const reqKey = targetKeyRef.current;
     setSending(true);
     try {
       const created = await addTaskComment(detail.workspaceUser.id, detail.task.id, content);
+      if (targetKeyRef.current !== reqKey) return;
       setDetail((prev) => (prev ? { ...prev, comments: [...(prev.comments || []), created] } : prev));
       setCommentText("");
       onToast?.("评论已发送");
     } catch (err) {
-      onToast?.(err?.message || "评论发送失败", "error");
+      if (targetKeyRef.current === reqKey) {
+        onToast?.(err?.message || "评论发送失败", "error");
+      }
     } finally {
-      setSending(false);
+      if (targetKeyRef.current === reqKey) setSending(false);
     }
   }
 
-  const planDays = task
-    ? Object.keys(task.dailyActions || {})
-        .map((day) => [day, getCellItems(task, day, { includeCanceled: false })])
-        .filter(([, items]) => items?.length)
-        .sort(([a], [b]) => b.localeCompare(a))
-        .slice(0, 8)
-    : [];
+  const planDays = useMemo(() => {
+    if (!task) return [];
+    return Object.keys(task.dailyActions || {})
+      .map((day) => {
+        const rawItems = getCellItems(task, day, { includeCanceled: true }) || [];
+        const visibleItems = rawItems
+          .map((item, rawIndex) => ({ item, rawIndex }))
+          .filter(({ item }) => item.status !== "canceled");
+        return [day, visibleItems];
+      })
+      .filter(([, items]) => items.length > 0)
+      .sort(([a], [b]) => b.localeCompare(a))
+      .slice(0, 8);
+  }, [task]);
 
   const checklist = Array.isArray(task?.checklist) ? task.checklist : [];
   const links = Array.isArray(task?.links) ? task.links : [];
@@ -244,13 +342,15 @@ export function CollabDetailDrawer({
       footer={task ? (
         <>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => onClaimToMyToday?.({ task, owner, day: target?.day })}
-            >
-              <Icon.Plus size={14} /> 认领到我的今日排期
-            </button>
+            {!isOwnTask ? (
+              <button
+                type="button"
+                className="btn btn-primary btn-sm"
+                onClick={() => onClaimToMyToday?.({ task, owner, day: target?.day })}
+              >
+                <Icon.Plus size={14} /> 认领到我的今日排期
+              </button>
+            ) : null}
             {notification && !notification.completedAt ? (
               <button
                 type="button"
@@ -270,13 +370,29 @@ export function CollabDetailDrawer({
               className="btn btn-secondary btn-sm"
               onClick={() => onOpenOwnerWorkspace?.(owner, task, target?.day)}
             >
-              进入工作台 <Icon.ArrowRight size={13} />
+              {isOwnTask ? "在我的工作台编辑" : "进入工作台"} <Icon.ArrowRight size={13} />
             </button>
           ) : (
             <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>关闭</button>
           )}
         </>
-      ) : null}
+      ) : (
+        error && notification && !notification.completedAt ? (
+          <>
+            <button
+              type="button"
+              className="btn btn-success btn-sm"
+              onClick={async () => {
+                await onCompleteNotification?.(notification);
+                onClose?.();
+              }}
+            >
+              <Icon.CheckCircle size={14} /> 标记此通知已完成
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>关闭</button>
+          </>
+        ) : null
+      )}
     >
       {loading ? (
         <div style={{ padding: "36px 0", textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
@@ -306,8 +422,7 @@ export function CollabDetailDrawer({
                   setDetail((prev) => (prev ? { ...prev, task: conflictTask } : prev));
                   setBlockerInput(conflictTask.blockerReason || "");
                   setConflictTask(null);
-                  setEditingMeta(false);
-                  onToast?.("已同步最新版本");
+                  onToast?.(editingMeta ? "已加载最新版本，可核对草稿后重新提交" : "已同步最新版本");
                 }}
               >
                 加载最新
@@ -337,6 +452,7 @@ export function CollabDetailDrawer({
               <button
                 type="button"
                 className="btn btn-ghost btn-sm"
+                disabled={coEditBlocked}
                 style={{ marginLeft: "auto", height: 24, padding: "0 8px", fontSize: 11.5 }}
                 onClick={openMetaEditor}
               >
@@ -353,9 +469,12 @@ export function CollabDetailDrawer({
                 <CustomSelect
                   variant="sm"
                   value={task.status}
-                  disabled={savingTask}
+                  disabled={coEditBlocked}
                   options={STATUS_OPTIONS}
-                  onChange={(val) => applyPatch({ status: val }, `状态已更新为「${val}」`)}
+                  onChange={(val) => applyPatch({
+                    status: val,
+                    ...(val === "已完成" ? { blocked: false, blockerReason: "" } : {})
+                  }, `状态已更新为「${val}」`)}
                   ariaLabel="协同修改任务状态"
                 />
               </div>
@@ -364,7 +483,7 @@ export function CollabDetailDrawer({
                 <CustomSelect
                   variant="sm"
                   value={task.priority}
-                  disabled={savingTask}
+                  disabled={coEditBlocked}
                   options={PRIORITY_OPTIONS.map((p) => ({ value: p, label: `${p}优先级` }))}
                   onChange={(val) => applyPatch({ priority: val }, `优先级已改为「${val}」`)}
                   ariaLabel="协同修改优先级"
@@ -375,7 +494,7 @@ export function CollabDetailDrawer({
                 <div style={{ display: "flex", alignItems: "center", gap: 6, height: 30 }}>
                   <Switch
                     checked={Boolean(task.blocked)}
-                    disabled={savingTask}
+                    disabled={coEditBlocked || task.status === "已完成"}
                     onChange={(val) => applyPatch({ blocked: val, blockerReason: val ? blockerInput : "" }, val ? "已标记任务阻塞" : "已解除阻塞")}
                     ariaLabel="切换阻塞状态"
                   />
@@ -395,6 +514,7 @@ export function CollabDetailDrawer({
                 <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
                   <input
                     className="field-input"
+                    disabled={coEditBlocked}
                     style={{ height: 30, fontSize: 12.5, borderColor: "var(--danger)" }}
                     value={blockerInput}
                     onChange={(e) => setBlockerInput(e.target.value)}
@@ -403,7 +523,7 @@ export function CollabDetailDrawer({
                   <button
                     type="button"
                     className="btn btn-danger btn-sm"
-                    disabled={savingTask || blockerInput === (task.blockerReason || "")}
+                    disabled={coEditBlocked || blockerInput === (task.blockerReason || "")}
                     onClick={() => applyPatch({ blocked: true, blockerReason: blockerInput }, "阻塞说明已更新")}
                   >
                     保存
@@ -426,21 +546,42 @@ export function CollabDetailDrawer({
                   onChange={(e) => setMetaDraft((d) => ({ ...d, name: e.target.value }))}
                 />
               </div>
-              <div className="field-row">
-                <div className="field">
-                  <span className="field-label">负责人</span>
-                  <MentionInput
-                    className="field-input"
-                    users={mentionUsers}
-                    currentUser={currentUser}
-                    value={metaDraft.responsible}
-                    onChange={(val) => setMetaDraft((d) => ({ ...d, responsible: val }))}
-                  />
+              <div className="field">
+                <span className="field-label">负责人</span>
+                <MentionInput
+                  className="field-input"
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={metaDraft.responsible}
+                  onChange={(val) => setMetaDraft((d) => ({ ...d, responsible: val }))}
+                />
+              </div>
+              <div className="field">
+                <span className="field-label">截止时间</span>
+                <div className="segmented full" style={{ marginBottom: metaDraft.deadlineMode !== "none" ? 6 : 0 }}>
+                  {[
+                    { key: "none", label: "不设截止" },
+                    { key: "date", label: "指定日期" },
+                    { key: "text", label: "文字说明" }
+                  ].map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      className={`segmented-item ${metaDraft.deadlineMode === opt.key ? "active" : ""}`}
+                      onClick={() => setMetaDraft((d) => ({
+                        ...d,
+                        deadlineMode: opt.key,
+                        deadlineDate: opt.key === "date" ? d.deadlineDate : "",
+                        deadlineText: opt.key === "text" ? d.deadlineText : ""
+                      }))}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
                 </div>
-                <div className="field">
-                  <span className="field-label">截止日期</span>
+                {metaDraft.deadlineMode === "date" ? (
                   <CustomDatePicker
-                    value={metaDraft.deadlineMode === "date" ? metaDraft.deadlineDate : ""}
+                    value={metaDraft.deadlineDate}
                     onChange={(val) => setMetaDraft((d) => ({
                       ...d,
                       deadlineMode: val ? "date" : "none",
@@ -451,7 +592,15 @@ export function CollabDetailDrawer({
                     clearable
                     ariaLabel="协同修改截止日期"
                   />
-                </div>
+                ) : null}
+                {metaDraft.deadlineMode === "text" ? (
+                  <input
+                    className="field-input"
+                    value={metaDraft.deadlineText}
+                    onChange={(e) => setMetaDraft((d) => ({ ...d, deadlineText: e.target.value }))}
+                    placeholder="如：本周五、持续推进"
+                  />
+                ) : null}
               </div>
               <div className="field">
                 <span className="field-label">参与人</span>
@@ -468,8 +617,8 @@ export function CollabDetailDrawer({
                   mentionedUsers={mentionedDraftUsers}
                   currentUser={currentUser}
                   triggerLabel="选择参与人"
-                  onAdd={(u) => setMetaDraft((d) => ({ ...d, participants: appendUserMention(d.participants, u) }))}
-                  onRemove={(u) => setMetaDraft((d) => ({ ...d, participants: removeUserMention(d.participants, u) }))}
+                  onAdd={(u) => setMetaDraft((d) => ({ ...d, participants: appendUserMention(d.participants, u, mentionUsers) }))}
+                  onRemove={(u) => setMetaDraft((d) => ({ ...d, participants: removeUserMention(d.participants, u, mentionUsers) }))}
                 />
               </div>
               <div className="field">
@@ -486,7 +635,7 @@ export function CollabDetailDrawer({
               </div>
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingMeta(false)}>取消</button>
-                <button type="submit" className="btn btn-primary btn-sm" disabled={savingTask || !metaDraft.name.trim()}>
+                <button type="submit" className="btn btn-primary btn-sm" disabled={coEditBlocked || !metaDraft.name.trim()}>
                   <Icon.Check size={13} /> {savingTask ? "保存中…" : "保存协同修改"}
                 </button>
               </div>
@@ -523,7 +672,7 @@ export function CollabDetailDrawer({
                     <button
                       type="button"
                       className={`check-circle sm ${item.done ? "done" : ""}`}
-                      disabled={savingTask}
+                      disabled={coEditBlocked}
                       aria-label={item.done ? "取消完成" : "完成子任务"}
                       onClick={() => handleToggleChecklist(item.id)}
                     >
@@ -535,18 +684,30 @@ export function CollabDetailDrawer({
                     </span>
                   )}
                   <span className={`checklist-text ${item.done ? "done" : ""}`}>{item.text}</span>
+                  {canCoEdit ? (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon btn-sm"
+                      disabled={coEditBlocked}
+                      aria-label="移除子任务"
+                      onClick={() => handleRemoveChecklist(item.id)}
+                    >
+                      <Icon.X size={12} />
+                    </button>
+                  ) : null}
                 </div>
               ))}
               {canCoEdit ? (
                 <form onSubmit={handleAddChecklist} style={{ display: "flex", gap: 6, marginTop: 6 }}>
                   <input
                     className="field-input"
+                    disabled={coEditBlocked}
                     style={{ height: 30, fontSize: 12.5 }}
                     value={newCheckText}
                     onChange={(e) => setNewCheckText(e.target.value)}
                     placeholder="协同新增一条子步骤，回车添加…"
                   />
-                  <button type="submit" className="btn btn-secondary btn-sm" disabled={!newCheckText.trim() || savingTask}>
+                  <button type="submit" className="btn btn-secondary btn-sm" disabled={!newCheckText.trim() || coEditBlocked}>
                     <Icon.Plus size={12} /> 添加
                   </button>
                 </form>
@@ -555,24 +716,46 @@ export function CollabDetailDrawer({
           ) : null}
 
           {/* Links */}
-          {links.length > 0 ? (
+          {(links.length > 0 || canCoEdit) ? (
             <div className="drawer-section" style={{ marginTop: 12 }}>
               <div className="drawer-section-head">
-                <span className="drawer-section-title"><Icon.Link size={14} /> 关联链接与交付物</span>
+                <span className="drawer-section-title"><Icon.Link size={14} /> 关联链接与交付物 ({links.length})</span>
+                {canCoEdit ? (
+                  <button type="button" className="btn btn-ghost btn-sm" disabled={coEditBlocked} onClick={() => setShowLinkForm((v) => !v)}>
+                    <Icon.Plus size={12} /> 添加链接
+                  </button>
+                ) : null}
               </div>
-              {links.map((lk) => (
-                <div key={lk.id} className="link-chip-row">
-                  <a
-                    className="link-chip-anchor"
-                    href={/^https?:\/\//i.test(lk.url) ? lk.url : `https://${lk.url}`}
-                    target="_blank"
-                    rel="noreferrer"
-                  >
-                    <Icon.ExternalLink size={13} />
-                    <span>{lk.title || lk.url}</span>
-                  </a>
-                </div>
-              ))}
+              {links.map((lk) => {
+                const href = safeExternalUrl(lk.url);
+                return (
+                  <div key={lk.id} className="link-chip-row">
+                    {href ? (
+                      <a className="link-chip-anchor" href={href} target="_blank" rel="noopener noreferrer">
+                        <Icon.ExternalLink size={13} />
+                        <span>{lk.title || lk.url}</span>
+                      </a>
+                    ) : (
+                      <span className="link-chip-anchor" style={{ color: "var(--ink-muted)" }}>{lk.title || lk.url}</span>
+                    )}
+                    {canCoEdit ? (
+                      <button type="button" className="btn btn-ghost btn-icon btn-sm" disabled={coEditBlocked} aria-label="移除链接" onClick={() => handleRemoveLink(lk.id)}>
+                        <Icon.X size={12} />
+                      </button>
+                    ) : null}
+                  </div>
+                );
+              })}
+              {canCoEdit && showLinkForm ? (
+                <form onSubmit={handleAddLink} style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6, padding: 10, borderRadius: 8, background: "var(--surface-subtle)", border: "1px solid var(--border)" }}>
+                  <input className="field-input" style={{ height: 30, fontSize: 12.5 }} value={newLinkTitle} onChange={(e) => setNewLinkTitle(e.target.value)} placeholder="链接标题（可选）" />
+                  <input className="field-input" style={{ height: 30, fontSize: 12.5 }} value={newLinkUrl} onChange={(e) => setNewLinkUrl(e.target.value)} placeholder="https://..." />
+                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowLinkForm(false)}>取消</button>
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={!newLinkUrl.trim() || coEditBlocked}>确认添加</button>
+                  </div>
+                </form>
+              ) : null}
             </div>
           ) : null}
 
@@ -583,7 +766,7 @@ export function CollabDetailDrawer({
                 <span className="drawer-section-title"><Icon.Calendar size={14} /> 近期每日计划</span>
                 {canCoEdit ? <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>可直接勾选完成或追加</span> : null}
               </div>
-              {planDays.map(([day, items]) => (
+              {planDays.map(([day, entries]) => (
                 <div
                   key={day}
                   style={{
@@ -597,16 +780,16 @@ export function CollabDetailDrawer({
                   <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-primary)", marginBottom: 4 }} className="tabular">
                     {day}（{formatDateInput(day)}）{day === target?.day ? " · 提及日期" : ""}
                   </div>
-                  {items.map((item, idx) => (
-                    <div key={`${day}-${idx}`} style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 12.5, padding: "3px 0" }}>
+                  {entries.map(({ item, rawIndex }) => (
+                    <div key={`${day}-${rawIndex}`} style={{ display: "flex", alignItems: "flex-start", gap: 7, fontSize: 12.5, padding: "3px 0" }}>
                       {canCoEdit ? (
                         <button
                           type="button"
                           className={`check-circle sm ${item.done ? "done" : ""}`}
                           style={{ marginTop: 2 }}
-                          disabled={savingTask}
+                          disabled={coEditBlocked}
                           aria-label={item.done ? "取消完成" : "标记完成"}
-                          onClick={() => handleTogglePlanItem(day, idx)}
+                          onClick={() => handleTogglePlanItem(day, rawIndex)}
                         >
                           {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
                         </button>
@@ -622,19 +805,30 @@ export function CollabDetailDrawer({
                 </div>
               ))}
               {canCoEdit ? (
-                <form onSubmit={handleAddTodayPlan} style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                  <MentionInput
-                    className="field-input"
-                    style={{ height: 30, fontSize: 12.5 }}
-                    users={mentionUsers}
-                    currentUser={currentUser}
-                    value={newPlanText}
-                    onChange={setNewPlanText}
-                    placeholder={`追加 ${target?.day || todayKey} 的推进计划（可打 @ 提及同事）…`}
-                  />
-                  <button type="submit" className="btn btn-secondary btn-sm" disabled={!newPlanText.trim() || savingTask}>
-                    <Icon.Plus size={12} /> 排入
-                  </button>
+                <form onSubmit={handleAddTodayPlan} style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6 }}>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <CustomDatePicker
+                      variant="sm"
+                      disabled={coEditBlocked}
+                      value={planDay}
+                      onChange={(val) => setPlanDay(val || todayKey)}
+                      style={{ width: 152, flexShrink: 0 }}
+                      ariaLabel="协同排期日期"
+                    />
+                    <MentionInput
+                      className="field-input"
+                      disabled={coEditBlocked}
+                      style={{ height: 30, fontSize: 12.5 }}
+                      users={mentionUsers}
+                      currentUser={currentUser}
+                      value={newPlanText}
+                      onChange={setNewPlanText}
+                      placeholder="追加推进计划（可打 @ 提及同事）…"
+                    />
+                    <button type="submit" className="btn btn-secondary btn-sm" disabled={!newPlanText.trim() || coEditBlocked}>
+                      <Icon.Plus size={12} /> 排入
+                    </button>
+                  </div>
                 </form>
               ) : null}
             </div>
@@ -677,7 +871,13 @@ export function CollabDetailDrawer({
                 currentUser={currentUser}
                 value={commentText}
                 onChange={setCommentText}
-                placeholder="写下进展、反馈或卡点，输入 @ 可直接提及同事…"
+                onKeyDown={(e) => {
+                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    handleSendComment();
+                  }
+                }}
+                placeholder="写下进展、反馈或卡点，输入 @ 提及同事（Ctrl+Enter 发送）…"
               />
               <button type="submit" className="btn btn-primary" disabled={!commentText.trim() || sending}>
                 <Icon.Send size={14} /> {sending ? "发送中" : "发送"}

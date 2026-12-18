@@ -1,9 +1,21 @@
 import { getFirstAdminUser, maskUsernameForActor } from "./auth-repository.js";
+import {
+  beijingDateKeyFromValue,
+  beijingTodayKey,
+  clampInt,
+  diffIsoDays,
+  getMonthBoundsFromDay,
+  getWeekBoundsFromDay,
+  isValidIsoDay,
+  shiftIsoDay
+} from "./date-utils.js";
 import { getDbPool } from "./db.js";
 import { createMentionNotifications } from "./notification-repository.js";
 import {
+  ensureWorkspaceMigratedInTx,
   loadWorkspaceRelationalTasks,
   mergeWorkspaceStatesThreeWay,
+  normalizeTaskServer,
   syncWorkspaceTasksDiff
 } from "./task-repository.js";
 
@@ -17,8 +29,7 @@ const DEFAULT_CATEGORIES = [
 
 function normalizeCategoryName(category) {
   if (typeof category !== "string") return "";
-  const trimmed = category.trim();
-  return trimmed === "\u6d3b\u52a8" ? "\u673a\u5668\u4eba" : trimmed;
+  return category.trim();
 }
 
 function normalizeCategories(rawCategories, taskLists = []) {
@@ -128,9 +139,16 @@ export async function migrateLegacyStateToAdmin() {
   if (!legacyRows.length) return;
 
   const legacy = legacyRows[0];
+  let parsedLegacy;
+  try {
+    parsedLegacy = normalizeStateShape(JSON.parse(legacy.data_json));
+  } catch (err) {
+    console.warn("[state] skipping malformed legacy app_state row:", err?.message || err);
+    return;
+  }
   await pool.query(
-    "INSERT INTO user_states (user_id, data_json, revision) VALUES (?, ?, ?)",
-    [admin.id, JSON.stringify(normalizeStateShape(JSON.parse(legacy.data_json))), Number(legacy.revision || 1)]
+    "INSERT IGNORE INTO user_states (user_id, data_json, revision) VALUES (?, ?, ?)",
+    [admin.id, JSON.stringify(parsedLegacy), Number(legacy.revision || 1)]
   );
 }
 
@@ -158,6 +176,7 @@ export function validateStatePayload(state) {
   if (!state || typeof state !== "object" || Array.isArray(state)) {
     throw invalidState("state must be an object.");
   }
+  let totalPlanItems = 0;
   for (const listName of ["tasks", "archivedTasks"]) {
     const list = state[listName];
     if (list === undefined) continue;
@@ -165,14 +184,27 @@ export function validateStatePayload(state) {
     if (list.length > MAX_TASKS) throw invalidState(`${listName} exceeds ${MAX_TASKS} items.`);
     for (const task of list) {
       if (!task || typeof task !== "object" || Array.isArray(task)) throw invalidState(`${listName} contains a non-object item.`);
-      if (typeof task.id !== "string" || !task.id || task.id.length > MAX_ID_LENGTH) throw invalidState(`${listName} contains an invalid id.`);
+      if (typeof task.id !== "string" || !task.id.trim() || task.id.length > MAX_ID_LENGTH) throw invalidState(`${listName} contains an invalid id.`);
       if (task.name !== undefined && (typeof task.name !== "string" || task.name.length > MAX_TEXT_LENGTH)) {
         throw invalidState(`${listName} contains an invalid name.`);
       }
-      if (task.dailyActions !== undefined && (typeof task.dailyActions !== "object" || task.dailyActions === null || Array.isArray(task.dailyActions))) {
-        throw invalidState(`${listName} contains invalid dailyActions.`);
+      if (task.dailyActions !== undefined) {
+        if (typeof task.dailyActions !== "object" || task.dailyActions === null || Array.isArray(task.dailyActions)) {
+          throw invalidState(`${listName} contains invalid dailyActions.`);
+        }
+        const days = Object.keys(task.dailyActions);
+        if (days.length > 1000) throw invalidState(`${listName} task has too many dailyAction days.`);
+        for (const day of days) {
+          const val = task.dailyActions[day];
+          const count = Array.isArray(val) ? val.length : (val ? 1 : 0);
+          if (count > 100) throw invalidState(`${listName} task exceeds 100 plans on ${day}.`);
+          totalPlanItems += count;
+        }
       }
     }
+  }
+  if (totalPlanItems > 25000) {
+    throw invalidState("total dailyActions items exceed maximum limit (25000).");
   }
   if (state.categories !== undefined) {
     if (!Array.isArray(state.categories) || state.categories.length > 200 || state.categories.some((item) => typeof item !== "string" || item.length > 100)) {
@@ -184,20 +216,26 @@ export function validateStatePayload(state) {
       throw invalidState("inbox must be an array of at most 1000 items.");
     }
   }
-  if (state.categoryColors !== undefined && (typeof state.categoryColors !== "object" || state.categoryColors === null || Array.isArray(state.categoryColors))) {
-    throw invalidState("categoryColors must be an object.");
+  if (state.categoryColors !== undefined) {
+    if (typeof state.categoryColors !== "object" || state.categoryColors === null || Array.isArray(state.categoryColors)) {
+      throw invalidState("categoryColors must be an object.");
+    }
+    if (Object.keys(state.categoryColors).length > 300) {
+      throw invalidState("categoryColors exceeds maximum key limit.");
+    }
   }
 }
 
-export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
+export async function getTeamOverview(users, { todayKey, weekStart, weekEnd } = {}) {
   if (!Array.isArray(users) || !users.length) return [];
   const pool = getDbPool();
   const ids = users.map((user) => Number(user.id)).filter((id) => Number.isInteger(id) && id > 0);
   if (!ids.length) return [];
 
-  const safeToday = /^\d{4}-\d{2}-\d{2}$/.test(String(todayKey || "")) ? String(todayKey) : "";
-  const safeWeekStart = /^\d{4}-\d{2}-\d{2}$/.test(String(weekStart || "")) ? String(weekStart) : safeToday;
-  const safeWeekEnd = /^\d{4}-\d{2}-\d{2}$/.test(String(weekEnd || "")) ? String(weekEnd) : safeToday;
+  const safeToday = isValidIsoDay(todayKey) ? String(todayKey) : beijingTodayKey();
+  const defaultWeek = getWeekBoundsFromDay(safeToday);
+  const safeWeekStart = isValidIsoDay(weekStart) ? String(weekStart) : defaultWeek.weekStart;
+  const safeWeekEnd = isValidIsoDay(weekEnd) ? String(weekEnd) : defaultWeek.weekEnd;
 
   const [metaRows] = await pool.query(
     "SELECT user_id, revision, updated_at FROM user_states WHERE user_id IN (?)",
@@ -230,6 +268,7 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
         todayPlanDone: 0,
         weekPlanTotal: 0,
         weekPlanDone: 0,
+        _candidateTasks: [],
         topTasks: []
       };
       statsByUser.set(uid, s);
@@ -244,66 +283,69 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
       s.archivedTaskCount += 1;
       continue;
     }
-    s.activeTaskCount += 1;
     const isDone = r.status === "已完成";
     if (!isDone) {
+      // Unified activeTaskCount: non-archived AND unfinished (matches Project Board & Analytics)
+      s.activeTaskCount += 1;
       if (r.priority === "高") s.highPriorityCount += 1;
       if (r.blocked) s.blockedCount += 1;
+      let isOverdue = false;
       if (r.deadline_mode === "date" && r.deadline_date && safeToday) {
-        if (r.deadline_date < safeToday) s.overdueCount += 1;
-        else if (safeWeekEnd && r.deadline_date <= safeWeekEnd) s.dueSoonCount += 1;
+        if (r.deadline_date < safeToday) {
+          s.overdueCount += 1;
+          isOverdue = true;
+        } else if (safeWeekEnd && r.deadline_date <= safeWeekEnd) {
+          s.dueSoonCount += 1;
+        }
       }
-      if (r.name && s.topTasks.length < 3) {
-        s.topTasks.push({
+      if (r.name) {
+        s._candidateTasks.push({
           id: r.id,
           name: r.name,
           category: r.category || "",
           priority: r.priority || "中",
           status: r.status || "进行中",
           blocked: Boolean(r.blocked),
-          blockerReason: r.blocker_reason || ""
+          blockerReason: r.blocker_reason || "",
+          isOverdue
         });
       }
     }
   }
 
+  // Sort topTasks by blocked -> overdue -> priority so P0 blockers always surface first
+  const pRank = { 高: 0, 中: 1, 低: 2 };
+  for (const s of statsByUser.values()) {
+    s._candidateTasks.sort((a, b) => {
+      if (b.blocked !== a.blocked) return b.blocked ? 1 : -1;
+      if (b.isOverdue !== a.isOverdue) return b.isOverdue ? 1 : -1;
+      return (pRank[a.priority] ?? 9) - (pRank[b.priority] ?? 9);
+    });
+    s.topTasks = s._candidateTasks.slice(0, 3).map(({ isOverdue: _unused, ...rest }) => rest);
+  }
+
   // Indexed date-window scan of daily actions for today & current week
-  const hasToday = Boolean(safeToday);
-  const hasWeek = Boolean(safeWeekStart && safeWeekEnd);
-  if (hasToday || hasWeek) {
-    const dateConds = [];
-    const dateParams = [];
-    if (hasToday) {
-      dateConds.push("tda.day_key = ?");
-      dateParams.push(safeToday);
-    }
-    if (hasWeek) {
-      dateConds.push("tda.day_key BETWEEN ? AND ?");
-      dateParams.push(safeWeekStart, safeWeekEnd);
-    }
+  // Includes archived tasks' daily actions so promptly archiving completed tasks preserves completion rates
+  const [planRows] = await pool.query(
+    `SELECT tda.workspace_user_id, tda.day_key, tda.status, tda.done
+       FROM task_daily_actions tda
+       JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
+      WHERE tda.workspace_user_id IN (?)
+        AND tda.status <> 'canceled'
+        AND (tda.day_key = ? OR tda.day_key BETWEEN ? AND ?)`,
+    [ids, safeToday, safeWeekStart, safeWeekEnd]
+  );
 
-    const [planRows] = await pool.query(
-      `SELECT tda.workspace_user_id, tda.day_key, tda.status, tda.done
-         FROM task_daily_actions tda
-         JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
-        WHERE tda.workspace_user_id IN (?)
-          AND t.is_archived = 0
-          AND tda.status <> 'canceled'
-          AND (${dateConds.join(" OR ")})`,
-      [ids, ...dateParams]
-    );
-
-    for (const r of planRows) {
-      const s = getStats(Number(r.workspace_user_id));
-      const isDone = Boolean(r.done) || r.status === "done";
-      if (hasToday && r.day_key === safeToday) {
-        s.todayPlanTotal += 1;
-        if (isDone) s.todayPlanDone += 1;
-      }
-      if (hasWeek && r.day_key >= safeWeekStart && r.day_key <= safeWeekEnd) {
-        s.weekPlanTotal += 1;
-        if (isDone) s.weekPlanDone += 1;
-      }
+  for (const r of planRows) {
+    const s = getStats(Number(r.workspace_user_id));
+    const isDone = Boolean(r.done) || r.status === "done";
+    if (r.day_key === safeToday) {
+      s.todayPlanTotal += 1;
+      if (isDone) s.todayPlanDone += 1;
+    }
+    if (r.day_key >= safeWeekStart && r.day_key <= safeWeekEnd) {
+      s.weekPlanTotal += 1;
+      if (isDone) s.weekPlanDone += 1;
     }
   }
 
@@ -331,20 +373,6 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
   });
 }
 
-function shiftIsoDay(day, delta) {
-  const dt = new Date(`${day}T00:00:00`);
-  if (Number.isNaN(dt.getTime())) return day;
-  dt.setDate(dt.getDate() + delta);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
-}
-
-function diffIsoDays(fromDay, toDay) {
-  const a = new Date(`${fromDay}T00:00:00`).getTime();
-  const b = new Date(`${toDay}T00:00:00`).getTime();
-  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
-  return Math.round((b - a) / 86400000);
-}
-
 function formatPlanItemText(item) {
   if (!item) return "";
   if (typeof item === "string") return item.trim();
@@ -355,9 +383,9 @@ function formatPlanItemText(item) {
 }
 
 function isoWeekInfoServer(dayStr) {
-  const dt = new Date(`${dayStr}T00:00:00`);
-  if (Number.isNaN(dt.getTime())) return { year: new Date().getFullYear(), week: 1 };
-  const target = new Date(Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate()));
+  const safe = isValidIsoDay(dayStr) ? dayStr : beijingTodayKey();
+  const [y, m, d] = safe.split("-").map(Number);
+  const target = new Date(Date.UTC(y, m - 1, d));
   const dayNum = target.getUTCDay() || 7;
   target.setUTCDate(target.getUTCDate() + 4 - dayNum);
   const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1));
@@ -368,9 +396,9 @@ function isoWeekInfoServer(dayStr) {
 function nextMonthBoundsServer(monthStartStr) {
   const [yy, mm] = String(monthStartStr || "").split("-").map(Number);
   if (!yy || !mm) return { nextStart: "", nextEnd: "" };
-  const nextFirst = new Date(yy, mm, 1);
-  const nextLast = new Date(yy, mm + 1, 0);
-  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const nextFirst = new Date(Date.UTC(yy, mm, 1));
+  const nextLast = new Date(Date.UTC(yy, mm + 1, 0));
+  const fmt = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, "0")}-${String(d.getUTCDate()).padStart(2, "0")}`;
   return { nextStart: fmt(nextFirst), nextEnd: fmt(nextLast) };
 }
 
@@ -385,21 +413,31 @@ export async function buildTeamReport({
   monthStart = "",
   monthEnd = "",
   groupBy = "member", // "member" | "category"
-  format = "chat", // "chat" | "markdown" | "compact"
+  format = "chat", // "chat" | "markdown" | "compact" | "formal"
   includeUpcoming = true,
   includeRisks = true
 }) {
+  const todayBeijing = beijingTodayKey();
   const isMonthly = mode === "monthly";
   const isWeekly = mode === "weekly";
-  const rangeStart = isMonthly ? monthStart : isWeekly ? weekStart : dayKey;
-  const rangeEnd = isMonthly ? monthEnd : isWeekly ? weekEnd : dayKey;
-  let nextStart = shiftIsoDay(dayKey, 1);
-  let nextEnd = shiftIsoDay(dayKey, 1);
+
+  const safeDayKey = isValidIsoDay(dayKey) ? dayKey : todayBeijing;
+  const defWeek = getWeekBoundsFromDay(safeDayKey);
+  const safeWeekStart = isValidIsoDay(weekStart) ? weekStart : defWeek.weekStart;
+  const safeWeekEnd = isValidIsoDay(weekEnd) ? weekEnd : defWeek.weekEnd;
+  const defMonth = getMonthBoundsFromDay(safeDayKey);
+  const safeMonthStart = isValidIsoDay(monthStart) ? monthStart : defMonth.monthStart;
+  const safeMonthEnd = isValidIsoDay(monthEnd) ? monthEnd : defMonth.monthEnd;
+
+  const rangeStart = isMonthly ? safeMonthStart : isWeekly ? safeWeekStart : safeDayKey;
+  const rangeEnd = isMonthly ? safeMonthEnd : isWeekly ? safeWeekEnd : safeDayKey;
+  let nextStart = shiftIsoDay(safeDayKey, 1);
+  let nextEnd = shiftIsoDay(safeDayKey, 1);
   if (isWeekly) {
-    nextStart = shiftIsoDay(weekEnd, 1);
-    nextEnd = shiftIsoDay(weekEnd, 7);
+    nextStart = shiftIsoDay(safeWeekEnd, 1);
+    nextEnd = shiftIsoDay(safeWeekEnd, 7);
   } else if (isMonthly) {
-    const nb = nextMonthBoundsServer(monthStart);
+    const nb = nextMonthBoundsServer(safeMonthStart);
     nextStart = nb.nextStart;
     nextEnd = nb.nextEnd;
   }
@@ -414,6 +452,7 @@ export async function buildTeamReport({
   const riskEntries = [];
   const blockerEntries = [];
   const activeMembers = new Set();
+  const tasksWithDoneActionsInPeriod = new Set();
 
   if (ids.length) {
     const pool = getDbPool();
@@ -430,7 +469,7 @@ export async function buildTeamReport({
       if (projectFilter) actionParams.push(projectFilter);
 
       const [actionRows] = await pool.query(
-        `SELECT tda.workspace_user_id, tda.day_key, tda.title, tda.content, tda.status, tda.done,
+        `SELECT tda.workspace_user_id, tda.task_id, tda.day_key, tda.title, tda.content, tda.status, tda.done,
                 t.name AS task_name, t.category, t.is_archived
            FROM task_daily_actions tda
            JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
@@ -455,10 +494,16 @@ export async function buildTeamReport({
         const day = row.day_key;
 
         if (day >= rangeStart && day <= rangeEnd) {
+          // Do not list unchecked historical daily actions of an already-archived completed task as "in progress"
+          if (isArchived && !isDone) continue;
           activeMembers.add(user.id);
           const entry = { member: memberLabel, deptSuffix, task: taskName, category, day, text, waiting: row.status === "waiting" };
-          if (isDone) doneEntries.push(entry);
-          else inProgressEntries.push(entry);
+          if (isDone) {
+            doneEntries.push(entry);
+            tasksWithDoneActionsInPeriod.add(`${row.workspace_user_id}:${row.task_id}`);
+          } else {
+            inProgressEntries.push(entry);
+          }
         }
 
         if (!isArchived && includeUpcoming && nextStart && nextEnd && day >= nextStart && day <= nextEnd && !isDone) {
@@ -468,14 +513,19 @@ export async function buildTeamReport({
     }
 
     // 2. Indexed SQL query for archived tasks in period + active blockers/deadline risks
-    const taskParams = projectFilter ? [ids, projectFilter, "已完成"] : [ids, "已完成"];
+    // Filter archived_at roughly in SQL (rangeStart - 1d .. rangeEnd + 1d) to avoid scanning all historical archives forever
+    const archStartBound = shiftIsoDay(rangeStart, -1);
+    const archEndBound = `${shiftIsoDay(rangeEnd, 1)}T23:59:59Z`;
+    const taskParams = projectFilter
+      ? [ids, projectFilter, archStartBound, archEndBound, "已完成"]
+      : [ids, archStartBound, archEndBound, "已完成"];
     const [taskRows] = await pool.query(
-      `SELECT t.workspace_user_id, t.name, t.category, t.status, t.blocked, t.blocker_reason,
+      `SELECT t.workspace_user_id, t.id, t.name, t.category, t.status, t.blocked, t.blocker_reason,
               t.deadline_mode, t.deadline_date, t.is_archived, t.archived_at
          FROM tasks t
         WHERE t.workspace_user_id IN (?)${projectSql}
           AND (
-            t.is_archived = 1
+            (t.is_archived = 1 AND t.archived_at >= ? AND t.archived_at <= ?)
             OR (t.is_archived = 0 AND t.status <> ? AND (t.blocked = 1 OR (t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL)))
           )`,
       taskParams
@@ -490,11 +540,12 @@ export async function buildTeamReport({
       const category = row.category || "未分类";
 
       if (row.is_archived && row.archived_at && rangeStart && rangeEnd) {
-        const d = new Date(row.archived_at);
-        if (!Number.isNaN(d.getTime())) {
-          const archDay = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
-          if (archDay >= rangeStart && archDay <= rangeEnd) {
-            activeMembers.add(user.id);
+        // Compute archived day explicitly in Asia/Shanghai (fixes 00:00-08:00 CST UTC drift)
+        const archDay = beijingDateKeyFromValue(row.archived_at);
+        if (archDay && archDay >= rangeStart && archDay <= rangeEnd) {
+          activeMembers.add(user.id);
+          const composite = `${row.workspace_user_id}:${row.id}`;
+          if (!tasksWithDoneActionsInPeriod.has(composite)) {
             doneEntries.push({ member: memberLabel, deptSuffix, task: taskName, category, day: archDay, text: "任务已完结归档" });
           }
         }
@@ -504,8 +555,9 @@ export async function buildTeamReport({
         if (row.blocked) {
           blockerEntries.push(`[${memberLabel}] ${taskName}${row.blocker_reason ? `（阻塞：${row.blocker_reason}）` : "（已标记阻塞）"}`);
         }
-        if (row.deadline_mode === "date" && row.deadline_date && rangeEnd) {
-          const delta = diffIsoDays(rangeEnd, row.deadline_date);
+        // Always evaluate overdue/due-soon relative to Beijing today (NOT rangeEnd, so future tasks in weekly/monthly reports are never mislabeled overdue!)
+        if (row.deadline_mode === "date" && row.deadline_date) {
+          const delta = diffIsoDays(todayBeijing, row.deadline_date);
           if (delta < 0) riskEntries.push(`[${memberLabel}] ${taskName}（已逾期 ${Math.abs(delta)} 天，截止 ${row.deadline_date}）`);
           else if (delta <= 3) riskEntries.push(`[${memberLabel}] ${taskName}（${delta === 0 ? "今日截止" : `${delta} 天后截止`}，${row.deadline_date}）`);
         }
@@ -608,7 +660,7 @@ export async function buildTeamReport({
 
 export async function listStateHistory(userId, limit = 50, actor = null) {
   const pool = getDbPool();
-  const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 50));
+  const safeLimit = clampInt(limit, 50, 1, 50);
   const [rows] = await pool.query(
     `SELECT h.id, h.revision, h.data_json, h.actor_user_id, h.created_at,
             u.username AS actor_username, u.display_name AS actor_display_name
@@ -632,7 +684,11 @@ export async function listStateHistory(userId, limit = 50, actor = null) {
       archivedCount = archived.length;
       for (const t of tasks) {
         for (const list of Object.values(t?.dailyActions || {})) {
-          planCount += Array.isArray(list) ? list.length : (list ? 1 : 0);
+          if (Array.isArray(list)) {
+            planCount += list.filter((it) => it && it.status !== "canceled").length;
+          } else if (list && list.status !== "canceled") {
+            planCount += 1;
+          }
         }
       }
     } catch {
@@ -680,13 +736,18 @@ export async function getStateHistorySnapshot(userId, revision, actor = null) {
   };
 }
 
-export async function restoreStateFromHistory(userId, revision, { actorUserId = userId } = {}) {
-  const snapshot = await getStateHistorySnapshot(userId, revision);
-  const current = await getStateMeta(userId);
-  const saved = await saveStateRecord(userId, snapshot.state, current.revision, { actorUserId });
+export async function restoreStateFromHistory(userId, revision, { actorUserId = userId, actor = null } = {}) {
+  const snapshot = await getStateHistorySnapshot(userId, revision, actor);
+  // Perform atomic forceReplace inside saveStateRecord's FOR UPDATE transaction and return freshly hydrated relational DB state
+  const saved = await saveStateRecord(userId, snapshot.state, null, {
+    actorUserId,
+    actor,
+    forceReplace: true,
+    returnHydratedState: true
+  });
   return {
     ...saved,
-    state: snapshot.state,
+    state: saved.state || snapshot.state,
     restoredFromRevision: snapshot.revision
   };
 }
@@ -703,44 +764,63 @@ export async function getStateMeta(userId) {
 
 export async function getStateRecord(userId, actor = null) {
   const pool = getDbPool();
-  const [rows] = await pool.query(
-    "SELECT data_json, revision, tasks_migrated, updated_at FROM user_states WHERE user_id = ? LIMIT 1",
-    [userId]
-  );
+  const conn = await pool.getConnection();
+  try {
+    // Single MVCC read-only transaction prevents torn reads between user_states.revision and relational tasks
+    await conn.query("SET TRANSACTION READ ONLY");
+    await conn.beginTransaction();
+    const [rows] = await conn.query(
+      "SELECT data_json, revision, tasks_migrated, updated_at FROM user_states WHERE user_id = ? LIMIT 1",
+      [userId]
+    );
 
-  if (!rows.length) {
+    if (!rows.length) {
+      await conn.commit();
+      return {
+        state: normalizeStateShape(null),
+        revision: 0,
+        updatedAt: null
+      };
+    }
+
+    const row = rows[0];
+    const parsedMeta = parseStoredState(row.data_json, userId);
+
+    if (Number(row.tasks_migrated) === 1) {
+      const { tasks, archivedTasks } = await loadWorkspaceRelationalTasks(conn, userId, actor);
+      await conn.commit();
+      const mergedState = normalizeStateShape({
+        ...parsedMeta,
+        tasks,
+        archivedTasks
+      });
+      return {
+        state: mergedState,
+        revision: Number(row.revision || 0),
+        updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null
+      };
+    }
+
+    await conn.commit();
     return {
-      state: normalizeStateShape(null),
-      revision: 0,
-      updatedAt: null
-    };
-  }
-
-  const row = rows[0];
-  const parsedMeta = parseStoredState(row.data_json, userId);
-
-  if (Number(row.tasks_migrated) === 1) {
-    const { tasks, archivedTasks } = await loadWorkspaceRelationalTasks(pool, userId, actor);
-    const mergedState = normalizeStateShape({
-      ...parsedMeta,
-      tasks,
-      archivedTasks
-    });
-    return {
-      state: mergedState,
+      state: parsedMeta,
       revision: Number(row.revision || 0),
       updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null
     };
+  } catch (err) {
+    await conn.rollback().catch(() => {});
+    throw err;
+  } finally {
+    conn.release();
   }
-
-  return {
-    state: parsedMeta,
-    revision: Number(row.revision || 0),
-    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null
-  };
 }
 
-export async function saveStateRecord(userId, state, baseRevision, { actorUserId = userId, actor = null } = {}) {
+export async function saveStateRecord(
+  userId,
+  state,
+  baseRevision,
+  { actorUserId = userId, actor = null, forceReplace = false, returnHydratedState = false } = {}
+) {
   const pool = getDbPool();
 
   // Make sure the row exists before locking it, so concurrent first saves
@@ -755,28 +835,43 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
   try {
     await connection.beginTransaction();
 
-    const [rows] = await connection.query(
+    let [rows] = await connection.query(
       "SELECT data_json, revision, tasks_migrated, updated_at FROM user_states WHERE user_id = ? FOR UPDATE",
       [userId]
     );
 
-    const currentRow = rows[0];
+    let currentRow = rows[0];
+    // Safeguard: if an unmigrated row (tasks_migrated = 0) arrives, migrate it inline before diffing so unchanged tasks are never lost
+    if (currentRow && Number(currentRow.tasks_migrated) === 0) {
+      await ensureWorkspaceMigratedInTx(connection, userId, currentRow);
+      [rows] = await connection.query(
+        "SELECT data_json, revision, tasks_migrated, updated_at FROM user_states WHERE user_id = ? FOR UPDATE",
+        [userId]
+      );
+      currentRow = rows[0];
+    }
+
     const currentRevision = Number(currentRow?.revision || 0);
     const metaParsed = currentRow ? parseStoredState(currentRow.data_json, userId) : normalizeStateShape(null);
-    let previousState = metaParsed;
-    if (currentRow && Number(currentRow.tasks_migrated) === 1) {
-      const rel = await loadWorkspaceRelationalTasks(connection, userId, actor);
-      previousState = normalizeStateShape({ ...metaParsed, tasks: rel.tasks, archivedTasks: rel.archivedTasks });
-    }
+    const relPrev = await loadWorkspaceRelationalTasks(connection, userId, actor);
+    const previousState = normalizeStateShape({
+      ...metaParsed,
+      tasks: relPrev.tasks,
+      archivedTasks: relPrev.archivedTasks
+    });
 
     let incomingNormalized = normalizeStateShape(state);
     let wasAutoMerged = false;
 
-    if (Number(baseRevision || 0) !== currentRevision) {
+    if (!forceReplace && Number(baseRevision || 0) !== currentRevision) {
       // Attempt deterministic task-level & field-level 3-way auto-merge using history ancestor
       let merged = null;
       const baseRevNum = Number(baseRevision || 0);
-      if (baseRevNum > 0) {
+      if (baseRevNum === 0) {
+        // Fresh workspace whose server revision advanced (e.g. via project task assignment) merges against empty ancestor
+        const attempt = mergeWorkspaceStatesThreeWay(normalizeStateShape(null), previousState, incomingNormalized);
+        if (attempt.ok) merged = attempt.mergedState;
+      } else if (baseRevNum > 0) {
         const [histRows] = await connection.query(
           "SELECT data_json FROM user_state_history WHERE user_id = ? AND revision = ? ORDER BY id DESC LIMIT 1",
           [userId, baseRevNum]
@@ -824,8 +919,11 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
       }
     }
 
-    // Persist relational diff to `tasks` + `task_daily_actions`
-    await syncWorkspaceTasksDiff(connection, userId, previousState, normalizedState, actorUserId);
+    // Persist relational diff to `tasks` + `task_daily_actions` (passing real DB sort_order & actor for project scoping)
+    await syncWorkspaceTasksDiff(connection, userId, previousState, normalizedState, actorUserId, {
+      actor,
+      dbSortOrderMap: relPrev.sortOrderMap
+    });
 
     // Keep lightweight workspace metadata (categories, colors, inbox) in `user_states.data_json`
     const metadataOnly = {
@@ -841,25 +939,31 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
       [JSON.stringify(metadataOnly), nextRevision, userId]
     );
 
+    // Normalize afterState tasks before computing mentions/blockers so leading/trailing whitespace diffs never trigger spam
+    const normalizedAfterTasks = (normalizedState.tasks || [])
+      .map((t) => normalizeTaskServer(t, { isArchived: false }))
+      .filter((t) => t.name);
+    const normalizedAfterState = { ...normalizedState, tasks: normalizedAfterTasks };
+
     const createdMentions = await createMentionNotifications(connection, {
       actorUserId,
       workspaceUserId: userId,
       beforeState: previousState,
-      afterState: normalizedState
+      afterState: normalizedAfterState
     });
 
     // Detect newly flagged blockers for real-time DingTalk alerts
     const prevTaskMap = new Map((previousState.tasks || []).map((t) => [String(t?.id), t]));
-    const newlyBlocked = (normalizedState.tasks || []).filter((t) => {
+    const newlyBlocked = normalizedAfterTasks.filter((t) => {
       if (!t?.blocked || t.status === "已完成") return false;
       const prev = prevTaskMap.get(String(t.id));
       return !prev?.blocked || prev.blockerReason !== t.blockerReason;
     });
 
-    let mergedHydratedState = null;
-    if (wasAutoMerged) {
+    let hydratedState = null;
+    if (wasAutoMerged || returnHydratedState) {
       const rel = await loadWorkspaceRelationalTasks(connection, userId, actor);
-      mergedHydratedState = normalizeStateShape({ ...metadataOnly, tasks: rel.tasks, archivedTasks: rel.archivedTasks });
+      hydratedState = normalizeStateShape({ ...metadataOnly, tasks: rel.tasks, archivedTasks: rel.archivedTasks });
     }
 
     await connection.commit();
@@ -867,7 +971,7 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
       revision: nextRevision,
       lastModified: normalizedState._lastModified,
       updatedAt: new Date().toISOString(),
-      ...(wasAutoMerged ? { merged: true, state: mergedHydratedState } : {}),
+      ...(wasAutoMerged ? { merged: true, state: hydratedState } : returnHydratedState ? { state: hydratedState } : {}),
       events: {
         createdMentions,
         newlyBlocked

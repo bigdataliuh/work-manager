@@ -1,4 +1,8 @@
+import dns from "node:dns/promises";
+import net from "node:net";
+
 import { decryptSecret, encryptSecret, maskSecret } from "./crypto-utils.js";
+import { beijingTodayKey, isValidIsoDay, shiftIsoDay } from "./date-utils.js";
 import { getDbPool } from "./db.js";
 
 export const AI_PROVIDER_PRESETS = {
@@ -36,6 +40,98 @@ export const AI_PROVIDER_PRESETS = {
 
 const DEFAULT_HOURLY_LIMIT = 30;
 const AI_TIMEOUT_MS = 35000;
+const MAX_CONCURRENT_AI_PER_USER = 2;
+const activeAiCallsByUser = new Map();
+
+const PRESET_ALLOWED_HOSTS = new Set(
+  Object.values(AI_PROVIDER_PRESETS)
+    .map((p) => {
+      try {
+        return p.baseUrl ? new URL(p.baseUrl).hostname.toLowerCase() : "";
+      } catch {
+        return "";
+      }
+    })
+    .filter(Boolean)
+);
+
+function isPrivateOrBlockedIp(ip) {
+  const raw = String(ip || "").trim().toLowerCase();
+  if (!raw) return true;
+  if (net.isIPv4(raw)) {
+    const parts = raw.split(".").map(Number);
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT & Alibaba Cloud metadata 100.100.100.200
+    if (a === 169 && b === 254) return true; // Link-local / cloud metadata 169.254.169.254
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a >= 224) return true; // Multicast / reserved
+    return false;
+  }
+  if (net.isIPv6(raw)) {
+    const clean = raw.replace(/^::ffff:/, "");
+    if (net.isIPv4(clean)) return isPrivateOrBlockedIp(clean);
+    if (raw === "::" || raw === "::1") return true;
+    if (raw.startsWith("fc") || raw.startsWith("fd")) return true; // Unique local
+    if (raw.startsWith("fe8") || raw.startsWith("fe9") || raw.startsWith("fea") || raw.startsWith("feb")) return true; // Link-local
+    if (raw.startsWith("ff")) return true; // Multicast
+    return false;
+  }
+  return true;
+}
+
+export async function validateSafeAiBaseUrl(rawUrl, { resolveDns = true } = {}) {
+  const value = String(rawUrl || "").trim().replace(/\/+$/, "");
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw Object.assign(new Error("请填写合法的 API Base URL（以 https:// 开头）"), { code: "INVALID_AI_CONFIG" });
+  }
+  if (parsed.protocol !== "https:") {
+    throw Object.assign(new Error("API Base URL 必须使用 https:// 加密协议"), { code: "INVALID_AI_CONFIG" });
+  }
+  if (parsed.username || parsed.password) {
+    throw Object.assign(new Error("API Base URL 不允许包含账号密码凭证"), { code: "INVALID_AI_CONFIG" });
+  }
+  if (parsed.port && parsed.port !== "443") {
+    throw Object.assign(new Error("API Base URL 仅允许标准 HTTPS 443 端口"), { code: "INVALID_AI_CONFIG" });
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (!hostname || hostname === "localhost" || hostname.endsWith(".local") || hostname.endsWith(".internal")) {
+    throw Object.assign(new Error("API Base URL 不允许指向本机或内网域名"), { code: "INVALID_AI_CONFIG" });
+  }
+  if (net.isIP(hostname) && isPrivateOrBlockedIp(hostname)) {
+    throw Object.assign(new Error("API Base URL 不允许指向内网或保留 IP 地址"), { code: "INVALID_AI_CONFIG" });
+  }
+  if (resolveDns && !PRESET_ALLOWED_HOSTS.has(hostname) && !net.isIP(hostname)) {
+    let records;
+    try {
+      records = await dns.lookup(hostname, { all: true });
+    } catch {
+      throw Object.assign(new Error("无法解析该 API 域名，请检查拼写"), { code: "INVALID_AI_CONFIG" });
+    }
+    if (!records.length || records.some((r) => isPrivateOrBlockedIp(r.address))) {
+      throw Object.assign(new Error("API Base URL 解析结果命中受限内网地址，已拒绝"), { code: "INVALID_AI_CONFIG" });
+    }
+  }
+  return `${parsed.origin}${parsed.pathname.replace(/\/+$/, "")}`;
+}
+
+function sanitizeCategories(categories) {
+  const fallback = ["日常任务", "紧急任务", "临时事项", "行政商务流程"];
+  if (!Array.isArray(categories) || !categories.length) return fallback;
+  const cleaned = categories
+    .map((c) => String(c || "").replace(/[\r\n]+/g, " ").trim().slice(0, 40))
+    .filter(Boolean);
+  return cleaned.length ? [...new Set(cleaned)].slice(0, 30) : fallback;
+}
+
+function resolveSafeTodayKey(todayKey) {
+  const clean = String(todayKey || "").trim();
+  return isValidIsoDay(clean) ? clean : beijingTodayKey();
+}
 
 export async function ensureAiSchema() {
   const pool = getDbPool();
@@ -91,12 +187,31 @@ export async function loadAiRuntimeConfig() {
 
   const envApiKey = String(process.env.AI_API_KEY || process.env.DASHSCOPE_API_KEY || "").trim();
   const dbApiKey = decryptSecret(map.get("ai_api_key_enc") || "");
-  const apiKey = dbApiKey || envApiKey;
-  const keySource = dbApiKey ? "db" : (envApiKey ? "env" : "none");
 
   const provider = map.get("ai_provider") || process.env.AI_PROVIDER || "dashscope";
   const preset = AI_PROVIDER_PRESETS[provider] || AI_PROVIDER_PRESETS.dashscope;
   const baseUrl = (map.get("ai_base_url") || process.env.AI_BASE_URL || preset.baseUrl || "").replace(/\/+$/, "");
+
+  // Security: only allow .env fallback key when targeting the trusted env/dashscope origin,
+  // never transmit process.env.DASHSCOPE_API_KEY to a custom or switched provider host.
+  const envAllowedOrigin = (() => {
+    try {
+      const envUrl = process.env.AI_BASE_URL || AI_PROVIDER_PRESETS[process.env.AI_PROVIDER || "dashscope"]?.baseUrl || AI_PROVIDER_PRESETS.dashscope.baseUrl;
+      return new URL(envUrl).origin;
+    } catch {
+      return "";
+    }
+  })();
+  const currentOrigin = (() => {
+    try {
+      return baseUrl ? new URL(baseUrl).origin : "";
+    } catch {
+      return "";
+    }
+  })();
+  const canUseEnvKey = Boolean(envApiKey && provider !== "custom" && currentOrigin && currentOrigin === envAllowedOrigin);
+  const apiKey = dbApiKey || (canUseEnvKey ? envApiKey : "");
+  const keySource = dbApiKey ? "db" : (canUseEnvKey ? "env" : "none");
   const model = map.get("ai_model") || process.env.AI_MODEL || preset.defaultModel || "qwen-plus";
   const enabledSetting = map.get("ai_enabled");
   const enabled = enabledSetting === undefined ? Boolean(apiKey) : enabledSetting === "true";
@@ -116,14 +231,33 @@ export async function loadAiRuntimeConfig() {
 }
 
 export async function saveAiConfig(actorUserId, payload = {}) {
+  const current = await loadAiRuntimeConfig();
   const provider = AI_PROVIDER_PRESETS[payload.provider] ? payload.provider : "dashscope";
   const preset = AI_PROVIDER_PRESETS[provider];
-  const baseUrl = String(payload.baseUrl || preset.baseUrl || "").trim().replace(/\/+$/, "");
-  if (!baseUrl || !/^https?:\/\/[^/\s]+/i.test(baseUrl)) {
-    throw Object.assign(new Error("请填写合法的 API Base URL（以 https:// 开头）"), { code: "INVALID_AI_CONFIG" });
-  }
-  const model = String(payload.model || preset.defaultModel || "qwen-plus").trim().slice(0, 80);
+
+  // For preset providers, enforce preset baseUrl so callers cannot redirect preset keys to arbitrary hosts.
+  const rawBaseUrl = provider === "custom" ? String(payload.baseUrl || "").trim() : preset.baseUrl;
+  const baseUrl = await validateSafeAiBaseUrl(rawBaseUrl, { resolveDns: provider === "custom" });
+
+  const model = String(payload.model || preset.defaultModel || "qwen-plus").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
   if (!model) throw Object.assign(new Error("请填写模型名称（如 qwen-plus）"), { code: "INVALID_AI_CONFIG" });
+
+  const hostChanged = (() => {
+    try {
+      return new URL(baseUrl).origin !== new URL(current.baseUrl || preset.baseUrl).origin;
+    } catch {
+      return baseUrl !== current.baseUrl;
+    }
+  })();
+  const suppliedApiKey = typeof payload.apiKey === "string" ? payload.apiKey.trim() : "";
+
+  // Prevent SSRF/key-exfiltration: never silently reuse an existing DB or .env API key against a newly changed host
+  if (hostChanged && !suppliedApiKey && !payload.clearApiKey) {
+    throw Object.assign(
+      new Error("切换接口地址或服务商时，为防止密钥泄露，请重新填写对应的新 API Key"),
+      { code: "INVALID_AI_CONFIG" }
+    );
+  }
 
   const hourlyLimit = Number(payload.hourlyLimit || DEFAULT_HOURLY_LIMIT);
   const safeLimit = Number.isInteger(hourlyLimit) && hourlyLimit >= 1 && hourlyLimit <= 500 ? hourlyLimit : DEFAULT_HOURLY_LIMIT;
@@ -137,8 +271,8 @@ export async function saveAiConfig(actorUserId, payload = {}) {
 
   if (payload.clearApiKey) {
     await upsertSetting("ai_api_key_enc", "", actorUserId);
-  } else if (typeof payload.apiKey === "string" && payload.apiKey.trim()) {
-    await upsertSetting("ai_api_key_enc", encryptSecret(payload.apiKey.trim()), actorUserId);
+  } else if (suppliedApiKey) {
+    await upsertSetting("ai_api_key_enc", encryptSecret(suppliedApiKey), actorUserId);
   }
 
   return getAdminAiConfigView();
@@ -190,7 +324,7 @@ async function getUserHourlyUsage(userId) {
        FROM ai_usage_logs
       WHERE user_id = ?
         AND created_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 HOUR)
-        AND status = 'ok'`,
+        AND status <> 'network_error'`,
     [userId]
   );
   return Number(rows[0]?.total || 0);
@@ -275,63 +409,87 @@ async function recordAiUsage({ userId, feature, model, promptTokens = 0, complet
   }
 }
 
-async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, expectJson = true, temperature = 0.25, bypassLimit = false }) {
+async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, expectJson = true, temperature = 0.25, maxTokens = 2000, bypassLimit = false }) {
   const cfg = await loadAiRuntimeConfig();
   if (!cfg.configured || !cfg.enabled) {
-    throw Object.assign(new Error("AI 服务尚未配置或已关闭，请联系超级管理员在设置中心配置阿里云百炼 API Key"), { code: "AI_NOT_CONFIGURED" });
+    throw Object.assign(new Error("AI 服务尚未配置或已关闭，请联系超级管理员在设置中心配置模型 API Key"), { code: "AI_NOT_CONFIGURED" });
+  }
+
+  // Re-validate baseUrl at call time (guards against DNS rebinding on custom endpoints)
+  const safeBaseUrl = await validateSafeAiBaseUrl(cfg.baseUrl, { resolveDns: cfg.provider === "custom" });
+
+  const inFlight = activeAiCallsByUser.get(userId) || 0;
+  if (!bypassLimit && inFlight >= MAX_CONCURRENT_AI_PER_USER) {
+    throw Object.assign(new Error("你有 AI 请求正在处理中，请稍候完成后再试"), { code: "AI_RATE_LIMITED" });
   }
 
   if (!bypassLimit) {
     const used = await getUserHourlyUsage(userId);
-    if (used >= cfg.hourlyLimit) {
+    if (used + inFlight >= cfg.hourlyLimit) {
       throw Object.assign(new Error(`你本小时的 AI 调用次数已达上限（${cfg.hourlyLimit} 次/小时），请稍后再试`), { code: "AI_RATE_LIMITED" });
     }
   }
 
+  activeAiCallsByUser.set(userId, inFlight + 1);
   const started = Date.now();
-  const body = {
-    model: cfg.model,
-    temperature,
-    messages: [
-      { role: "system", content: systemPrompt },
-      { role: "user", content: userPrompt }
-    ]
-  };
-  if (expectJson) {
-    body.response_format = { type: "json_object" };
-  }
-
-  let response;
   try {
-    response = await fetch(`${cfg.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${cfg.apiKey}`
-      },
-      body: JSON.stringify(body),
-      signal: AbortSignal.timeout(AI_TIMEOUT_MS)
-    });
-  } catch (error) {
-    await recordAiUsage({ userId, feature, model: cfg.model, durationMs: Date.now() - started, status: "network_error" });
-    throw Object.assign(new Error(`AI 接口请求超时或网络异常：${error?.message || "连接失败"}`), { code: "AI_UPSTREAM_ERROR" });
+    const body = {
+      model: cfg.model,
+      temperature,
+      max_tokens: maxTokens,
+      messages: [
+        { role: "system", content: systemPrompt },
+        { role: "user", content: userPrompt }
+      ]
+    };
+    if (expectJson) {
+      body.response_format = { type: "json_object" };
+    }
+
+    let response;
+    try {
+      response = await fetch(`${safeBaseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.apiKey}`
+        },
+        body: JSON.stringify(body),
+        redirect: "error",
+        signal: AbortSignal.timeout(AI_TIMEOUT_MS)
+      });
+    } catch (error) {
+      console.warn(`[ai] upstream network error feature=${feature}:`, error?.message || error);
+      await recordAiUsage({ userId, feature, model: cfg.model, durationMs: Date.now() - started, status: "network_error" });
+      throw Object.assign(new Error("AI 服务连接超时或网络异常，请稍后重试"), { code: "AI_UPSTREAM_ERROR" });
+    }
+
+    const data = await response.json().catch(() => ({}));
+    const durationMs = Date.now() - started;
+
+    if (!response.ok) {
+      const rawMsg = data?.error?.message || data?.message || `HTTP ${response.status}`;
+      console.warn(`[ai] upstream HTTP ${response.status} feature=${feature}:`, rawMsg);
+      await recordAiUsage({ userId, feature, model: cfg.model, durationMs, status: `http_${response.status}` });
+      const clientHint = response.status === 401 || response.status === 403
+        ? "模型 API Key 无效或权限不足，请在设置中心核对"
+        : response.status === 429
+          ? "上游模型调用频率受限，请稍后重试"
+          : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
+      throw Object.assign(new Error(clientHint), { code: "AI_UPSTREAM_ERROR" });
+    }
+
+    const content = data?.choices?.[0]?.message?.content || "";
+    const promptTokens = Number(data?.usage?.prompt_tokens || 0);
+    const completionTokens = Number(data?.usage?.completion_tokens || 0);
+    await recordAiUsage({ userId, feature, model: cfg.model, promptTokens, completionTokens, durationMs, status: "ok" });
+
+    return { content, model: cfg.model, durationMs, promptTokens, completionTokens };
+  } finally {
+    const cur = activeAiCallsByUser.get(userId) || 1;
+    if (cur <= 1) activeAiCallsByUser.delete(userId);
+    else activeAiCallsByUser.set(userId, cur - 1);
   }
-
-  const data = await response.json().catch(() => ({}));
-  const durationMs = Date.now() - started;
-
-  if (!response.ok) {
-    await recordAiUsage({ userId, feature, model: cfg.model, durationMs, status: `http_${response.status}` });
-    const msg = data?.error?.message || data?.message || `HTTP ${response.status}`;
-    throw Object.assign(new Error(`AI 模型返回错误：${msg}`), { code: "AI_UPSTREAM_ERROR" });
-  }
-
-  const content = data?.choices?.[0]?.message?.content || "";
-  const promptTokens = Number(data?.usage?.prompt_tokens || 0);
-  const completionTokens = Number(data?.usage?.completion_tokens || 0);
-  await recordAiUsage({ userId, feature, model: cfg.model, promptTokens, completionTokens, durationMs, status: "ok" });
-
-  return { content, model: cfg.model, durationMs, promptTokens, completionTokens };
 }
 
 export async function testAiConnection(actorUserId) {
@@ -354,23 +512,87 @@ export async function testAiConnection(actorUserId) {
 // ---- Local Chinese NLP fallback parser (works even without API key!) ----
 
 function addDaysIso(dayKey, delta) {
-  const dt = new Date(`${dayKey}T00:00:00`);
-  if (Number.isNaN(dt.getTime())) return dayKey;
-  dt.setDate(dt.getDate() + delta);
-  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+  return shiftIsoDay(dayKey, delta) || dayKey;
 }
 
-const MENTION_STOP_RE = /[\s@,，。；;:：、()[\]{}<>《》"'“”‘’!?！？]/;
+const MENTION_STOP_RE = /[\s@,，。；;:：、()（）[\]【】「」『』{}<>《》"'“”‘’!?！？/—–·~]/;
 const EMAIL_LOCAL_RE = /[A-Za-z0-9._+-]/;
+
+function extractMentionMatches(text, mentionUsers = []) {
+  const input = String(text || "");
+  if (!input || !input.includes("@") || !Array.isArray(mentionUsers) || !mentionUsers.length) return [];
+
+  const exactMap = new Map();
+  const displayCounts = new Map();
+  for (const u of mentionUsers) {
+    const label = String(u?.displayName || u?.display_name || "").trim().toLowerCase();
+    if (label) displayCounts.set(label, (displayCounts.get(label) || 0) + 1);
+  }
+  const chinesePrefixes = [];
+  const seenPrefix = new Set();
+  for (const u of mentionUsers) {
+    const uname = String(u?.username || "").trim().toLowerCase();
+    const label = String(u?.displayName || u?.display_name || "").trim();
+    const labelLower = label.toLowerCase();
+    if (uname) exactMap.set(uname, u);
+    if (labelLower && displayCounts.get(labelLower) === 1) {
+      exactMap.set(labelLower, u);
+      if (/[\u4e00-\u9fff]/.test(label) && !seenPrefix.has(labelLower)) {
+        seenPrefix.add(labelLower);
+        chinesePrefixes.push({ name: labelLower, user: u });
+      }
+    }
+  }
+  chinesePrefixes.sort((a, b) => b.name.length - a.name.length);
+
+  const matched = [];
+  const seen = new Set();
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] === "@" && (i === 0 || !EMAIL_LOCAL_RE.test(input[i - 1]))) {
+      let end = i + 1;
+      while (end < input.length && !MENTION_STOP_RE.test(input[end])) end += 1;
+      const token = input.slice(i + 1, end).toLowerCase();
+      let user = token ? exactMap.get(token) : null;
+      if (!user && token) {
+        for (const entry of chinesePrefixes) {
+          if (token.startsWith(entry.name)) {
+            user = entry.user;
+            break;
+          }
+        }
+      }
+      if (user) {
+        const uid = user.id ?? user.username;
+        if (!seen.has(uid)) {
+          seen.add(uid);
+          matched.push(user);
+        }
+      }
+      i = end;
+      continue;
+    }
+    i += 1;
+  }
+  return matched;
+}
 
 export function normalizeMentionTextToChinese(text, mentionUsers = []) {
   const input = String(text || "");
   if (!input || !input.includes("@") || !Array.isArray(mentionUsers) || !mentionUsers.length) return input;
+  const displayCounts = new Map();
+  for (const u of mentionUsers) {
+    const label = String(u?.displayName || u?.display_name || "").trim().toLowerCase();
+    if (label) displayCounts.set(label, (displayCounts.get(label) || 0) + 1);
+  }
   const byUsername = new Map();
   for (const u of mentionUsers) {
     const uname = String(u?.username || "").trim().toLowerCase();
     const label = String(u?.displayName || u?.display_name || "").trim();
-    if (uname && label) byUsername.set(uname, label);
+    // Only replace @username with @ChineseName when the Chinese displayName is unique
+    if (uname && label && displayCounts.get(label.toLowerCase()) === 1) {
+      byUsername.set(uname, label);
+    }
   }
   if (!byUsername.size) return input;
 
@@ -396,9 +618,11 @@ export function normalizeMentionTextToChinese(text, mentionUsers = []) {
 
 export function localParseNaturalInput({ text, todayKey, categories = ["日常任务"], projects = [], mentionUsers = [] }) {
   const raw = String(text || "").trim();
-  const baseDay = /^\d{4}-\d{2}-\d{2}$/.test(todayKey) ? todayKey : new Date().toISOString().slice(0, 10);
-  const baseDate = new Date(`${baseDay}T00:00:00`);
-  const baseDow = baseDate.getDay() === 0 ? 7 : baseDate.getDay(); // 1..7
+  const safeCategories = sanitizeCategories(categories);
+  const baseDay = resolveSafeTodayKey(todayKey);
+  const [by, bm, bd] = baseDay.split("-").map(Number);
+  const utcDow = new Date(Date.UTC(by, bm - 1, bd)).getUTCDay();
+  const baseDow = utcDow === 0 ? 7 : utcDow; // 1..7
 
   let deadlineDate = "";
   let planDay = baseDay;
@@ -425,11 +649,19 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
     } else {
       const mdMatch = raw.match(/(\d{1,2})月(\d{1,2})[日号]?/);
       if (mdMatch) {
-        const y = baseDate.getFullYear();
-        const m = String(Number(mdMatch[1])).padStart(2, "0");
-        const d = String(Number(mdMatch[2])).padStart(2, "0");
-        deadlineDate = `${y}-${m}-${d}`;
-        planDay = deadlineDate;
+        const mNum = Number(mdMatch[1]);
+        const dNum = Number(mdMatch[2]);
+        const m = String(mNum).padStart(2, "0");
+        const d = String(dNum).padStart(2, "0");
+        let candidate = `${by}-${m}-${d}`;
+        // If month/day is valid, handle Dec->Jan year rollover cleanly when month is far in the past
+        if (isValidIsoDay(candidate)) {
+          if (mNum < bm && bm - mNum >= 6 && isValidIsoDay(`${by + 1}-${m}-${d}`)) {
+            candidate = `${by + 1}-${m}-${d}`;
+          }
+          deadlineDate = candidate;
+          planDay = candidate;
+        }
       }
     }
   }
@@ -438,10 +670,10 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
   if (/紧急|加急|立刻|马上|高优|重要|务必|P0|P1/i.test(raw)) priority = "高";
   else if (/低优|不急|有空|P3/i.test(raw)) priority = "低";
 
-  let category = categories[0] || "日常任务";
-  if (priority === "高" && categories.includes("紧急任务")) category = "紧急任务";
-  else if (/审批|盖章|合同|报销|财务|发票|采购|行政/.test(raw) && categories.includes("行政商务流程")) category = "行政商务流程";
-  else if (/临时|顺便|杂事/.test(raw) && categories.includes("临时事项")) category = "临时事项";
+  let category = safeCategories[0] || "日常任务";
+  if (priority === "高" && safeCategories.includes("紧急任务")) category = "紧急任务";
+  else if (/审批|盖章|合同|报销|财务|发票|采购|行政/.test(raw) && safeCategories.includes("行政商务流程")) category = "行政商务流程";
+  else if (/临时|顺便|杂事/.test(raw) && safeCategories.includes("临时事项")) category = "临时事项";
 
   let projectId = null;
   for (const p of projects) {
@@ -451,18 +683,17 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
     }
   }
 
-  const mentioned = [];
-  const seenMentionIds = new Set();
-  for (const u of mentionUsers) {
-    if (!u) continue;
-    const uname = String(u.username || "").trim();
-    const dname = String(u.displayName || "").trim();
-    const matched = (uname && raw.toLowerCase().includes(`@${uname.toLowerCase()}`)) || (dname && raw.includes(`@${dname}`));
-    if (matched && !seenMentionIds.has(u.id ?? uname)) {
-      seenMentionIds.add(u.id ?? uname);
-      mentioned.push(`@${dname || uname}`);
-    }
+  const displayCounts = new Map();
+  for (const u of mentionUsers || []) {
+    const d = String(u?.displayName || "").trim().toLowerCase();
+    if (d) displayCounts.set(d, (displayCounts.get(d) || 0) + 1);
   }
+  const mentioned = extractMentionMatches(raw, mentionUsers).map((u) => {
+    const dname = String(u.displayName || "").trim();
+    const uname = String(u.username || "").trim();
+    if (dname && displayCounts.get(dname.toLowerCase()) === 1) return `@${dname}`;
+    return `@${uname || dname}`;
+  });
 
   const cleanedTitle = raw
     .replace(/(本|这|下)?周[一二三四五六日天](前|之前|截止)?/g, "")
@@ -475,7 +706,7 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
 
   return {
     engine: "rules",
-    summary: "已使用本地智能语义规则解析（配置阿里云百炼 API Key 后可解锁深度多任务拆解与语境理解）",
+    summary: "已使用本地智能语义规则解析（配置大模型 API Key 后可解锁深度多任务拆解与语境理解）",
     tasks: [
       {
         name: cleanedTitle,
@@ -496,24 +727,27 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
   };
 }
 
-// ---- 1. Natural Language / Voice Quick Capture (TickTick AI Capture) ----
+// ---- 1. Natural Language / Voice Quick Capture ----
 
 export async function aiParseNaturalInput(user, { text, todayKey, categories = [], projects = [], mentionUsers = [] }) {
   const cleanText = String(text || "").trim();
   if (!cleanText || cleanText.length > 4000) {
     throw Object.assign(new Error("请输入要解析的内容（不超过 4000 字）"), { code: "INVALID_INPUT" });
   }
+  const safeToday = resolveSafeTodayKey(todayKey);
+  const safeCategories = sanitizeCategories(categories);
   const cfg = await loadAiRuntimeConfig();
   if (!cfg.configured || !cfg.enabled) {
-    return localParseNaturalInput({ text: cleanText, todayKey, categories, projects, mentionUsers });
+    return localParseNaturalInput({ text: cleanText, todayKey: safeToday, categories: safeCategories, projects, mentionUsers });
   }
 
-  const weekdayName = ["日", "一", "二", "三", "四", "五", "六"][new Date(`${todayKey}T00:00:00`).getDay()] || "";
-  const systemPrompt = `你是专业高效的中文工作任务智能解析助手（对标滴答清单 AI）。
-当前日期是 ${todayKey}（周${weekdayName}）。
-可用分类列表：${JSON.stringify(categories.length ? categories : ["日常任务", "紧急任务", "临时事项", "行政商务流程"])}
-可用项目组列表：${JSON.stringify(projects.map((p) => ({ id: p.id, name: p.name })))}
-可 @ 同事列表：${JSON.stringify(mentionUsers.slice(0, 60).map((u) => ({ username: u.username, name: u.displayName, dept: u.departmentName || "" })))}
+  const [ty, tm, td] = safeToday.split("-").map(Number);
+  const weekdayName = ["日", "一", "二", "三", "四", "五", "六"][new Date(Date.UTC(ty, tm - 1, td)).getUTCDay()] || "";
+  const systemPrompt = `你是专业高效的中文工作任务智能解析助手。
+当前日期是 ${safeToday}（周${weekdayName}）。
+可用分类列表：${JSON.stringify(safeCategories)}
+可用项目组列表：${JSON.stringify((projects || []).slice(0, 40).map((p) => ({ id: p.id, name: String(p.name || "").slice(0, 60) })))}
+可 @ 同事列表：${JSON.stringify((mentionUsers || []).slice(0, 60).map((u) => ({ username: u.username, name: u.displayName, dept: u.departmentName || "" })))}
 
 请将用户输入的一句话、语音转写或安排拆解为结构化 JSON：
 {
@@ -547,39 +781,47 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
     feature: "parse_input",
     systemPrompt,
     userPrompt: cleanText,
-    expectJson: true
+    expectJson: true,
+    maxTokens: 2000
   });
 
   const parsed = extractJsonFromText(result.content);
   if (!parsed || !Array.isArray(parsed.tasks) || !parsed.tasks.length) {
-    return localParseNaturalInput({ text: cleanText, todayKey, categories, projects, mentionUsers });
+    return localParseNaturalInput({ text: cleanText, todayKey: safeToday, categories: safeCategories, projects, mentionUsers });
   }
 
-  const validProjectIds = new Set(projects.map((p) => Number(p.id)));
-  const safeTasks = parsed.tasks.slice(0, 12).map((t) => ({
-    name: normalizeMentionTextToChinese(String(t?.name || "").trim(), mentionUsers).slice(0, 100),
-    category: categories.includes(t?.category) ? t.category : (categories[0] || "日常任务"),
-    projectId: validProjectIds.has(Number(t?.projectId)) ? Number(t.projectId) : null,
-    priority: ["高", "中", "低"].includes(t?.priority) ? t.priority : "中",
-    status: "进行中",
-    deadlineMode: ["none", "date", "text"].includes(t?.deadlineMode) ? t.deadlineMode : (t?.deadlineDate ? "date" : "none"),
-    deadlineDate: /^\d{4}-\d{2}-\d{2}$/.test(String(t?.deadlineDate || "")) ? String(t.deadlineDate) : "",
-    deadlineText: String(t?.deadlineText || "").trim().slice(0, 60),
-    responsible: normalizeMentionTextToChinese(String(t?.responsible || "我").trim(), mentionUsers).slice(0, 40),
-    participants: normalizeMentionTextToChinese(String(t?.participants || "").trim(), mentionUsers).slice(0, 200),
-    description: normalizeMentionTextToChinese(normalizeAiText(t?.description || ""), mentionUsers).slice(0, 1000),
-    checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => normalizeAiText(s || "")).filter(Boolean).slice(0, 10) : [],
-    dailyPlans: Array.isArray(t?.dailyPlans)
-      ? t.dailyPlans
-          .filter((p) => p && (p.title || p.content))
-          .slice(0, 10)
-          .map((p) => ({
-            day: /^\d{4}-\d{2}-\d{2}$/.test(String(p.day || "")) ? String(p.day) : todayKey,
-            title: normalizeMentionTextToChinese(normalizeAiText(p.title || p.content || ""), mentionUsers).slice(0, 100),
-            content: normalizeMentionTextToChinese(normalizeAiText(p.content || ""), mentionUsers).slice(0, 300)
-          }))
-      : []
-  })).filter((t) => t.name);
+  const validProjectIds = new Set((projects || []).map((p) => Number(p.id)));
+  const safeTasks = parsed.tasks.slice(0, 12).map((t) => {
+    const rawDeadlineDate = isValidIsoDay(t?.deadlineDate) ? String(t.deadlineDate).trim() : "";
+    const rawDeadlineText = String(t?.deadlineText || "").trim().slice(0, 60);
+    let deadlineMode = ["none", "date", "text"].includes(t?.deadlineMode) ? t.deadlineMode : (rawDeadlineDate ? "date" : "none");
+    if (deadlineMode === "date" && !rawDeadlineDate) deadlineMode = "none";
+    if (deadlineMode === "text" && !rawDeadlineText) deadlineMode = "none";
+    return {
+      name: normalizeMentionTextToChinese(String(t?.name || "").trim(), mentionUsers).slice(0, 100),
+      category: safeCategories.includes(t?.category) ? t.category : safeCategories[0],
+      projectId: validProjectIds.has(Number(t?.projectId)) ? Number(t.projectId) : null,
+      priority: ["高", "中", "低"].includes(t?.priority) ? t.priority : "中",
+      status: "进行中",
+      deadlineMode,
+      deadlineDate: deadlineMode === "date" ? rawDeadlineDate : "",
+      deadlineText: deadlineMode === "text" ? rawDeadlineText : "",
+      responsible: normalizeMentionTextToChinese(String(t?.responsible || "我").trim(), mentionUsers).slice(0, 40),
+      participants: normalizeMentionTextToChinese(String(t?.participants || "").trim(), mentionUsers).slice(0, 200),
+      description: normalizeMentionTextToChinese(normalizeAiText(t?.description || ""), mentionUsers).slice(0, 1000),
+      checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => normalizeAiText(s || "")).filter(Boolean).slice(0, 10) : [],
+      dailyPlans: Array.isArray(t?.dailyPlans)
+        ? t.dailyPlans
+            .filter((p) => p && (p.title || p.content))
+            .slice(0, 10)
+            .map((p) => ({
+              day: isValidIsoDay(p.day) ? String(p.day).trim() : safeToday,
+              title: normalizeMentionTextToChinese(normalizeAiText(p.title || p.content || ""), mentionUsers).slice(0, 100),
+              content: normalizeMentionTextToChinese(normalizeAiText(p.content || ""), mentionUsers).slice(0, 300)
+            }))
+        : []
+    };
+  }).filter((t) => t.name);
 
   return {
     engine: "ai",
@@ -589,14 +831,18 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
   };
 }
 
-// ---- 2. AI Task Breakdown (TickTick AI Breakdown) ----
+// ---- 2. AI Task Breakdown ----
 
 export async function aiBreakdownTask(user, { name, description = "", category = "", deadlineDate = "", todayKey }) {
-  const cleanName = String(name || "").trim();
+  const cleanName = String(name || "").trim().slice(0, 200);
   if (!cleanName) throw Object.assign(new Error("请先填写任务名称"), { code: "INVALID_INPUT" });
+  const safeToday = resolveSafeTodayKey(todayKey);
+  const safeDesc = String(description || "").trim().slice(0, 2000);
+  const safeCategory = String(category || "日常任务").replace(/[\r\n]+/g, " ").trim().slice(0, 40);
+  const safeDeadline = isValidIsoDay(deadlineDate) ? String(deadlineDate).trim() : String(deadlineDate || "").trim().slice(0, 40);
 
-  const systemPrompt = `你是擅长项目推进与任务拆解的中文效率专家（对标滴答清单 AI 拆解）。
-当前日期：${todayKey}。
+  const systemPrompt = `你是擅长项目推进与任务拆解的中文效率专家。
+当前日期：${safeToday}。
 请将目标任务拆解为可立即执行的检查清单（4~7步）和按工作日铺排的每日行动计划（3~5天内完成，如果给了截止日期则不超过截止日期）。
 严格输出 JSON：
 {
@@ -608,16 +854,17 @@ export async function aiBreakdownTask(user, { name, description = "", category =
 }`;
 
   const userPrompt = `任务名称：${cleanName}
-分类：${category || "日常任务"}
-截止日期：${deadlineDate || "未指定"}
-任务说明：${description || "无"}`;
+分类：${safeCategory || "日常任务"}
+截止日期：${safeDeadline || "未指定"}
+任务说明：${safeDesc || "无"}`;
 
   const result = await callChatCompletion({
     userId: user.id,
     feature: "breakdown",
     systemPrompt,
     userPrompt,
-    expectJson: true
+    expectJson: true,
+    maxTokens: 1600
   });
 
   const parsed = extractJsonFromText(result.content);
@@ -634,7 +881,7 @@ export async function aiBreakdownTask(user, { name, description = "", category =
           .filter((p) => p && (p.title || p.content))
           .slice(0, 8)
           .map((p) => ({
-            day: /^\d{4}-\d{2}-\d{2}$/.test(String(p.day || "")) ? String(p.day) : todayKey,
+            day: isValidIsoDay(p.day) ? String(p.day).trim() : safeToday,
             title: String(p.title || p.content || "").trim().slice(0, 100),
             content: String(p.content || "").trim().slice(0, 300)
           }))
@@ -649,12 +896,14 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
   if (!cleanText || cleanText.length > 12000) {
     throw Object.assign(new Error("请粘贴会议纪要或聊天记录（不超过 12000 字）"), { code: "INVALID_INPUT" });
   }
+  const safeToday = resolveSafeTodayKey(todayKey);
+  const safeCategories = sanitizeCategories(categories);
 
-  const systemPrompt = `你是企业级会议纪要与行动项提炼专家（对标滴答清单 AI 摘要与飞书妙记）。
-当前日期：${todayKey}。
-可用分类：${JSON.stringify(categories.length ? categories : ["日常任务", "紧急任务", "临时事项", "行政商务流程"])}
-可用项目组：${JSON.stringify(projects.map((p) => ({ id: p.id, name: p.name })))}
-团队成员：${JSON.stringify(mentionUsers.slice(0, 60).map((u) => ({ username: u.username, name: u.displayName, dept: u.departmentName || "" })))}
+  const systemPrompt = `你是企业级会议纪要与行动项提炼专家。
+当前日期：${safeToday}。
+可用分类：${JSON.stringify(safeCategories)}
+可用项目组：${JSON.stringify((projects || []).slice(0, 40).map((p) => ({ id: p.id, name: String(p.name || "").slice(0, 60) })))}
+团队成员：${JSON.stringify((mentionUsers || []).slice(0, 60).map((u) => ({ username: u.username, name: u.displayName, dept: u.departmentName || "" })))}
 
 请提取会议摘要、关键结论和所有明确可落地的行动项（Action Items），严格输出 JSON：
 {
@@ -680,32 +929,36 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
     feature: "meeting_extract",
     systemPrompt,
     userPrompt: cleanText,
-    expectJson: true
+    expectJson: true,
+    maxTokens: 2500
   });
 
   const parsed = extractJsonFromText(result.content);
   if (!parsed) throw Object.assign(new Error("AI 纪要解析异常，请重试"), { code: "AI_PARSE_ERROR" });
 
-  const validProjectIds = new Set(projects.map((p) => Number(p.id)));
-  const actionItems = (Array.isArray(parsed.actionItems) ? parsed.actionItems : []).slice(0, 15).map((item) => ({
-    name: normalizeMentionTextToChinese(String(item?.name || "").trim(), mentionUsers).slice(0, 100),
-    category: categories.includes(item?.category) ? item.category : (categories[0] || "日常任务"),
-    projectId: validProjectIds.has(Number(item?.projectId)) ? Number(item.projectId) : null,
-    priority: ["高", "中", "低"].includes(item?.priority) ? item.priority : "中",
-    deadlineMode: /^\d{4}-\d{2}-\d{2}$/.test(String(item?.deadlineDate || "")) ? "date" : "none",
-    deadlineDate: /^\d{4}-\d{2}-\d{2}$/.test(String(item?.deadlineDate || "")) ? String(item.deadlineDate) : "",
-    deadlineText: "",
-    responsible: normalizeMentionTextToChinese(String(item?.responsible || "我").trim(), mentionUsers).slice(0, 40),
-    participants: normalizeMentionTextToChinese(String(item?.participants || "").trim(), mentionUsers).slice(0, 200),
-    description: normalizeMentionTextToChinese(String(item?.description || "").trim(), mentionUsers).slice(0, 800),
-    dailyPlans: item?.firstDayPlan?.title
-      ? [{
-          day: /^\d{4}-\d{2}-\d{2}$/.test(String(item.firstDayPlan.day || "")) ? String(item.firstDayPlan.day) : todayKey,
-          title: normalizeMentionTextToChinese(String(item.firstDayPlan.title).trim(), mentionUsers).slice(0, 100),
-          content: ""
-        }]
-      : []
-  })).filter((i) => i.name);
+  const validProjectIds = new Set((projects || []).map((p) => Number(p.id)));
+  const actionItems = (Array.isArray(parsed.actionItems) ? parsed.actionItems : []).slice(0, 15).map((item) => {
+    const validDue = isValidIsoDay(item?.deadlineDate) ? String(item.deadlineDate).trim() : "";
+    return {
+      name: normalizeMentionTextToChinese(String(item?.name || "").trim(), mentionUsers).slice(0, 100),
+      category: safeCategories.includes(item?.category) ? item.category : safeCategories[0],
+      projectId: validProjectIds.has(Number(item?.projectId)) ? Number(item.projectId) : null,
+      priority: ["高", "中", "低"].includes(item?.priority) ? item.priority : "中",
+      deadlineMode: validDue ? "date" : "none",
+      deadlineDate: validDue,
+      deadlineText: "",
+      responsible: normalizeMentionTextToChinese(String(item?.responsible || "我").trim(), mentionUsers).slice(0, 40),
+      participants: normalizeMentionTextToChinese(String(item?.participants || "").trim(), mentionUsers).slice(0, 200),
+      description: normalizeMentionTextToChinese(String(item?.description || "").trim(), mentionUsers).slice(0, 800),
+      dailyPlans: item?.firstDayPlan?.title
+        ? [{
+            day: isValidIsoDay(item.firstDayPlan.day) ? String(item.firstDayPlan.day).trim() : safeToday,
+            title: normalizeMentionTextToChinese(String(item.firstDayPlan.title).trim(), mentionUsers).slice(0, 100),
+            content: ""
+          }]
+        : []
+    };
+  }).filter((i) => i.name);
 
   return {
     model: result.model,
@@ -722,6 +975,7 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
   if (!cleanRaw || cleanRaw.length > 16000) {
     throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
   }
+  const safeScopeLabel = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
 
   const styleDesc = {
     executive: "向管理层/老板汇报：结论先行、突出核心交付成果与量化结果、风险与需要协调的事项清晰置顶，语言精炼专业。",
@@ -736,8 +990,8 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
       : "排版要求：使用适合直接发钉钉/微信群聊的纯中文清爽排版（使用【模块名】、1. 2. 编号与 · 子项），严禁出现 ###、##、** 等任何 Markdown 源码符号！";
 
   const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
-  const systemPrompt = `你是资深企业运营与汇报顾问（对标滴答清单 AI 复盘与飞书汇报）。
-请基于用户提供的原始${scopeLabel}${modeLabel}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并给出复盘洞察与下阶段优先建议。
+  const systemPrompt = `你是资深企业运营与汇报顾问。
+请基于用户提供的原始${safeScopeLabel}${modeLabel}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并给出复盘洞察与下阶段优先建议。
 风格要求：${styleDesc}
 ${formatRule}
 JSON 格式要求：
@@ -755,7 +1009,8 @@ JSON 格式要求：
     feature: "polish_report",
     systemPrompt,
     userPrompt: cleanRaw,
-    expectJson: true
+    expectJson: true,
+    maxTokens: 2500
   });
 
   const parsed = extractJsonFromText(result.content);
@@ -770,22 +1025,23 @@ JSON 格式要求：
   };
 }
 
-// ---- 5. AI Today Planning Copilot (TickTick + Sunsama Today Planner) ----
+// ---- 5. AI Today Planning Copilot ----
 
 export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished = [] }) {
+  const safeToday = resolveSafeTodayKey(todayKey);
   const activeBrief = (tasks || [])
     .filter((t) => t?.status !== "已完成")
     .slice(0, 30)
     .map((t) => ({
-      id: t.id,
-      name: t.name,
-      category: t.category,
-      priority: t.priority,
-      status: t.status,
+      id: String(t.id || "").slice(0, 80),
+      name: String(t.name || "").slice(0, 120),
+      category: String(t.category || "").slice(0, 40),
+      priority: String(t.priority || "中").slice(0, 10),
+      status: String(t.status || "进行中").slice(0, 20),
       blocked: Boolean(t.blocked),
-      blockerReason: t.blockerReason || "",
-      deadlineDate: t.deadlineMode === "date" ? t.deadlineDate : (t.deadlineText || ""),
-      todayCount: Array.isArray(t.dailyActions?.[todayKey]) ? t.dailyActions[todayKey].length : 0
+      blockerReason: String(t.blockerReason || "").slice(0, 120),
+      deadlineDate: t.deadlineMode === "date" ? String(t.deadlineDate || "").slice(0, 20) : String(t.deadlineText || "").slice(0, 40),
+      todayCount: Array.isArray(t.dailyActions?.[safeToday]) ? t.dailyActions[safeToday].length : 0
     }));
 
   if (!activeBrief.length && !pastUnfinished.length) {
@@ -793,15 +1049,15 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
   }
 
   const pastBrief = (pastUnfinished || []).slice(0, 15).map((p) => ({
-    taskId: p.taskId,
-    taskName: p.taskName,
-    fromDay: p.day,
-    title: p.title
+    taskId: String(p.taskId || "").slice(0, 80),
+    taskName: String(p.taskName || "").slice(0, 100),
+    fromDay: String(p.day || "").slice(0, 20),
+    title: String(p.title || "").slice(0, 120)
   }));
 
-  const systemPrompt = `你是专业高效的个人今日排期规划师（对标滴答清单 + Sunsama）。
-当前日期：${todayKey}。
-请结合用户所有活跃任务（含优先级、截止时间、阻塞情况）和近 7 天未完成顺延事项，筛选并规划今天最应该聚焦的 3~5 项具体行动（优先处理已逾期/临期/高优/解除阻塞事项，避免一天排过载）。
+  const systemPrompt = `你是专业高效的个人今日排期规划师。
+当前日期：${safeToday}。
+请结合用户所有活跃任务（含优先级、截止时间、阻塞情况）和近期未完成顺延事项，筛选并规划今天最应该聚焦的 3~5 项具体行动（优先处理已逾期/临期/高优/解除阻塞事项，避免一天排过载）。
 严格输出 JSON：
 {
   "greetingAdvice": "1~2句今日节奏建议与负荷提醒",
@@ -820,8 +1076,9 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
     userId: user.id,
     feature: "plan_today",
     systemPrompt,
-    userPrompt: JSON.stringify({ todayKey, activeTasks: activeBrief, pastUnfinished: pastBrief }),
-    expectJson: true
+    userPrompt: JSON.stringify({ todayKey: safeToday, activeTasks: activeBrief, pastUnfinished: pastBrief }),
+    expectJson: true,
+    maxTokens: 1600
   });
 
   const parsed = extractJsonFromText(result.content);

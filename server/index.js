@@ -16,9 +16,11 @@ import {
   deleteUser,
   ensureAuthSchema,
   getClearSessionCookieOptions,
+  getHierarchyRank,
   getSessionCookieOptions,
   getUserById,
   getUserBySessionToken,
+  isRootAdmin,
   isSuperAdmin,
   listActiveUsers,
   listUsers,
@@ -29,6 +31,7 @@ import {
   resolveAllowedDepartmentIds,
   updateUser
 } from "./auth-repository.js";
+import { diffIsoDays, isValidIsoDay } from "./date-utils.js";
 import {
   aiBreakdownTask,
   aiExtractMeetingNotes,
@@ -117,25 +120,104 @@ app.disable("x-powered-by");
 app.set("trust proxy", "loopback");
 
 // Production is same-origin (/api behind Nginx), so CORS is only enabled when explicitly configured.
-if (process.env.CORS_ORIGIN) {
-  const origins = process.env.CORS_ORIGIN.split(",").map((item) => item.trim()).filter(Boolean);
-  app.use(cors({ origin: origins, credentials: true }));
+const configuredCorsOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(",").map((item) => item.trim()).filter(Boolean)
+  : [];
+if (configuredCorsOrigins.length) {
+  app.use(cors({ origin: configuredCorsOrigins, credentials: true }));
 }
 app.use(express.json({ limit: "2mb" }));
+
+// CSRF protection for cookie-authenticated state-changing requests (blocks cross-origin & sibling-subdomain form POSTs)
+const SAFE_HTTP_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const FORM_CONTENT_TYPES = ["application/x-www-form-urlencoded", "multipart/form-data", "text/plain"];
+const configuredPublicOrigin = (() => {
+  try {
+    return process.env.PUBLIC_APP_URL ? new URL(process.env.PUBLIC_APP_URL).origin : "";
+  } catch {
+    return "";
+  }
+})();
+
+app.use("/api", (request, response, next) => {
+  if (SAFE_HTTP_METHODS.has(request.method)) {
+    next();
+    return;
+  }
+
+  const secFetchSite = String(request.headers["sec-fetch-site"] || "").toLowerCase();
+  if (secFetchSite === "cross-site") {
+    response.status(403).json({ message: "Cross-site request blocked.", code: "CSRF_REJECTED" });
+    return;
+  }
+
+  const expectedHost = String(request.headers["x-forwarded-host"] || request.headers.host || "").split(",")[0].trim().toLowerCase();
+  const allowedOrigins = new Set(configuredCorsOrigins);
+  if (configuredPublicOrigin) allowedOrigins.add(configuredPublicOrigin);
+
+  const isTrustedOrigin = (rawOrigin) => {
+    if (!rawOrigin) return false;
+    if (allowedOrigins.has(rawOrigin)) return true;
+    try {
+      const parsed = new URL(rawOrigin);
+      return Boolean(expectedHost && parsed.host.toLowerCase() === expectedHost);
+    } catch {
+      return false;
+    }
+  };
+
+  const originHeader = String(request.headers.origin || "").trim();
+  if (originHeader) {
+    if (!isTrustedOrigin(originHeader)) {
+      response.status(403).json({ message: "Untrusted request origin.", code: "CSRF_REJECTED" });
+      return;
+    }
+  } else {
+    const refererHeader = String(request.headers.referer || "").trim();
+    if (refererHeader) {
+      try {
+        if (!isTrustedOrigin(new URL(refererHeader).origin)) {
+          response.status(403).json({ message: "Untrusted request referer.", code: "CSRF_REJECTED" });
+          return;
+        }
+      } catch {
+        response.status(403).json({ message: "Invalid referer header.", code: "CSRF_REJECTED" });
+        return;
+      }
+    }
+  }
+
+  const contentType = String(request.headers["content-type"] || "").toLowerCase();
+  const hasCustomHeader = Boolean(request.headers["x-requested-with"]);
+  if (!hasCustomHeader && FORM_CONTENT_TYPES.some((t) => contentType.startsWith(t))) {
+    response.status(403).json({ message: "Form-encoded API mutations require X-Requested-With header.", code: "CSRF_REJECTED" });
+    return;
+  }
+
+  next();
+});
 
 function sendLogin(response, user) {
   response.json({ user: presentUserForActor(user, user) });
 }
 
-// In-memory brute-force protection for login (single process). Nginx adds a per-IP rate limit on top.
+// In-memory brute-force protection for login & password change (single process). Nginx adds a per-IP rate limit on top.
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
-// Per-account limit is strict; per-IP limit is looser because an office shares one NAT address.
-const LOGIN_MAX_FAILURES = { user: 8, ip: 30 };
+const LOGIN_MAX_FAILURES = { pair: 8, user: 25, ip: 45, pw: 8 };
+const MAX_FAILURE_MAP_SIZE = 10000;
 const loginFailures = new Map();
 
 function loginKeys(request, username) {
   const ip = request.ip || "unknown";
-  return [`ip:${ip}`, `user:${String(username || "").trim().toLowerCase()}`];
+  const safeUser = String(username || "").trim().toLowerCase().slice(0, 64);
+  return [`pair:${ip}:${safeUser}`, `ip:${ip}`, `user:${safeUser}`];
+}
+
+function getFailureLimitForKey(key) {
+  if (key.startsWith("pair:")) return LOGIN_MAX_FAILURES.pair;
+  if (key.startsWith("ip:")) return LOGIN_MAX_FAILURES.ip;
+  if (key.startsWith("pw:")) return LOGIN_MAX_FAILURES.pw;
+  return LOGIN_MAX_FAILURES.user;
 }
 
 function isLoginBlocked(keys) {
@@ -147,7 +229,7 @@ function isLoginBlocked(keys) {
       loginFailures.delete(key);
       return false;
     }
-    return entry.count >= LOGIN_MAX_FAILURES[key.startsWith("ip:") ? "ip" : "user"];
+    return entry.count >= getFailureLimitForKey(key);
   });
 }
 
@@ -158,8 +240,16 @@ function recordLoginFailure(keys) {
     if (!entry || now - entry.first > LOGIN_WINDOW_MS) loginFailures.set(key, { count: 1, first: now });
     else entry.count += 1;
   }
-  if (loginFailures.size > 10000) {
-    for (const [key, entry] of loginFailures) if (now - entry.first > LOGIN_WINDOW_MS) loginFailures.delete(key);
+  if (loginFailures.size > MAX_FAILURE_MAP_SIZE) {
+    for (const [key, entry] of loginFailures) {
+      if (now - entry.first > LOGIN_WINDOW_MS) loginFailures.delete(key);
+    }
+    // Hard cap FIFO eviction prevents unbounded memory growth under random-username floods
+    while (loginFailures.size > MAX_FAILURE_MAP_SIZE) {
+      const oldestKey = loginFailures.keys().next().value;
+      if (oldestKey === undefined) break;
+      loginFailures.delete(oldestKey);
+    }
   }
 }
 
@@ -282,20 +372,41 @@ async function normalizeCreateUserBody(actor, body = {}) {
     departmentId = requested;
   }
 
+  const nextIsSuper = isSuperAdmin(actor)
+    ? Boolean(body.isSuperAdmin || (normalizedRole === "admin" && Number(body.adminLevel) === 1))
+    : false;
+  const nextJobTitle = body.jobTitle !== undefined ? String(body.jobTitle || "").trim() : "";
+
+  // Prevent lower-ranked super admins from minting accounts with equal or higher hierarchy rank (e.g. 总经理 creating 董事长)
+  if (!isRootAdmin(actor)) {
+    const candidateRank = getHierarchyRank({
+      role: normalizedRole,
+      isSuperAdmin: nextIsSuper,
+      departmentId: departmentId || null,
+      deptRole: isSuperAdmin(actor) ? body.deptRole : "member",
+      jobTitle: nextJobTitle
+    });
+    if (nextIsSuper || candidateRank <= getHierarchyRank(actor)) {
+      if (nextIsSuper || (isSuperAdmin(actor) && candidateRank <= getHierarchyRank(actor))) {
+        throw Object.assign(new Error("不能创建职级高于或等于自身的超级管理员账号"), { code: "ADMIN_LEVEL_REQUIRED" });
+      }
+    }
+  }
+
   return {
     ...body,
     role: normalizedRole,
     adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined,
-    isSuperAdmin: isSuperAdmin(actor) ? Boolean(body.isSuperAdmin || (normalizedRole === "admin" && Number(body.adminLevel) === 1)) : false,
+    isSuperAdmin: nextIsSuper,
     allowShortInitialPassword: true,
-    mustChangePassword: body.mustChangePassword === false ? false : true,
+    mustChangePassword: isRootAdmin(actor) && body.mustChangePassword === false ? false : true,
     departmentId,
     deptRole: isSuperAdmin(actor) ? body.deptRole : "member",
-    jobTitle: body.jobTitle !== undefined ? String(body.jobTitle || "").trim() : ""
+    jobTitle: nextJobTitle
   };
 }
 
-async function normalizeUpdateUserBody(actor, body = {}) {
+async function normalizeUpdateUserBody(actor, body = {}, target = null) {
   if (!isSuperAdmin(actor) && (body.role === "admin" || body.adminLevel !== undefined || body.deptRole === "manager")) {
     throw Object.assign(new Error("Only super admin can change administrator or manager permissions."), { code: "ADMIN_LEVEL_REQUIRED" });
   }
@@ -310,12 +421,28 @@ async function normalizeUpdateUserBody(actor, body = {}) {
     departmentId = requested;
   }
 
+  const nextJobTitle = body.jobTitle !== undefined ? String(body.jobTitle || "").trim() : undefined;
+  const nextSuper = isSuperAdmin(actor) && body.isSuperAdmin !== undefined ? Boolean(body.isSuperAdmin) : undefined;
+  if (!isRootAdmin(actor) && (nextSuper === true || nextJobTitle !== undefined)) {
+    const projected = {
+      role: body.role ?? target?.role ?? "user",
+      isSuperAdmin: nextSuper ?? target?.isSuperAdmin ?? false,
+      departmentId: departmentId !== undefined ? departmentId : target?.departmentId,
+      deptRole: body.deptRole ?? target?.deptRole ?? "member",
+      jobTitle: nextJobTitle !== undefined ? nextJobTitle : (target?.jobTitle || "")
+    };
+    if (nextSuper === true || getHierarchyRank(projected) <= getHierarchyRank(actor)) {
+      throw Object.assign(new Error("不能将账号职级提升至高于或等于自身"), { code: "ADMIN_LEVEL_REQUIRED" });
+    }
+  }
+
   return {
     ...body,
     adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined,
+    isSuperAdmin: isRootAdmin(actor) ? body.isSuperAdmin : undefined,
     departmentId,
     deptRole: isSuperAdmin(actor) ? body.deptRole : undefined,
-    jobTitle: body.jobTitle !== undefined ? String(body.jobTitle || "").trim() : undefined
+    jobTitle: nextJobTitle
   };
 }
 
@@ -329,15 +456,20 @@ app.get("/api/health", async (_request, response) => {
 
 // Readiness: also verifies the database is reachable.
 app.get("/api/health/ready", async (_request, response) => {
+  let timeoutId;
   try {
     await Promise.race([
       getDbPool().query("SELECT 1"),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("db timeout")), 3000))
+      new Promise((_, reject) => {
+        timeoutId = setTimeout(() => reject(new Error("db timeout")), 3000);
+      })
     ]);
     response.json({ ok: true, db: "ok", time: new Date().toISOString() });
   } catch (error) {
     console.error("[health] database check failed", error?.message || error);
     response.status(503).json({ ok: false, db: "unavailable" });
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 });
 
@@ -358,7 +490,7 @@ app.post("/api/auth/login", async (request, response, next) => {
       return;
     }
 
-    keys.filter((key) => key.startsWith("user:")).forEach((key) => loginFailures.delete(key));
+    keys.filter((key) => key.startsWith("user:") || key.startsWith("pair:")).forEach((key) => loginFailures.delete(key));
     const session = await createSession(user.id);
     response.cookie(SESSION_COOKIE, session.token, getSessionCookieOptions());
     sendLogin(response, user);
@@ -382,13 +514,25 @@ app.get("/api/auth/me", requireSession, async (request, response) => {
 });
 
 app.post("/api/auth/password", requireSession, async (request, response, next) => {
+  const pwKeys = [`pw:${request.user.id}`];
   try {
+    if (isLoginBlocked(pwKeys)) {
+      response.status(429).json({ message: "密码验证错误次数过多，请 15 分钟后再试。" });
+      return;
+    }
     const { currentPassword, newPassword } = request.body || {};
-    await changeOwnPassword(request.user.id, currentPassword, newPassword, request.sessionToken);
+    const changed = await changeOwnPassword(request.user.id, currentPassword, newPassword, request.sessionToken);
+    loginFailures.delete(pwKeys[0]);
+    if (changed?.newSessionToken) {
+      response.cookie(SESSION_COOKIE, changed.newSessionToken, getSessionCookieOptions());
+    }
     const refreshed = await getUserById(request.user.id);
     console.warn(`[audit] password changed user=${request.user.id}`);
     response.json({ ok: true, user: presentUserForActor(refreshed, refreshed) });
   } catch (error) {
+    if (error?.code === "INVALID_CURRENT_PASSWORD") {
+      recordLoginFailure(pwKeys);
+    }
     if (["INVALID_PASSWORD", "WEAK_PASSWORD", "SAME_PASSWORD", "INVALID_CURRENT_PASSWORD"].includes(error?.code)) {
       response.status(400).json({ message: error.message, code: error.code });
       return;
@@ -487,11 +631,18 @@ app.post("/api/state/history/:revision/restore", requireAuth, async (request, re
   try {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
-    const restored = await restoreStateFromHistory(userId, request.params.revision, { actorUserId: request.user.id });
+    const restored = await restoreStateFromHistory(userId, request.params.revision, {
+      actorUserId: request.user.id,
+      actor: request.user
+    });
     const { events: _events, ...publicRestored } = restored;
     console.warn(`[audit] user=${request.user.id} restored workspace=${userId} from revision=${request.params.revision}`);
     response.json(publicRestored);
   } catch (error) {
+    if (error?.code === "REVISION_CONFLICT") {
+      response.status(409).json({ message: "并发写入冲突，请稍后重试", ...error.latest });
+      return;
+    }
     if (["INVALID_REVISION", "HISTORY_NOT_FOUND"].includes(error?.code)) {
       response.status(error.code === "HISTORY_NOT_FOUND" ? 404 : 400).json({ message: error.message });
       return;
@@ -510,7 +661,11 @@ app.get("/api/users", requireAuth, async (request, response, next) => {
 
 app.get("/api/notifications", requireAuth, async (request, response, next) => {
   try {
-    response.json(await listNotifications(request.user.id, { limit: request.query.limit, actor: request.user }));
+    response.json(await listNotifications(request.user.id, {
+      limit: request.query.limit,
+      offset: request.query.offset,
+      actor: request.user
+    }));
   } catch (error) {
     next(error);
   }
@@ -582,8 +737,16 @@ app.post("/api/mentions/plan-complete", requireAuth, async (request, response, n
 
 app.get("/api/admin/users", requireAuth, requireTeamManager, async (request, response, next) => {
   try {
-    const users = await listVisibleUsers(request.user);
-    response.json({ users: users.map((user) => presentUserForActor(request.user, user)) });
+    const [users, allowedDeptIds] = await Promise.all([
+      listVisibleUsers(request.user),
+      resolveAllowedDepartmentIds(request.user)
+    ]);
+    response.json({
+      users: users.map((user) => ({
+        ...presentUserForActor(request.user, user),
+        canManage: canManageUserAccount(request.user, user, { allowedDeptIds })
+      }))
+    });
   } catch (error) {
     next(error);
   }
@@ -600,10 +763,13 @@ app.get("/api/team/overview", requireAuth, requireTeamManager, async (request, r
     const activeUsers = visible
       .filter((user) => user.isActive)
       .map((user) => presentUserForActor(request.user, user));
-    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-    const todayKey = datePattern.test(String(request.query.today || "")) ? String(request.query.today) : "";
-    const weekStart = datePattern.test(String(request.query.weekStart || "")) ? String(request.query.weekStart) : "";
-    const weekEnd = datePattern.test(String(request.query.weekEnd || "")) ? String(request.query.weekEnd) : "";
+    const todayKey = isValidIsoDay(request.query.today) ? String(request.query.today) : "";
+    const weekStart = isValidIsoDay(request.query.weekStart) ? String(request.query.weekStart) : "";
+    const weekEnd = isValidIsoDay(request.query.weekEnd) ? String(request.query.weekEnd) : "";
+    if (weekStart && weekEnd && Math.abs(diffIsoDays(weekStart, weekEnd)) > 14) {
+      response.status(400).json({ message: "团队总览周期跨度不能超过 14 天" });
+      return;
+    }
     const members = await getTeamOverview(activeUsers, { todayKey, weekStart, weekEnd });
     response.json({ members });
   } catch (error) {
@@ -621,12 +787,21 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
     const format = ["chat", "formal", "compact", "markdown"].includes(request.query.format) ? request.query.format : "chat";
     const includeUpcoming = request.query.includeUpcoming !== "false";
     const includeRisks = request.query.includeRisks !== "false";
-    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-    const dayKey = datePattern.test(String(request.query.dayKey || "")) ? String(request.query.dayKey) : "";
-    const weekStart = datePattern.test(String(request.query.weekStart || "")) ? String(request.query.weekStart) : "";
-    const weekEnd = datePattern.test(String(request.query.weekEnd || "")) ? String(request.query.weekEnd) : "";
-    const monthStart = datePattern.test(String(request.query.monthStart || "")) ? String(request.query.monthStart) : "";
-    const monthEnd = datePattern.test(String(request.query.monthEnd || "")) ? String(request.query.monthEnd) : "";
+    const dayKey = isValidIsoDay(request.query.dayKey) ? String(request.query.dayKey) : "";
+    const weekStart = isValidIsoDay(request.query.weekStart) ? String(request.query.weekStart) : "";
+    const weekEnd = isValidIsoDay(request.query.weekEnd) ? String(request.query.weekEnd) : "";
+    const monthStart = isValidIsoDay(request.query.monthStart) ? String(request.query.monthStart) : "";
+    const monthEnd = isValidIsoDay(request.query.monthEnd) ? String(request.query.monthEnd) : "";
+
+    // Enforce bounded date spans to prevent unbounded multi-year memory exhaustion
+    if (mode === "weekly" && weekStart && weekEnd && Math.abs(diffIsoDays(weekStart, weekEnd)) > 14) {
+      response.status(400).json({ message: "周报统计区间不能超过 14 天" });
+      return;
+    }
+    if (mode === "monthly" && monthStart && monthEnd && Math.abs(diffIsoDays(monthStart, monthEnd)) > 45) {
+      response.status(400).json({ message: "月报统计区间不能超过 45 天" });
+      return;
+    }
 
     if (scope === "project") {
       const projectId = Number(request.query.projectId || 0);
@@ -714,7 +889,7 @@ app.get("/api/departments", requireAuth, async (_request, response, next) => {
 app.post("/api/departments", requireAuth, requireSuperAdmin, async (request, response, next) => {
   try {
     const department = await createDepartment(request.body || {});
-    console.warn(`[audit] admin=${request.user.id} created department=${department.id} name=${department.name}`);
+    console.warn(`[audit] admin=${request.user.id} created department=${department.id} name=${JSON.stringify(department.name)}`);
     response.status(201).json({ department });
   } catch (error) {
     if (["INVALID_DEPARTMENT", "DEPARTMENT_EXISTS"].includes(error?.code)) {
@@ -765,7 +940,7 @@ app.get("/api/projects", requireAuth, async (request, response, next) => {
 app.post("/api/projects", requireAuth, requireTeamManager, async (request, response, next) => {
   try {
     const project = await createProject(request.user, request.body || {});
-    console.warn(`[audit] user=${request.user.id} created project=${project.id} name=${project.name}`);
+    console.warn(`[audit] user=${request.user.id} created project=${project.id} name=${JSON.stringify(project.name)}`);
     response.status(201).json({ project });
   } catch (error) {
     if (error?.code === "INVALID_PROJECT") {
@@ -867,10 +1042,14 @@ app.post("/api/projects/:id/tasks", requireAuth, async (request, response, next)
       dispatchMentionDingTalk({ actorUser: request.user, mentions: result.events.createdMentions, projectId }).catch(() => {});
     }
     if (result.events?.newlyBlocked?.length) {
-      dispatchBlockerDingTalk({ actorUser: request.user, workspaceUser: request.user, tasks: result.events.newlyBlocked }).catch(() => {});
+      const wsOwner = result.workspaceUserId === request.user.id
+        ? request.user
+        : await getUserById(result.workspaceUserId).catch(() => request.user);
+      dispatchBlockerDingTalk({ actorUser: request.user, workspaceUser: wsOwner, tasks: result.events.newlyBlocked }).catch(() => {});
     }
-    response.status(201).json({ task: result.task, revision: result.revision });
+    response.status(201).json({ task: result.task, workspaceUserId: result.workspaceUserId, revision: result.revision });
   } catch (error) {
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
     if (["INVALID_TASK", "PROJECT_NOT_FOUND"].includes(error?.code)) {
       response.status(error.code === "PROJECT_NOT_FOUND" ? 404 : 400).json({ message: error.message });
       return;
@@ -958,7 +1137,7 @@ app.put("/api/tasks/:workspaceUserId/:taskId/plans/:day", requireAuth, async (re
       response.status(409).json({ message: error.message, code: error.code, latestTask: error.latestTask });
       return;
     }
-    if (["INVALID_TARGET", "INVALID_DAY"].includes(error?.code)) { response.status(400).json({ message: error.message }); return; }
+    if (["INVALID_TARGET", "INVALID_DAY", "INVALID_TASK"].includes(error?.code)) { response.status(400).json({ message: error.message }); return; }
     if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
     if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
     next(error);
@@ -970,12 +1149,13 @@ app.put("/api/tasks/:workspaceUserId/:taskId/plans/:day", requireAuth, async (re
 app.get("/api/analytics/overview", requireAuth, async (request, response, next) => {
   try {
     const projectIdParam = request.query.projectId ? Number(request.query.projectId) : null;
-    const deptIdParam = request.query.departmentId ? Number(request.query.departmentId) : null;
+    const rawDept = String(request.query.departmentId || "").trim();
+    const deptIdParam = rawDept && rawDept !== "unassigned" ? Number(rawDept) : null;
     const days = Number(request.query.days || 14);
-    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
-    const todayKey = datePattern.test(String(request.query.today || "")) ? String(request.query.today) : "";
+    const todayKey = isValidIsoDay(request.query.today) ? String(request.query.today) : "";
 
     let scopedUsers = [];
+    let scopeLabel = isSuperAdmin(request.user) ? "全公司" : (request.user.departmentName || "本部门");
     if (projectIdParam && Number.isInteger(projectIdParam) && projectIdParam > 0) {
       if (!(await canViewProject(request.user, projectIdParam))) {
         response.status(403).json({ message: "你不是该项目组成员，无权查看项目数据统计" });
@@ -986,11 +1166,10 @@ app.get("/api/analytics/overview", requireAuth, async (request, response, next) 
         response.status(404).json({ message: "项目组不存在" });
         return;
       }
+      scopeLabel = `项目组「${project.name}」`;
       const allActive = (await listUsers()).filter((u) => u.isActive);
-      const memberSet = new Set([
-        ...(project.members || []).map((m) => Number(m.userId)),
-        Number(project.ownerUserId)
-      ]);
+      // Use project_members consistently across Board, Report, and Analytics
+      const memberSet = new Set((project.members || []).map((m) => Number(m.userId)));
       scopedUsers = allActive.filter((u) => memberSet.has(u.id));
     } else {
       if (!canAccessTeamOverview(request.user)) {
@@ -998,21 +1177,32 @@ app.get("/api/analytics/overview", requireAuth, async (request, response, next) 
         return;
       }
       const visible = (await listVisibleUsers(request.user)).filter((u) => u.isActive);
-      if (deptIdParam && Number.isInteger(deptIdParam) && deptIdParam > 0) {
+      if (rawDept === "unassigned") {
+        scopedUsers = visible.filter((u) => !u.departmentId);
+        scopeLabel = "管理层 / 未分配部门";
+      } else if (deptIdParam && Number.isInteger(deptIdParam) && deptIdParam > 0) {
         const subtree = await getDepartmentSubtreeIds(deptIdParam);
         scopedUsers = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
+        const depts = await listDepartments();
+        const found = depts.find((d) => d.id === deptIdParam);
+        if (found) scopeLabel = found.name;
       } else {
         scopedUsers = visible;
       }
     }
 
+    // Scope projectBreakdown to projects visible to actor (prevents leaking confidential project metadata)
+    const visibleProjects = await listVisibleProjects(request.user);
+    const visibleProjectIds = visibleProjects.map((p) => Number(p.id));
+
     const analytics = await getAnalyticsOverview({
       users: scopedUsers,
       projectId: projectIdParam,
+      visibleProjectIds,
       todayKey,
       days
     });
-    response.json(analytics);
+    response.json({ ...analytics, scopeLabel });
   } catch (error) {
     next(error);
   }
@@ -1126,6 +1316,7 @@ app.post("/api/dingtalk/webhooks/:id/test", requireAuth, async (request, respons
     const result = await testWebhook(request.user, request.params.id);
     response.json(result);
   } catch (error) {
+    if (error?.code === "INVALID_WEBHOOK") { response.status(400).json({ message: error.message }); return; }
     if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
     if (error?.code === "WEBHOOK_NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
     if (error?.code === "DINGTALK_SEND_FAILED") { response.status(502).json({ message: error.message }); return; }
@@ -1141,7 +1332,7 @@ app.post("/api/dingtalk/push-report", requireAuth, async (request, response, nex
     });
     response.json(result);
   } catch (error) {
-    if (error?.code === "INVALID_REPORT") { response.status(400).json({ message: error.message }); return; }
+    if (["INVALID_REPORT", "INVALID_WEBHOOK"].includes(error?.code)) { response.status(400).json({ message: error.message }); return; }
     if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
     if (error?.code === "WEBHOOK_NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
     if (error?.code === "DINGTALK_SEND_FAILED") { response.status(502).json({ message: error.message }); return; }
@@ -1277,7 +1468,7 @@ app.post("/api/admin/users", requireAuth, requireAdmin, async (request, response
     console.warn(`[audit] admin=${request.user.id} created user=${user.id} username=${user.username} role=${user.role} dept=${user.departmentId}`);
     response.status(201).json({ user: presentUserForActor(request.user, user) });
   } catch (error) {
-    if (["INVALID_USERNAME", "INVALID_PASSWORD", "USERNAME_EXISTS", "ADMIN_LEVEL_REQUIRED"].includes(error?.code)) {
+    if (["INVALID_USERNAME", "INVALID_PASSWORD", "USERNAME_EXISTS", "INVALID_DEPARTMENT", "ADMIN_LEVEL_REQUIRED"].includes(error?.code)) {
       response.status(error.code === "ADMIN_LEVEL_REQUIRED" ? 403 : 400).json({ message: error.message });
       return;
     }
@@ -1290,12 +1481,13 @@ app.patch("/api/admin/users/:id", requireAuth, requireAdmin, async (request, res
     const target = await resolveManageableUser(request, response);
     if (!target) return;
 
-    const user = await updateUser(target.id, await normalizeUpdateUserBody(request.user, request.body || {}));
+    const user = await updateUser(target.id, await normalizeUpdateUserBody(request.user, request.body || {}, target));
     console.warn(`[audit] admin=${request.user.id} updated user=${user.id} active=${user.isActive} role=${user.role} dept=${user.departmentId}`);
     response.json({ user: presentUserForActor(request.user, user) });
   } catch (error) {
-    if (["USER_NOT_FOUND", "ADMIN_LEVEL_REQUIRED"].includes(error?.code)) {
-      response.status(error.code === "USER_NOT_FOUND" ? 404 : 403).json({ message: error.message });
+    if (["USER_NOT_FOUND", "ADMIN_LEVEL_REQUIRED", "INVALID_DEPARTMENT"].includes(error?.code)) {
+      const status = error.code === "USER_NOT_FOUND" ? 404 : error.code === "INVALID_DEPARTMENT" ? 400 : 403;
+      response.status(status).json({ message: error.message });
       return;
     }
     next(error);
@@ -1313,6 +1505,10 @@ app.delete("/api/admin/users/:id", requireAuth, requireAdmin, async (request, re
   } catch (error) {
     if (error?.code === "USER_NOT_FOUND") {
       response.status(404).json({ message: error.message });
+      return;
+    }
+    if (error?.code === "USER_HAS_DEPENDENCIES") {
+      response.status(409).json({ message: error.message });
       return;
     }
     next(error);
@@ -1393,8 +1589,13 @@ function shutdown(signal) {
   shuttingDown = true;
   console.log(`[process] ${signal} received, shutting down`);
   stopDingTalkScheduler();
-  const forceExit = setTimeout(() => process.exit(1), 8000);
+  const forceExit = setTimeout(() => {
+    server.closeAllConnections?.();
+    process.exit(1);
+  }, 8000);
   forceExit.unref();
+  // Immediately close idle Nginx keep-alive sockets so server.close() finishes cleanly before PM2 kill_timeout
+  server.closeIdleConnections?.();
   server.close(async () => {
     try {
       await getDbPool().end();

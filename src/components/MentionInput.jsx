@@ -30,6 +30,8 @@ export function MentionInput({
   const internalRef = useRef(null);
   const elRef = inputRef || internalRef;
   const popoverRef = useRef(null);
+  const isComposingRef = useRef(false);
+  const blurTimerRef = useRef(null);
   const [trigger, setTrigger] = useState(null);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [recentIds, setRecentIds] = useState(() => loadRecentMentionIds());
@@ -60,6 +62,25 @@ export function MentionInput({
     zIndex: 1150
   });
 
+  // Intercept Escape at native capture phase so closing the @ popup NEVER closes the parent Drawer/Modal
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    function onNativeEsc(event) {
+      if (event.key !== "Escape") return;
+      if (event.isComposing || event.keyCode === 229 || isComposingRef.current) return;
+      event.preventDefault();
+      event.stopPropagation();
+      event.stopImmediatePropagation?.();
+      setTrigger(null);
+    }
+    document.addEventListener("keydown", onNativeEsc, true);
+    return () => document.removeEventListener("keydown", onNativeEsc, true);
+  }, [isOpen]);
+
+  useEffect(() => () => {
+    window.clearTimeout(blurTimerRef.current);
+  }, []);
+
   useEffect(() => {
     if (!isOpen || !popoverRef.current) return;
     const activeNode = popoverRef.current.querySelector(".mention-option.selected");
@@ -83,8 +104,9 @@ export function MentionInput({
 
   function insertUser(user) {
     if (!trigger || !user) return;
+    window.clearTimeout(blurTimerRef.current);
     const text = String(value || "");
-    const token = `${formatMentionToken(user)} `;
+    const token = `${formatMentionToken(user, users)} `;
     const nextText = text.slice(0, trigger.start) + token + text.slice(trigger.end);
     const nextCaret = trigger.start + token.length;
     recordRecentMention(user.id);
@@ -103,6 +125,10 @@ export function MentionInput({
   }
 
   function handleKeyDown(event) {
+    // Guard against Chinese/Japanese/Korean IME composition so Enter/Arrow/Esc never hijacks IME candidates
+    if (event.nativeEvent?.isComposing || event.keyCode === 229 || isComposingRef.current) {
+      return;
+    }
     if (isOpen) {
       if (event.key === "ArrowDown") {
         event.preventDefault();
@@ -139,8 +165,24 @@ export function MentionInput({
         value={value}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
+        onCompositionStart={() => {
+          isComposingRef.current = true;
+        }}
+        onCompositionEnd={(e) => {
+          isComposingRef.current = false;
+          refreshTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length);
+        }}
+        onKeyUp={(e) => {
+          if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
+            refreshTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length);
+          }
+        }}
         onClick={(e) => refreshTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length)}
-        onBlur={() => window.setTimeout(() => setTrigger(null), 160)}
+        onFocus={() => window.clearTimeout(blurTimerRef.current)}
+        onBlur={() => {
+          window.clearTimeout(blurTimerRef.current);
+          blurTimerRef.current = window.setTimeout(() => setTrigger(null), 160);
+        }}
         {...rest}
       />
       {isOpen && typeof document !== "undefined"
@@ -151,6 +193,7 @@ export function MentionInput({
               style={popStyle}
               role="listbox"
               aria-label="选择要提及的同事"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={(e) => e.stopPropagation()}
             >
               <div className="mention-popover-hint">

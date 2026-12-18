@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
+import React, { Component, useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   clearUserCaches,
@@ -21,6 +21,7 @@ import {
   sortTasks,
   updateTimestamp
 } from "./data.js";
+import { clearRecentMentions, formatMentionToken, setRecentMentionsScope } from "./mentions.js";
 import {
   changePassword,
   completeMentionPlan,
@@ -39,6 +40,7 @@ import {
   logout,
   markNotificationsRead,
   resetAdminUserPassword,
+  setUnauthorizedHandler,
   updateAdminUser
 } from "./sync.js";
 import { usePreferences } from "./useTheme.js";
@@ -50,7 +52,7 @@ import { Icon } from "./components/Icons.jsx";
 import { NotificationsDrawer } from "./components/NotificationsDrawer.jsx";
 import { PlanDrawer } from "./components/PlanDrawer.jsx";
 import { TaskDrawer } from "./components/TaskDrawer.jsx";
-import { Avatar, CommandPalette, ConfirmDialog, ToastStack } from "./components/UI.jsx";
+import { Avatar, CommandPalette, ConfirmDialog, ToastStack, hasOpenOverlay } from "./components/UI.jsx";
 import { ArchiveView } from "./views/ArchiveView.jsx";
 import { ForcePasswordChangeView, LoadingScreen, LoginView, ServiceUnavailableScreen, checkStrongPassword } from "./views/LoginView.jsx";
 import { MobileShell } from "./views/MobileShell.jsx";
@@ -61,6 +63,92 @@ import { TasksView } from "./views/TasksView.jsx";
 import { TeamView } from "./views/TeamView.jsx";
 import { TodayView } from "./views/TodayView.jsx";
 import { WeekView } from "./views/WeekView.jsx";
+
+const VALID_VIEWS = new Set(["today", "week", "tasks", "projects", "report", "team", "archive", "settings"]);
+
+function parseRouteHash(fallbackView = "today") {
+  try {
+    const raw = String(window.location.hash || "").replace(/^#\/?/, "").trim();
+    if (!raw) return { view: fallbackView, param: null };
+    const [head, param] = raw.split("/");
+    if (VALID_VIEWS.has(head)) {
+      return { view: head, param: param ? decodeURIComponent(param) : null };
+    }
+  } catch {
+    // ignore malformed hash
+  }
+  return { view: fallbackView, param: null };
+}
+
+class AppErrorBoundary extends Component {
+  constructor(props) {
+    super(props);
+    this.state = { hasError: false, message: "" };
+  }
+
+  static getDerivedStateFromError(error) {
+    return { hasError: true, message: error?.message || "页面渲染发生意外异常" };
+  }
+
+  componentDidCatch(error, info) {
+    console.error("AppErrorBoundary caught:", error, info);
+  }
+
+  handleExportLocalEmergencyBackup() {
+    try {
+      const dump = {};
+      for (let i = 0; i < window.localStorage.length; i += 1) {
+        const key = window.localStorage.key(i);
+        if (key && (key.startsWith("work-mgr-cache:") || key.startsWith("work-mgr-backup:"))) {
+          dump[key] = window.localStorage.getItem(key);
+        }
+      }
+      const blob = new Blob([JSON.stringify(dump, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `work-manager-emergency-backup-${dateKey(new Date())}.json`;
+      a.click();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch {
+      // ignore
+    }
+  }
+
+  render() {
+    if (!this.state.hasError) return this.props.children;
+    return (
+      <div className="login-shell">
+        <div className="login-card" role="alert" style={{ maxWidth: 460 }}>
+          <div className="login-brand">
+            <div className="login-logo-wrap">
+              <img src="./assets/jiangsu-wenchuang-mark.png" alt="江苏文创" className="login-logo" />
+            </div>
+            <div>
+              <div className="login-title">工作台遇到意外错误</div>
+              <div className="login-subtitle">本机未同步的数据已自动保护</div>
+            </div>
+          </div>
+          <div className="alert-box danger">
+            <Icon.Alert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{this.state.message}</span>
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+            <button type="button" className="btn btn-primary btn-block" onClick={() => this.setState({ hasError: false, message: "" })}>
+              <Icon.Refresh size={14} /> 尝试恢复页面
+            </button>
+            <button type="button" className="btn btn-secondary btn-block" onClick={() => window.location.reload()}>
+              重新加载工作台
+            </button>
+            <button type="button" className="btn btn-ghost btn-block" onClick={() => this.handleExportLocalEmergencyBackup()}>
+              <Icon.Download size={14} /> 导出本机缓存备份
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+}
 
 function resolveRawIndex(task, day, index, isVisibleIndex) {
   const allItems = getCellItems(task, day, { includeCanceled: true });
@@ -116,7 +204,7 @@ function dataReducer(state, action) {
           if (!list) return task;
           const nextDaily = { ...(task.dailyActions || {}) };
           for (const entry of list) {
-            const existing = getCellItems(task, entry.day, { includeCanceled: true }) || [];
+            const existing = getCellItems({ dailyActions: nextDaily }, entry.day, { includeCanceled: true }) || [];
             const added = normalizePlanItems([{ title: entry.title, content: entry.content || "", done: false, status: "pending" }]);
             nextDaily[entry.day] = [...existing, ...added];
           }
@@ -128,14 +216,28 @@ function dataReducer(state, action) {
     case "addInboxItem": {
       const text = String(action.text || "").trim();
       if (!text) return state;
-      const item = { id: genId(), text, done: false, day: action.day || "", createdAt: new Date().toISOString() };
+      const item = { id: genId(), text, done: false, doneDay: "", day: action.day || "", createdAt: new Date().toISOString() };
       return updateTimestamp({ ...state, inbox: [item, ...(state.inbox || [])] });
     }
 
     case "toggleInboxItem":
       return updateTimestamp({
         ...state,
-        inbox: (state.inbox || []).map((item) => (item.id === action.id ? { ...item, done: !item.done } : item))
+        inbox: (state.inbox || []).map((item) => {
+          if (item.id !== action.id) return item;
+          const nextDone = !item.done;
+          return {
+            ...item,
+            done: nextDone,
+            doneDay: nextDone ? (action.todayKey || dateKey(new Date())) : ""
+          };
+        })
+      });
+
+    case "clearCompletedInbox":
+      return updateTimestamp({
+        ...state,
+        inbox: (state.inbox || []).filter((item) => !item.done)
       });
 
     case "deleteInboxItem":
@@ -172,8 +274,59 @@ function dataReducer(state, action) {
     case "updateTask":
       return updateTimestamp({
         ...state,
-        tasks: state.tasks.map((task) => (task.id === action.task.id ? normalizeTask({ ...task, ...action.task }, state.categories) : task))
+        tasks: state.tasks.map((task) => {
+          if (task.id !== action.task.id) return task;
+          const merged = {
+            ...task,
+            ...action.task,
+            dailyActions: action.task.dailyActions !== undefined ? action.task.dailyActions : task.dailyActions
+          };
+          if (merged.status === "已完成") {
+            merged.blocked = false;
+            merged.blockerReason = "";
+          }
+          return normalizeTask(merged, state.categories);
+        })
       });
+
+    case "batchUpdateTasks": {
+      const idSet = new Set(action.ids || []);
+      if (!idSet.size) return state;
+      if (action.op === "delete") {
+        return updateTimestamp({
+          ...state,
+          tasks: state.tasks.filter((t) => !idSet.has(t.id))
+        });
+      }
+      if (action.op === "archive") {
+        const nowIso = new Date().toISOString();
+        const toArchive = state.tasks
+          .filter((t) => idSet.has(t.id))
+          .map((t) => ({ ...t, status: "已完成", blocked: false, blockerReason: "", archivedAt: nowIso }));
+        return updateTimestamp({
+          ...state,
+          tasks: state.tasks.filter((t) => !idSet.has(t.id)),
+          archivedTasks: [...toArchive, ...state.archivedTasks]
+        });
+      }
+      return updateTimestamp({
+        ...state,
+        tasks: state.tasks.map((t) => {
+          if (!idSet.has(t.id)) return t;
+          if (action.op === "status") {
+            return normalizeTask({
+              ...t,
+              status: action.value,
+              ...(action.value === "已完成" ? { blocked: false, blockerReason: "" } : {})
+            }, state.categories);
+          }
+          if (action.op === "priority") return normalizeTask({ ...t, priority: action.value }, state.categories);
+          if (action.op === "category") return normalizeTask({ ...t, category: action.value }, state.categories);
+          if (action.op === "projectId") return normalizeTask({ ...t, projectId: action.value ? Number(action.value) : null }, state.categories);
+          return t;
+        })
+      });
+    }
 
     case "archiveTask": {
       const target = state.tasks.find((task) => task.id === action.id);
@@ -181,7 +334,7 @@ function dataReducer(state, action) {
       return updateTimestamp({
         ...state,
         tasks: state.tasks.filter((task) => task.id !== action.id),
-        archivedTasks: [{ ...target, status: "已完成", archivedAt: new Date().toISOString() }, ...state.archivedTasks]
+        archivedTasks: [{ ...target, status: "已完成", blocked: false, blockerReason: "", archivedAt: new Date().toISOString() }, ...state.archivedTasks]
       });
     }
 
@@ -259,6 +412,29 @@ function dataReducer(state, action) {
         })
       });
 
+    case "updatePlanItemStatus":
+      return updateTimestamp({
+        ...state,
+        tasks: state.tasks.map((task) => {
+          if (task.id !== action.taskId) return task;
+          const allItems = getCellItems(task, action.day, { includeCanceled: true });
+          const targetIndex = resolveRawIndex(task, action.day, action.index, Boolean(action.visibleIndex));
+          if (!allItems || targetIndex < 0) return task;
+          const nextItems = allItems.map((item, idx) => {
+            if (idx !== targetIndex) return item;
+            const status = action.status || "done";
+            return {
+              ...item,
+              status,
+              done: status === "done",
+              handledAt: new Date().toISOString(),
+              handledReason: action.reason || status
+            };
+          });
+          return { ...task, dailyActions: { ...task.dailyActions, [action.day]: nextItems } };
+        })
+      });
+
     case "moveCellItem": {
       const targetDay = action.targetDay || shiftDayKey(action.day, 1);
       if (!targetDay) return state;
@@ -272,7 +448,7 @@ function dataReducer(state, action) {
           const moved = {
             ...items[rawIdx],
             done: false,
-            status: "pending",
+            status: items[rawIdx].status === "waiting" ? "waiting" : "pending",
             handledAt: new Date().toISOString(),
             handledReason: action.reason || "deferred",
             deferredFrom: action.day
@@ -329,7 +505,7 @@ function dataReducer(state, action) {
     }
 
     case "carryOverBatch": {
-      const { targetDay, lookbackDays = 7 } = action;
+      const { targetDay, lookbackDays = 14 } = action;
       const startDay = shiftDayKey(targetDay, -lookbackDays);
       let changed = false;
       const nextTasks = state.tasks.map((task) => {
@@ -342,7 +518,14 @@ function dataReducer(state, action) {
           const keep = [];
           for (const item of all) {
             if (item.status === "pending" || item.status === "waiting") {
-              toMove.push({ ...item, status: "pending", done: false, deferredFrom: day, handledReason: "carry_over", handledAt: new Date().toISOString() });
+              toMove.push({
+                ...item,
+                status: item.status === "waiting" ? "waiting" : "pending",
+                done: false,
+                deferredFrom: day,
+                handledReason: "carry_over",
+                handledAt: new Date().toISOString()
+              });
             } else {
               keep.push(item);
             }
@@ -369,7 +552,15 @@ function dataReducer(state, action) {
 function App() {
   const preferences = usePreferences();
   const [data, rawDispatch] = useReducer(dataReducer, undefined, defaultData);
-  const [view, setView] = useState(() => preferences.homeView || "today");
+  const initialRoute = useMemo(() => parseRouteHash(preferences.homeView || "today"), [preferences.homeView]);
+  const [view, setView] = useState(() => initialRoute.view);
+  const [selectedProjectId, setSelectedProjectId] = useState(() => (
+    initialRoute.view === "projects" && initialRoute.param ? Number(initialRoute.param) || null : null
+  ));
+  const [settingsTab, setSettingsTab] = useState(() => (
+    initialRoute.view === "settings" && initialRoute.param ? initialRoute.param : null
+  ));
+  const [archiveSearchPrefill, setArchiveSearchPrefill] = useState("");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.innerWidth <= 1120);
   const [weekOffset, setWeekOffset] = useState(0);
   const [filterCat, setFilterCat] = useState("全部");
@@ -384,6 +575,9 @@ function App() {
   const [authStatus, setAuthStatus] = useState("loading");
   const [currentUser, setCurrentUser] = useState(null);
   const [workspaceUser, setWorkspaceUser] = useState(null);
+  const [impersonateEditMode, setImpersonateEditMode] = useState(false);
+  const [enteredFromTeam, setEnteredFromTeam] = useState(false);
+  const [sessionNotice, setSessionNotice] = useState("");
   const [loginError, setLoginError] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
   const [forcePwError, setForcePwError] = useState("");
@@ -395,14 +589,26 @@ function App() {
   const [aiStatus, setAiStatus] = useState(null);
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [notifHasMore, setNotifHasMore] = useState(false);
+  const [notifLoadingMore, setNotifLoadingMore] = useState(false);
+
+  // Persisted TeamView UI state across subordinate visits
+  const teamUiStateRef = useRef({
+    viewMode: "tree",
+    selectedDeptId: "",
+    filter: "all",
+    sortBy: "load",
+    search: "",
+    scrollTop: 0
+  });
 
   // Drawers, modals, command palette, toasts
-  const [taskDrawer, setTaskDrawer] = useState({ open: false, mode: "create", task: null });
+  const [taskDrawer, setTaskDrawer] = useState({ open: false, mode: "create", taskId: null, task: null });
   const [planDrawer, setPlanDrawer] = useState({ open: false, taskId: null, day: null });
   const [collabDrawer, setCollabDrawer] = useState({ open: false, target: null });
   const [projectBoardRefreshKey, setProjectBoardRefreshKey] = useState(0);
   const [aiModal, setAiModal] = useState({ open: false, tab: "capture" });
-  const [reportTarget, setReportTarget] = useState({ scope: "personal", departmentId: null, projectId: null });
+  const [reportTarget, setReportTarget] = useState({ scope: "personal", mode: "weekly", departmentId: null, projectId: null });
   const [showNotifications, setShowNotifications] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState(null);
@@ -412,8 +618,13 @@ function App() {
 
   const todayColRef = useRef(null);
   const undoStackRef = useRef([]);
+  const redoStackRef = useRef([]);
+  const editSeqRef = useRef(0);
   const dataRef = useRef(data);
   dataRef.current = data;
+  const currentUserRef = useRef(currentUser);
+  currentUserRef.current = currentUser;
+  const prevTodayRef = useRef(todayKey);
   const pendingJumpRef = useRef(null);
 
   const isAdmin = currentUser?.role === "admin";
@@ -424,6 +635,7 @@ function App() {
   const workspaceId = workspaceUser ? String(workspaceUser.id) : null;
   const backupOwner = currentUser && workspaceId ? `${currentUser.id}:${workspaceId}` : null;
   const isImpersonating = Boolean(currentUser && workspaceUser && workspaceUser.id !== currentUser.id);
+  const isReadOnlyWorkspace = isImpersonating && !impersonateEditMode;
 
   const dismissToast = useCallback((id) => {
     setToasts((current) => current.filter((item) => item.id !== id));
@@ -442,6 +654,8 @@ function App() {
     workspaceId: !mustChangePassword ? workspaceId : null,
     data,
     loadRemote: (next) => {
+      undoStackRef.current = [];
+      redoStackRef.current = [];
       rawDispatch({ type: "loadRemote", data: next });
       // Check if we had a pending deep-link jump from a notification after switching workspace
       if (pendingJumpRef.current) {
@@ -454,7 +668,7 @@ function App() {
             setPlanDrawer({ open: true, taskId: target.taskId, day: target.day });
           } else {
             const found = next.tasks?.find((t) => t.id === target.taskId);
-            if (found) setTaskDrawer({ open: true, mode: "edit", task: found });
+            if (found) setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
           }
         }, 120);
       }
@@ -473,21 +687,46 @@ function App() {
     if (action.type !== "loadRemote") {
       if (recordUndo) {
         undoStackRef.current = [...undoStackRef.current.slice(-19), dataRef.current];
+        redoStackRef.current = [];
       }
+      editSeqRef.current += 1;
       markDirty();
     }
     rawDispatch(action);
   }, [markDirty]);
 
-  const handleUndo = useCallback(() => {
+  const handleUndo = useCallback((expectedSeq = null) => {
+    if (expectedSeq !== null && expectedSeq !== editSeqRef.current) {
+      pushToast("之后已有新修改，请按 Ctrl+Z 逐步撤销", "warning");
+      return false;
+    }
     if (!undoStackRef.current.length) return false;
     const previous = undoStackRef.current[undoStackRef.current.length - 1];
     undoStackRef.current = undoStackRef.current.slice(0, -1);
+    redoStackRef.current = [...redoStackRef.current.slice(-19), dataRef.current];
+    editSeqRef.current += 1;
     markDirty();
     rawDispatch({ type: "replace", data: previous });
-    pushToast("已撤销上一步操作", "success");
+    pushToast("已撤销上一步操作（Ctrl+Shift+Z 可重做）", "success");
     return true;
   }, [markDirty, pushToast]);
+
+  const handleRedo = useCallback(() => {
+    if (!redoStackRef.current.length) return false;
+    const next = redoStackRef.current[redoStackRef.current.length - 1];
+    redoStackRef.current = redoStackRef.current.slice(0, -1);
+    undoStackRef.current = [...undoStackRef.current.slice(-19), dataRef.current];
+    editSeqRef.current += 1;
+    markDirty();
+    rawDispatch({ type: "replace", data: next });
+    pushToast("已重做上一步操作", "success");
+    return true;
+  }, [markDirty, pushToast]);
+
+  const makeBoundUndo = useCallback(() => {
+    const seq = editSeqRef.current;
+    return () => handleUndo(seq);
+  }, [handleUndo]);
 
   function recordBackup(snapshot, reason) {
     if (!backupOwner) return;
@@ -501,18 +740,126 @@ function App() {
 
   // ---- Auth & Auxiliary Data ----
 
+  const resetAllUiState = useCallback(() => {
+    setAdminUsers([]);
+    setMentionUsers([]);
+    setDepartments([]);
+    setProjects([]);
+    setAiStatus(null);
+    setNotifications([]);
+    setUnreadNotifications(0);
+    setNotifHasMore(false);
+    setNotifLoadingMore(false);
+    setShowNotifications(false);
+    setShowCommandPalette(false);
+    setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
+    setPlanDrawer({ open: false, taskId: null, day: null });
+    setCollabDrawer({ open: false, target: null });
+    setAiModal({ open: false, tab: "capture" });
+    setConfirmState(null);
+    setToasts([]);
+    setBackupInfo(null);
+    setFilterCat("全部");
+    setSearchQuery("");
+    setDesktopVisibility("active");
+    setCollapsedCategories({});
+    setWeekOffset(0);
+    setImpersonateEditMode(false);
+    setEnteredFromTeam(false);
+    setSelectedProjectId(null);
+    setSettingsTab(null);
+    setArchiveSearchPrefill("");
+    setReportTarget({ scope: "personal", mode: "weekly", departmentId: null, projectId: null });
+    undoStackRef.current = [];
+    redoStackRef.current = [];
+    pendingJumpRef.current = null;
+    teamUiStateRef.current = { viewMode: "tree", selectedDeptId: "", filter: "all", sortBy: "load", search: "", scrollTop: 0 };
+  }, []);
+
   const activateUserSession = useCallback((user) => {
+    setRecentMentionsScope(user?.id || null);
+    setSessionNotice("");
     setCurrentUser(user);
     setWorkspaceUser(user);
+    setImpersonateEditMode(false);
+    setEnteredFromTeam(false);
     setAuthStatus("authenticated");
   }, []);
 
+  // Global 401 session-expired interceptor
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      const prevUser = currentUserRef.current;
+      if (!prevUser) return;
+      clearRecentMentions(prevUser.id);
+      clearUserCaches(String(prevUser.id), { keepDirty: true, clearBackups: true });
+      setCurrentUser(null);
+      setWorkspaceUser(null);
+      resetAllUiState();
+      setSessionNotice("登录会话已失效或已在其他设备退出，请重新登录（本机未同步修改已保留）。");
+      setAuthStatus("anonymous");
+      rawDispatch({ type: "loadRemote", data: defaultData() });
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [resetAllUiState]);
+
+  // URL Hash sync (refresh & back/forward friendly)
+  useEffect(() => {
+    if (!currentUser || mustChangePassword) return undefined;
+    const onHashChange = () => {
+      const parsed = parseRouteHash(preferences.homeView || "today");
+      setView((prev) => (prev === parsed.view ? prev : parsed.view));
+      if (parsed.view === "projects" && parsed.param) {
+        const pid = Number(parsed.param);
+        if (pid) setSelectedProjectId(pid);
+      } else if (parsed.view === "settings" && parsed.param) {
+        setSettingsTab(parsed.param);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [currentUser, mustChangePassword, preferences.homeView]);
+
+  useEffect(() => {
+    if (!currentUser || mustChangePassword) return;
+    let nextHash = `#${view}`;
+    if (view === "projects" && selectedProjectId) nextHash = `#projects/${selectedProjectId}`;
+    else if (view === "settings" && settingsTab) nextHash = `#settings/${encodeURIComponent(settingsTab)}`;
+    if (window.location.hash !== nextHash) {
+      try {
+        window.history.replaceState(null, "", nextHash);
+      } catch {
+        // ignore history error
+      }
+    }
+  }, [currentUser, mustChangePassword, view, selectedProjectId, settingsTab]);
+
   const refreshNotifications = useCallback(async () => {
-    const result = await listNotifications();
+    const result = await listNotifications({ limit: 50, offset: 0 });
     setNotifications(result.notifications);
     setUnreadNotifications(result.unreadCount);
+    setNotifHasMore(Boolean(result.hasMore));
     return result;
   }, []);
+
+  const handleLoadMoreNotifications = useCallback(async () => {
+    if (notifLoadingMore || !notifHasMore) return;
+    setNotifLoadingMore(true);
+    try {
+      const result = await listNotifications({ limit: 50, offset: notifications.length });
+      setNotifications((prev) => {
+        const seen = new Set(prev.map((n) => n.id));
+        const extra = (result.notifications || []).filter((n) => !seen.has(n.id));
+        return [...prev, ...extra];
+      });
+      setUnreadNotifications(result.unreadCount);
+      setNotifHasMore(Boolean(result.hasMore));
+    } catch {
+      pushToast("加载更多通知失败", "error");
+    } finally {
+      setNotifLoadingMore(false);
+    }
+  }, [notifLoadingMore, notifHasMore, notifications.length, pushToast]);
 
   const refreshAdminUsers = useCallback(async () => {
     const users = await listAdminUsers();
@@ -543,7 +890,7 @@ function App() {
     const userCanAccessTeam = user.role === "admin" || (user.deptRole === "manager" && Boolean(user.departmentId));
     const results = await Promise.allSettled([
       listMentionUsers(),
-      listNotifications(),
+      listNotifications({ limit: 50, offset: 0 }),
       listDepartments(),
       listProjects(),
       getAiStatus(),
@@ -555,6 +902,7 @@ function App() {
     if (notifRes.status === "fulfilled") {
       setNotifications(notifRes.value.notifications);
       setUnreadNotifications(notifRes.value.unreadCount);
+      setNotifHasMore(Boolean(notifRes.value.hasMore));
     }
     if (deptRes.status === "fulfilled") setDepartments(deptRes.value);
     if (projRes.status === "fulfilled") setProjects(projRes.value);
@@ -585,6 +933,7 @@ function App() {
   useEffect(() => {
     setBackupInfo(backupOwner ? loadBackup(backupOwner) : null);
     undoStackRef.current = [];
+    redoStackRef.current = [];
   }, [backupOwner]);
 
   // Polling notifications while tab is visible
@@ -611,18 +960,17 @@ function App() {
     return () => mq.removeEventListener("change", onChange);
   }, []);
 
-  // Midnight auto-refresh for "today"
+  // Midnight auto-refresh for "today" (pure, side-effect free updater)
   useEffect(() => {
     let timer = null;
     function syncToday() {
       const next = dateKey(new Date());
-      setTodayKey((prev) => {
-        if (prev !== next) {
-          setMobileDay((cur) => (cur === prev ? next : cur));
-          return next;
-        }
-        return prev;
-      });
+      if (next !== prevTodayRef.current) {
+        const previousToday = prevTodayRef.current;
+        prevTodayRef.current = next;
+        setTodayKey(next);
+        setMobileDay((cur) => (cur === previousToday ? next : cur));
+      }
     }
     function schedule() {
       const now = new Date();
@@ -644,6 +992,14 @@ function App() {
 
   // ---- Computed Dates & Filtered Tasks ----
 
+  // Fixed real current week (always anchored to todayKey; never shifted by WeekView stepper!)
+  const { currentWeekStart, currentWeekEnd } = useMemo(() => {
+    const mon = getMonday(new Date(`${todayKey}T00:00:00`));
+    const start = dateKey(mon);
+    return { currentWeekStart: start, currentWeekEnd: shiftDayKey(start, 6) };
+  }, [todayKey]);
+
+  // Selected week for WeekView only
   const days = useMemo(() => {
     const mon = getMonday(new Date(`${todayKey}T00:00:00`));
     mon.setDate(mon.getDate() + weekOffset * 7);
@@ -654,8 +1010,6 @@ function App() {
     });
   }, [todayKey, weekOffset]);
 
-  const weekStart = dateKey(days[0]);
-  const weekEnd = dateKey(days[6]);
   const query = searchQuery.trim().toLowerCase();
 
   const filteredTasks = useMemo(() => sortTasks(
@@ -692,7 +1046,8 @@ function App() {
     try {
       const user = await login(username, password);
       activateUserSession(user);
-      setView(preferences.homeView || "today");
+      const parsed = parseRouteHash(preferences.homeView || "today");
+      setView(parsed.view);
       if (!user.mustChangePassword) {
         await loadAuxiliaryData(user);
       }
@@ -724,10 +1079,12 @@ function App() {
         code === "INVALID_CURRENT_PASSWORD"
           ? "当前初始密码不正确，请核对后重试"
           : code === "WEAK_PASSWORD"
-            ? "新密码需至少 8 位，且同时包含大写字母、小写字母和数字"
+            ? "新密码需 8–128 位，且同时包含大写字母、小写字母和数字"
             : code === "SAME_PASSWORD"
               ? "新密码不能与初始密码相同"
-              : error.message || "修改密码失败，请稍后重试"
+              : error?.status === 429
+                ? "尝试次数过多，请稍后再试"
+                : error.message || "修改密码失败，请稍后重试"
       );
     } finally {
       setForcePwBusy(false);
@@ -740,76 +1097,137 @@ function App() {
       if (!synced) pushToast("仍有未同步修改，已保存在本机，下次登录自动补传", "warning");
     }
     try { await logout(); } catch { /* ignore */ }
-    if (currentUser) clearUserCaches(String(currentUser.id), { keepDirty: true });
+    if (currentUser) {
+      clearRecentMentions(currentUser.id);
+      clearUserCaches(String(currentUser.id), { keepDirty: true, clearBackups: true });
+    }
     setCurrentUser(null);
     setWorkspaceUser(null);
-    setAdminUsers([]);
-    setMentionUsers([]);
-    setDepartments([]);
-    setProjects([]);
-    setAiStatus(null);
-    setNotifications([]);
-    setUnreadNotifications(0);
-    setShowNotifications(false);
-    setTaskDrawer({ open: false, mode: "create", task: null });
-    setPlanDrawer({ open: false, taskId: null, day: null });
-    setCollabDrawer({ open: false, target: null });
-    setAiModal({ open: false, tab: "capture" });
-    setBackupInfo(null);
+    resetAllUiState();
+    setSessionNotice("");
     setAuthStatus("anonymous");
     rawDispatch({ type: "loadRemote", data: defaultData() });
   }
 
-  const switchWorkspaceUser = useCallback((user, { targetView = "week" } = {}) => {
+  const switchWorkspaceUser = useCallback(async (user, { targetView = "week", fromTeam = false } = {}) => {
     if (!user) return;
     if (user.id !== workspaceUser?.id) {
+      if (!mustChangePassword) {
+        await sync.flushNow();
+      }
       setWorkspaceUser(user);
-      setTaskDrawer({ open: false, mode: "create", task: null });
+      setImpersonateEditMode(false);
+      setEnteredFromTeam(Boolean(fromTeam && currentUser && user.id !== currentUser.id));
+      setFilterCat("全部");
+      setSearchQuery("");
+      setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
       setPlanDrawer({ open: false, taskId: null, day: null });
-      pushToast(`已切换到 ${user.displayName || user.username} 的工作台`, "warning");
+      const returningOwn = currentUser && user.id === currentUser.id;
+      pushToast(
+        returningOwn
+          ? "已返回我的工作台"
+          : `已切换到 ${user.displayName || user.username} 的工作台（默认只读预览）`,
+        returningOwn ? "success" : "warning"
+      );
     }
     if (targetView) setView(targetView);
-  }, [workspaceUser?.id, pushToast]);
+  }, [workspaceUser?.id, mustChangePassword, sync, currentUser, pushToast]);
 
   const handleOpenTask = useCallback((task) => {
-    setTaskDrawer({ open: true, mode: "edit", task });
+    setTaskDrawer({ open: true, mode: "edit", taskId: task?.id || null, task });
   }, []);
 
   const handleOpenPlanDrawer = useCallback((taskId, day) => {
+    if (isReadOnlyWorkspace) {
+      pushToast("当前处于只读代管预览模式，如需编辑请在顶部横幅点击「开启代管编辑」", "warning");
+      return;
+    }
     setPlanDrawer({ open: true, taskId, day });
-  }, []);
+  }, [isReadOnlyWorkspace, pushToast]);
 
   const handleToggleItemDone = useCallback((taskId, day, index) => {
+    if (isReadOnlyWorkspace) {
+      pushToast("当前处于只读代管预览模式，如需修改请先开启代管编辑", "warning");
+      return;
+    }
     dispatch({ type: "toggleItemDone", taskId, day, index });
-  }, [dispatch]);
+  }, [isReadOnlyWorkspace, pushToast, dispatch]);
 
   const handleQuickAddPlan = useCallback((taskId, day, title) => {
+    if (isReadOnlyWorkspace) {
+      pushToast("当前处于只读代管预览模式，如需修改请先开启代管编辑", "warning");
+      return;
+    }
     dispatch({ type: "quickAddPlan", taskId, day, title });
-    pushToast("计划已添加", "success", { onUndo: handleUndo });
-  }, [dispatch, pushToast, handleUndo]);
+    pushToast("计划已添加", "success", { onUndo: makeBoundUndo() });
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
 
   const handleDropMovePlan = useCallback((payload) => {
+    if (isReadOnlyWorkspace) return;
     dispatch({ type: "movePlanAcross", ...payload });
-    pushToast(`已调整排期至 ${payload.toDay}`, "success", { onUndo: handleUndo });
-  }, [dispatch, pushToast, handleUndo]);
+    const crossTask = payload.fromTaskId !== payload.toTaskId;
+    const toTaskName = crossTask ? (dataRef.current.tasks.find((t) => t.id === payload.toTaskId)?.name || "") : "";
+    pushToast(
+      crossTask && toTaskName ? `已将计划移至「${toTaskName}」${payload.toDay}` : `已调整排期至 ${payload.toDay}`,
+      "success",
+      { onUndo: makeBoundUndo() }
+    );
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
 
   const handleDeferItemToDay = useCallback((taskId, day, index, targetDay, reason, opts = {}) => {
+    if (isReadOnlyWorkspace) return;
     dispatch({ type: "moveCellItem", taskId, day, index, targetDay, reason, visibleIndex: Boolean(opts.visibleIndex) });
-    pushToast(`已移至 ${targetDay}`, "success", { onUndo: handleUndo });
-  }, [dispatch, pushToast, handleUndo]);
+    pushToast(`已移至 ${targetDay}`, "success", { onUndo: makeBoundUndo() });
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
 
-  const handleCarryOverAll = useCallback((items, targetDay) => {
-    dispatch({ type: "carryOverBatch", targetDay, lookbackDays: 7 });
-    pushToast(`已将 ${items.length} 项未完成计划顺延到今天`, "success", { onUndo: handleUndo });
-  }, [dispatch, pushToast, handleUndo]);
+  const handleUpdateDeferralStatus = useCallback((taskId, day, rawIndex, status) => {
+    if (isReadOnlyWorkspace) return;
+    dispatch({ type: "updatePlanItemStatus", taskId, day, index: rawIndex, status, visibleIndex: false });
+    pushToast(status === "done" ? "已标记为完成" : "已取消该条逾期计划", "success", { onUndo: makeBoundUndo() });
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
+
+  const handleCarryOverAll = useCallback((items, targetDay, lookbackDays = 14) => {
+    if (isReadOnlyWorkspace) return;
+    dispatch({ type: "carryOverBatch", targetDay, lookbackDays });
+    pushToast(`已将 ${items.length} 项未完成计划顺延到今天`, "success", { onUndo: makeBoundUndo() });
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
 
   const handleArchiveTask = useCallback((taskId) => {
+    if (isReadOnlyWorkspace) return;
     dispatch({ type: "archiveTask", id: taskId });
-    setTaskDrawer({ open: false, mode: "create", task: null });
-    pushToast("任务已完结归档", "success", { onUndo: handleUndo });
-  }, [dispatch, pushToast, handleUndo]);
+    setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
+    pushToast("任务已完结归档", "success", { onUndo: makeBoundUndo() });
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
+
+  const handleBatchUpdateTasks = useCallback((ids, op, value) => {
+    if (isReadOnlyWorkspace || !ids?.length) return;
+    if (op === "delete") {
+      askConfirm({
+        title: `批量删除 ${ids.length} 项任务`,
+        message: "选中任务及关联每日计划都会被删除（可通过 Ctrl+Z 撤销）。",
+        confirmLabel: "确认删除",
+        confirmTone: "danger",
+        onConfirm: () => {
+          dispatch({ type: "batchUpdateTasks", ids, op: "delete" });
+          setConfirmState(null);
+          pushToast(`已删除 ${ids.length} 项任务`, "warning", { onUndo: makeBoundUndo() });
+        }
+      });
+      return;
+    }
+    dispatch({ type: "batchUpdateTasks", ids, op, value });
+    const labels = {
+      archive: `已批量归档 ${ids.length} 项任务`,
+      status: `已将 ${ids.length} 项任务状态设为「${value}」`,
+      priority: `已将 ${ids.length} 项任务优先级设为「${value}」`,
+      category: `已将 ${ids.length} 项任务移至「${value}」`,
+      projectId: `已更新 ${ids.length} 项任务的项目归属`
+    };
+    pushToast(labels[op] || `已更新 ${ids.length} 项任务`, "success", { onUndo: makeBoundUndo() });
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
 
   const handleDeleteTask = useCallback((taskId) => {
+    if (isReadOnlyWorkspace) return;
     askConfirm({
       title: "删除任务",
       message: "任务本体和关联的全部每日计划都会被删除（可通过撤销恢复）。",
@@ -817,18 +1235,19 @@ function App() {
       confirmTone: "danger",
       onConfirm: () => {
         dispatch({ type: "deleteTask", id: taskId });
-        setTaskDrawer({ open: false, mode: "create", task: null });
+        setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
         setConfirmState(null);
-        pushToast("任务已删除", "warning", { onUndo: handleUndo });
+        pushToast("任务已删除", "warning", { onUndo: makeBoundUndo() });
       }
     });
-  }, [dispatch, pushToast, handleUndo]);
+  }, [isReadOnlyWorkspace, dispatch, pushToast, makeBoundUndo]);
 
   const handleLoadSample = useCallback(() => {
+    if (isReadOnlyWorkspace) return;
     const sample = createSampleWorkspaceTasks(todayKey);
     dispatch({ type: "replace", data: { ...dataRef.current, tasks: [...dataRef.current.tasks, ...sample] } });
     pushToast("已载入示例任务，试试在周历里拖拽或生成日报吧！");
-  }, [todayKey, dispatch, pushToast]);
+  }, [isReadOnlyWorkspace, todayKey, dispatch, pushToast]);
 
   // Deep-link from a notification: works seamlessly for BOTH admins AND regular members via CollabDetailDrawer!
   const handleJumpToNotification = useCallback((notification) => {
@@ -841,7 +1260,7 @@ function App() {
     if (targetWorkspaceId && targetWorkspaceId === workspaceUser?.id && taskId) {
       const found = dataRef.current.tasks.find((t) => t.id === taskId);
       if (found) {
-        if (day) {
+        if (day && !isReadOnlyWorkspace) {
           const currentMon = getMonday(new Date(`${todayKey}T00:00:00`));
           const targetMon = getMonday(new Date(`${day}T00:00:00`));
           const deltaWeeks = Math.round(diffDays(dateKey(currentMon), dateKey(targetMon)) / 7);
@@ -852,7 +1271,7 @@ function App() {
           window.setTimeout(() => setHighlightedTaskId(null), 2200);
           setPlanDrawer({ open: true, taskId, day });
         } else {
-          setTaskDrawer({ open: true, mode: "edit", task: found });
+          setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
         }
         return;
       }
@@ -868,10 +1287,15 @@ function App() {
     }
 
     pushToast("该通知缺少任务定位信息", "warning");
-  }, [todayKey, workspaceUser?.id, pushToast]);
+  }, [todayKey, workspaceUser?.id, isReadOnlyWorkspace, pushToast]);
 
   const handleClaimCollabToToday = useCallback(({ task, owner, day }) => {
+    if (isImpersonating) {
+      pushToast("当前正在查看他人工作台，请先返回「我的工作台」再认领到今日排期", "warning");
+      return;
+    }
     const ownerName = owner?.displayName || owner?.username || "同事";
+    const ownerMention = owner ? formatMentionToken(owner, mentionUsers) : "";
     const taskTitle = `[协作·${ownerName}] ${task.name}`;
     const existing = dataRef.current.tasks.find((t) => t.name === taskTitle);
     const planTitle = day
@@ -889,7 +1313,7 @@ function App() {
           priority: task.priority || "高",
           status: "进行中",
           responsible: "我",
-          participants: owner?.username ? `@${owner.username}` : "",
+          participants: ownerMention,
           description: task.description || "",
           deadlineMode: task.deadlineMode || "none",
           deadlineDate: task.deadlineDate || "",
@@ -902,19 +1326,30 @@ function App() {
     }
     setCollabDrawer({ open: false, target: null });
     setView("today");
-    pushToast("已认领并加入你的今日排期", "success", { onUndo: handleUndo });
-  }, [dispatch, todayKey, pushToast, handleUndo]);
+    pushToast("已认领并加入你的今日排期", "success", { onUndo: makeBoundUndo() });
+  }, [isImpersonating, mentionUsers, dispatch, todayKey, pushToast, makeBoundUndo]);
 
   async function handleOpenNotifications() {
     setShowNotifications(true);
     try {
       const result = await refreshNotifications();
-      if (result.unreadCount > 0) {
-        await markNotificationsRead();
+      const loadedUnreadIds = (result.notifications || []).filter((n) => !n.readAt).map((n) => n.id);
+      if (loadedUnreadIds.length > 0) {
+        await markNotificationsRead(loadedUnreadIds);
         await refreshNotifications();
       }
     } catch {
       pushToast("通知加载失败", "error");
+    }
+  }
+
+  async function handleMarkAllNotificationsRead() {
+    try {
+      await markNotificationsRead();
+      await refreshNotifications();
+      pushToast("已全部标为已读");
+    } catch (error) {
+      pushToast(error?.message || "标记已读失败", "error");
     }
   }
 
@@ -952,6 +1387,7 @@ function App() {
   useEffect(() => {
     if (!currentUser || mustChangePassword) return undefined;
     function onKeyDown(event) {
+      if (event.isComposing || event.keyCode === 229) return;
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key.toLowerCase() === "k") {
         event.preventDefault();
@@ -959,24 +1395,33 @@ function App() {
         return;
       }
       if (mod && event.key.toLowerCase() === "j") {
+        if (isReadOnlyWorkspace) return;
         event.preventDefault();
         setAiModal((prev) => ({ open: !prev.open, tab: "capture" }));
         return;
       }
       const tag = document.activeElement?.tagName;
       const editing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable;
-      if (mod && event.key.toLowerCase() === "z" && !event.shiftKey && !editing) {
+      const anyOverlay = hasOpenOverlay() || taskDrawer.open || planDrawer.open || collabDrawer.open || aiModal.open || showNotifications || showCommandPalette || Boolean(confirmState);
+      if (anyOverlay) return;
+
+      if (mod && event.key.toLowerCase() === "z" && !editing && !isReadOnlyWorkspace) {
         event.preventDefault();
-        handleUndo();
+        if (event.shiftKey) handleRedo();
+        else handleUndo();
+        return;
+      }
+      if (mod && event.key.toLowerCase() === "y" && !editing && !isReadOnlyWorkspace) {
+        event.preventDefault();
+        handleRedo();
         return;
       }
       if (editing || mod || event.altKey) return;
-      if (taskDrawer.open || planDrawer.open || collabDrawer.open || aiModal.open || showNotifications || showCommandPalette || confirmState) return;
 
       const key = event.key.toLowerCase();
-      if (key === "n") {
+      if (key === "n" && !isReadOnlyWorkspace) {
         event.preventDefault();
-        setTaskDrawer({ open: true, mode: "create", task: null });
+        setTaskDrawer({ open: true, mode: "create", taskId: null, task: null });
       } else if (key === "/") {
         event.preventDefault();
         setShowCommandPalette(true);
@@ -1001,16 +1446,18 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentUser, mustChangePassword, view, todayKey, taskDrawer.open, planDrawer.open, collabDrawer.open, aiModal.open, showNotifications, showCommandPalette, confirmState, handleUndo]);
+  }, [currentUser, mustChangePassword, view, todayKey, isReadOnlyWorkspace, taskDrawer.open, planDrawer.open, collabDrawer.open, aiModal.open, showNotifications, showCommandPalette, confirmState, handleUndo, handleRedo]);
 
   // ---- Command Palette Items (Full Search: Active Tasks, Daily Plans, Archived Tasks, Projects, AI) ----
   const commandItems = useMemo(() => {
     if (!currentUser) return [];
     const list = [
-      { id: "act-ai-capture", group: "AI 助手", label: "AI 一句话 / 语音智能建任务", sub: "⌘J", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "capture" }) },
-      { id: "act-ai-meeting", group: "AI 助手", label: "AI 会议纪要 / 聊天提取行动项", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "meeting" }) },
-      { id: "act-ai-today", group: "AI 助手", label: "AI 帮我排今天（今日聚焦建议）", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "today" }) },
-      { id: "act-new", group: "快捷操作", label: "新建任务", sub: "N", icon: <Icon.Plus size={15} />, action: () => setTaskDrawer({ open: true, mode: "create", task: null }) },
+      ...(!isReadOnlyWorkspace ? [
+        { id: "act-ai-capture", group: "AI 助手", label: "AI 一句话 / 语音智能建任务", sub: "⌘J", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "capture" }) },
+        { id: "act-ai-meeting", group: "AI 助手", label: "AI 会议纪要 / 聊天提取行动项", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "meeting" }) },
+        { id: "act-ai-today", group: "AI 助手", label: "AI 帮我排今天（今日聚焦建议）", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "today" }) },
+        { id: "act-new", group: "快捷操作", label: "新建任务", sub: "N", icon: <Icon.Plus size={15} />, action: () => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null }) }
+      ] : []),
       { id: "act-report", group: "快捷操作", label: "生成个人 / 部门 / 项目汇报", icon: <Icon.FileText size={15} />, action: () => setView("report") },
       { id: "act-today", group: "导航视图", label: "前往：今日聚焦", sub: "1", icon: <Icon.Target size={15} />, action: () => setView("today") },
       { id: "act-week", group: "导航视图", label: "前往：周历排期", sub: "2", icon: <Icon.Calendar size={15} />, action: () => setView("week") },
@@ -1031,7 +1478,10 @@ function App() {
         sub: `${p.memberCount} 人${p.code ? ` · ${p.code}` : ""}`,
         keywords: p.description || "",
         icon: <Icon.Briefcase size={14} />,
-        action: () => setView("projects")
+        action: () => {
+          setSelectedProjectId(p.id);
+          setView("projects");
+        }
       });
     });
 
@@ -1048,11 +1498,11 @@ function App() {
         sub: `${task.category} · ${task.status}${task.blocked ? " · 阻塞" : ""}`,
         keywords: `${task.responsible} ${task.participants} ${task.description || ""} ${planSnippet}`,
         icon: <Icon.ListTodo size={14} />,
-        action: () => setTaskDrawer({ open: true, mode: "edit", task })
+        action: () => setTaskDrawer({ open: true, mode: "edit", taskId: task.id, task })
       });
     });
 
-    data.archivedTasks.slice(0, 50).forEach((task) => {
+    data.archivedTasks.forEach((task) => {
       list.push({
         id: `arch-${task.id}`,
         group: "已归档历史",
@@ -1060,7 +1510,10 @@ function App() {
         sub: `已归档 · ${task.category}`,
         keywords: `${task.responsible} ${task.participants}`,
         icon: <Icon.Archive size={14} />,
-        action: () => setView("archive")
+        action: () => {
+          setArchiveSearchPrefill(task.name);
+          setView("archive");
+        }
       });
     });
 
@@ -1077,14 +1530,14 @@ function App() {
       });
     }
     return list;
-  }, [currentUser, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser]);
+  }, [currentUser, isReadOnlyWorkspace, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser]);
 
   // ---- Settings Handlers ----
 
   async function handleChangePassword(form) {
     const strength = checkStrongPassword(form.newPassword, form.currentPassword);
-    if (!strength.minLength || !strength.hasUpper || !strength.hasLower || !strength.hasDigit) {
-      pushToast("新密码需至少 8 位，且同时包含大写字母、小写字母和数字", "warning");
+    if (!strength.minLength || !strength.maxLength || !strength.hasUpper || !strength.hasLower || !strength.hasDigit) {
+      pushToast("新密码需 8–128 位，且同时包含大写字母、小写字母和数字", "warning");
       return false;
     }
     if (!strength.notSame) {
@@ -1109,10 +1562,12 @@ function App() {
         code === "INVALID_CURRENT_PASSWORD"
           ? "当前密码不正确"
           : code === "WEAK_PASSWORD"
-            ? "新密码需至少 8 位，且同时包含大写字母、小写字母和数字"
+            ? "新密码需 8–128 位，且同时包含大写字母、小写字母和数字"
             : code === "SAME_PASSWORD"
               ? "新密码不能与当前密码相同"
-              : error.message || "修改失败",
+              : error?.status === 429
+                ? "尝试次数过多，请稍后再试"
+                : error.message || "修改失败",
         "error"
       );
       return false;
@@ -1145,12 +1600,28 @@ function App() {
   }
 
   async function handleToggleUserActive(user) {
-    try {
-      await updateAdminUser(user.id, { isActive: !user.isActive, role: user.role, adminLevel: user.adminLevel, displayName: user.displayName });
-      await refreshAdminUsers();
-      pushToast(user.isActive ? "账号已停用" : "账号已启用", "warning");
-    } catch {
-      pushToast("状态更新失败", "error");
+    const executeToggle = async () => {
+      try {
+        await updateAdminUser(user.id, { isActive: !user.isActive, role: user.role, adminLevel: user.adminLevel, displayName: user.displayName });
+        await refreshAdminUsers();
+        pushToast(user.isActive ? "账号已停用" : "账号已启用", "warning");
+      } catch (error) {
+        pushToast(error?.message || "状态更新失败", "error");
+      }
+    };
+    if (user.isActive) {
+      askConfirm({
+        title: `停用账号「${user.displayName || user.username}」？`,
+        message: "停用后该成员会立即下线，个人钉钉定时推送也将暂停，其历史任务数据完整保留。",
+        confirmLabel: "确认停用",
+        confirmTone: "danger",
+        onConfirm: async () => {
+          setConfirmState(null);
+          await executeToggle();
+        }
+      });
+    } else {
+      await executeToggle();
     }
   }
 
@@ -1220,11 +1691,17 @@ function App() {
       return false;
     }
     recordBackup(data, "重命名分类前自动备份");
+    const nextColors = { ...(data.categoryColors || {}) };
+    if (nextColors[oldName]) {
+      nextColors[newName] = nextColors[oldName];
+      delete nextColors[oldName];
+    }
     dispatch({
       type: "replace",
       data: {
         ...data,
         categories: data.categories.map((c) => (c === oldName ? newName : c)),
+        categoryColors: nextColors,
         tasks: data.tasks.map((t) => (t.category === oldName ? { ...t, category: newName } : t)),
         archivedTasks: data.archivedTasks.map((t) => (t.category === oldName ? { ...t, category: newName } : t))
       }
@@ -1235,17 +1712,20 @@ function App() {
 
   function handleRemoveCategory(category, targetCategory) {
     recordBackup(data, "删除分类前自动备份");
+    const nextColors = { ...(data.categoryColors || {}) };
+    delete nextColors[category];
     dispatch({
       type: "replace",
       data: {
         ...data,
         categories: data.categories.filter((c) => c !== category),
+        categoryColors: nextColors,
         tasks: data.tasks.map((t) => (t.category === category ? { ...t, category: targetCategory } : t)),
         archivedTasks: data.archivedTasks.map((t) => (t.category === category ? { ...t, category: targetCategory } : t))
       }
     });
     if (filterCat === category) setFilterCat("全部");
-    pushToast("分类已删除，原有任务已迁移", "warning", { onUndo: handleUndo });
+    pushToast("分类已删除，原有任务已迁移", "warning", { onUndo: makeBoundUndo() });
   }
 
   async function handlePullFromCloud() {
@@ -1270,20 +1750,39 @@ function App() {
 
   function handleImportFile(event) {
     const file = event.target.files?.[0];
+    event.target.value = "";
     if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      pushToast("导入文件不能超过 2 MB", "error");
+      return;
+    }
     const reader = new FileReader();
+    reader.onerror = () => pushToast("文件读取失败，请重试", "error");
     reader.onload = (e) => {
       try {
-        const imported = normalizeData(JSON.parse(e.target.result));
-        recordBackup(data, "导入前自动备份");
-        dispatch({ type: "replace", data: imported });
-        pushToast("数据导入成功");
+        const parsed = JSON.parse(e.target.result);
+        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.tasks)) {
+          pushToast("文件结构无效：缺少 tasks 数组，请确认这是本系统导出的 JSON 备份", "error");
+          return;
+        }
+        const imported = normalizeData(parsed);
+        askConfirm({
+          title: "确认覆盖导入工作台数据？",
+          message: `文件包含 ${imported.tasks.length} 项活跃任务、${imported.archivedTasks.length} 项归档记录。导入前系统会自动备份当前数据（并支持撤销）。`,
+          confirmLabel: "确认导入",
+          confirmTone: "danger",
+          onConfirm: () => {
+            recordBackup(dataRef.current, "导入前自动备份");
+            dispatch({ type: "replace", data: imported });
+            setConfirmState(null);
+            pushToast(`已导入 ${imported.tasks.length} 项活跃任务`, "success", { onUndo: makeBoundUndo() });
+          }
+        });
       } catch {
-        pushToast("文件格式不正确或解析失败", "error");
+        pushToast("文件格式不正确或 JSON 解析失败", "error");
       }
     };
     reader.readAsText(file);
-    event.target.value = "";
   }
 
   function handleRestoreBackup() {
@@ -1299,7 +1798,7 @@ function App() {
       onConfirm: () => {
         dispatch({ type: "replace", data: backup.data });
         setConfirmState(null);
-        pushToast("本机备份已恢复", "success", { onUndo: handleUndo });
+        pushToast("本机备份已恢复", "success", { onUndo: makeBoundUndo() });
       }
     });
   }
@@ -1314,7 +1813,7 @@ function App() {
         recordBackup(data, "重置前自动备份");
         dispatch({ type: "replace", data: defaultData() });
         setConfirmState(null);
-        pushToast("工作台已重置", "warning", { onUndo: handleUndo });
+        pushToast("工作台已重置", "warning", { onUndo: makeBoundUndo() });
       }
     });
   }
@@ -1322,13 +1821,24 @@ function App() {
   // ---- Auth Gates ----
   if (authStatus === "loading") return <LoadingScreen />;
   if (authStatus === "unavailable") return <ServiceUnavailableScreen onRetry={() => window.location.reload()} />;
-  if (!currentUser) return <LoginView onSubmit={handleLogin} error={loginError} loading={loginBusy} />;
+  if (!currentUser) {
+    return (
+      <LoginView
+        onSubmit={handleLogin}
+        error={loginError}
+        sessionNotice={sessionNotice}
+        onClearError={() => setLoginError("")}
+        loading={loginBusy}
+      />
+    );
+  }
   if (mustChangePassword) {
     return (
       <ForcePasswordChangeView
         user={currentUser}
         loading={forcePwBusy}
         error={forcePwError}
+        onClearError={() => setForcePwError("")}
         onSubmit={handleForcePasswordChange}
         onLogout={handleLogout}
       />
@@ -1336,6 +1846,9 @@ function App() {
   }
 
   const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
+  const liveTaskDrawerTask = taskDrawer.open && taskDrawer.mode === "edit" && taskDrawer.taskId
+    ? (data.tasks.find((t) => t.id === taskDrawer.taskId) || taskDrawer.task)
+    : taskDrawer.task;
   const planDrawerTask = planDrawer.open ? data.tasks.find((t) => t.id === planDrawer.taskId) : null;
   const planDrawerItems = planDrawerTask && planDrawer.day
     ? getCellItems(planDrawerTask, planDrawer.day, { includeCanceled: true })
@@ -1353,10 +1866,31 @@ function App() {
         <div className="context-banner impersonating">
           <div className="context-banner-left">
             <Icon.Eye size={15} />
-            <span>正在查看与管理 <strong>{workspaceUser.displayName || workspaceUser.username}</strong> 的工作台</span>
+            <span>
+              正在{impersonateEditMode ? "代管编辑" : "只读预览"} <strong>{workspaceUser.displayName || workspaceUser.username}</strong> 的工作台
+            </span>
           </div>
           <div className="context-banner-actions">
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWorkspaceUser(currentUser)}>
+            {enteredFromTeam && canAccessTeam ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => switchWorkspaceUser(currentUser, { targetView: "team" })}
+              >
+                ← 返回团队总览
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className={impersonateEditMode ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm"}
+              onClick={() => {
+                setImpersonateEditMode((v) => !v);
+                pushToast(impersonateEditMode ? "已切回只读预览模式" : "已开启代管编辑模式，操作将直接同步到该成员工作台", "warning");
+              }}
+            >
+              {impersonateEditMode ? "切回只读预览" : "开启代管编辑"}
+            </button>
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => switchWorkspaceUser(currentUser, { targetView: "today" })}>
               返回我的工作台
             </button>
           </div>
@@ -1390,25 +1924,27 @@ function App() {
       isSuperAdmin={isSuperAdmin}
       canCreateProject={canAccessTeam}
       projects={projects}
+      selectedProjectId={selectedProjectId}
+      onSelectProjectId={setSelectedProjectId}
       mentionUsers={mentionUsers}
       todayKey={todayKey}
-      weekStart={weekStart}
-      weekEnd={weekEnd}
+      weekStart={currentWeekStart}
+      weekEnd={currentWeekEnd}
       boardRefreshKey={projectBoardRefreshKey}
       categories={data.categories}
       onRefreshProjects={refreshProjects}
-      onOwnWorkspaceMutated={() => {
-        if (workspaceUser?.id === currentUser?.id) {
-          sync.pullLatest().catch(() => {});
+      onOwnWorkspaceMutated={(mutatedWorkspaceUserId) => {
+        if (!mutatedWorkspaceUserId || Number(workspaceUser?.id) === Number(mutatedWorkspaceUserId)) {
+          sync.pullLatest({ flushFirst: true }).catch(() => {});
         }
       }}
       onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
       onOpenOwnTask={(taskId) => {
         const found = data.tasks.find((t) => t.id === taskId);
-        if (found) setTaskDrawer({ open: true, mode: "edit", task: found });
+        if (found) setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
       }}
       onGoToProjectReport={(projectId) => {
-        setReportTarget({ scope: "project", projectId });
+        setReportTarget({ scope: "project", mode: "weekly", departmentId: null, projectId });
         setView("report");
       }}
       onAskConfirm={(cfg) => askConfirm({ ...cfg, onConfirm: async () => { await cfg.onConfirm?.(); setConfirmState(null); } })}
@@ -1426,8 +1962,11 @@ function App() {
       departments={departments}
       projects={projects}
       initialScope={reportTarget.scope}
+      initialMode={reportTarget.mode || "weekly"}
       initialDepartmentId={reportTarget.departmentId}
       initialProjectId={reportTarget.projectId}
+      onAskConfirm={(cfg) => askConfirm({ ...cfg, onConfirm: async () => { setConfirmState(null); await cfg.onConfirm?.(); } })}
+      onRefreshAiStatus={() => refreshAiStatus().catch(() => {})}
       onToast={pushToast}
     />
   );
@@ -1435,14 +1974,15 @@ function App() {
   const renderTeam = () => (
     <TeamView
       todayKey={todayKey}
-      weekStart={weekStart}
-      weekEnd={weekEnd}
+      weekStart={currentWeekStart}
+      weekEnd={currentWeekEnd}
       currentUser={currentUser}
       isSuperAdmin={isSuperAdmin}
       departments={departments}
-      onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: "today" })}
+      persistedStateRef={teamUiStateRef}
+      onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: "today", fromTeam: true })}
       onGoToDepartmentReport={(deptId) => {
-        setReportTarget({ scope: "department", departmentId: deptId || null, projectId: null });
+        setReportTarget({ scope: "department", mode: "weekly", departmentId: deptId || null, projectId: null });
         setView("report");
       }}
       onToast={pushToast}
@@ -1453,26 +1993,58 @@ function App() {
     <ArchiveView
       archivedTasks={data.archivedTasks}
       categories={data.categories}
+      categoryColors={data.categoryColors}
+      projects={projects}
+      workspaceUserId={workspaceUser?.id}
+      readOnly={isReadOnlyWorkspace}
+      initialSearch={archiveSearchPrefill}
+      onClearInitialSearch={() => setArchiveSearchPrefill("")}
       onRestore={(id) => {
+        if (isReadOnlyWorkspace) return;
         dispatch({ type: "restoreTask", id });
-        pushToast("任务已恢复为进行中", "success", { onUndo: handleUndo });
+        pushToast("任务已恢复为进行中", "success", { onUndo: makeBoundUndo() });
       }}
       onDuplicate={(task) => {
-        const copy = normalizeTask({ ...task, id: genId(), status: "待启动", archivedAt: undefined }, data.categories);
-        dispatch({ type: "replace", data: { ...data, tasks: [...data.tasks, copy] } });
-        pushToast("已复制为新任务");
+        if (isReadOnlyWorkspace) return;
+        const expiredDate = task.deadlineMode === "date" && task.deadlineDate && task.deadlineDate < todayKey;
+        const templateDraft = {
+          name: `${task.name}（复用）`,
+          category: data.categories.includes(task.category) ? task.category : (data.categories[0] || "日常任务"),
+          projectId: task.projectId || null,
+          priority: task.priority || "中",
+          status: "待启动",
+          blocked: false,
+          blockerReason: "",
+          responsible: task.responsible || "",
+          participants: task.participants || "",
+          description: task.description || "",
+          deadlineMode: expiredDate ? "none" : (task.deadlineMode || "none"),
+          deadlineDate: expiredDate ? "" : (task.deadlineDate || ""),
+          deadlineText: expiredDate ? "" : (task.deadlineText || ""),
+          checklist: Array.isArray(task.checklist)
+            ? task.checklist.map((c) => ({ id: genId(), text: c.text, done: false }))
+            : [],
+          links: Array.isArray(task.links)
+            ? task.links.map((l) => ({ id: genId(), title: l.title, url: l.url }))
+            : [],
+          dailyActions: {}
+        };
+        setTaskDrawer({ open: true, mode: "create", taskId: null, task: templateDraft });
       }}
-      onDelete={(id) => askConfirm({
-        title: "删除归档记录",
-        message: "这条归档任务将被永久删除（可通过撤销恢复）。",
-        confirmLabel: "确认删除",
-        confirmTone: "danger",
-        onConfirm: () => {
-          dispatch({ type: "deleteArchivedTask", id });
-          setConfirmState(null);
-          pushToast("归档任务已删除", "warning", { onUndo: handleUndo });
-        }
-      })}
+      onDelete={(id) => {
+        if (isReadOnlyWorkspace) return;
+        askConfirm({
+          title: "删除归档记录",
+          message: "这条归档任务将被移除（本会话内可通过 Ctrl+Z 撤销恢复）。",
+          confirmLabel: "确认删除",
+          confirmTone: "danger",
+          onConfirm: () => {
+            dispatch({ type: "deleteArchivedTask", id });
+            setConfirmState(null);
+            pushToast("归档任务已删除", "warning", { onUndo: makeBoundUndo() });
+          }
+        });
+      }}
     />
   );
 
@@ -1487,6 +2059,10 @@ function App() {
       departments={departments}
       categories={data.categories}
       categoryColors={data.categoryColors}
+      tasks={data.tasks}
+      archivedTasks={data.archivedTasks}
+      initialTab={settingsTab}
+      onTabChange={setSettingsTab}
       sync={sync}
       backupInfo={backupInfo}
       preferences={preferences}
@@ -1508,8 +2084,12 @@ function App() {
       onRefreshDepartments={refreshDepartments}
       onRefreshAdminUsers={refreshAdminUsers}
       onRefreshAiStatus={refreshAiStatus}
-      onHistoryRestored={() => {
-        sync.pullLatest().catch(() => {});
+      onHistoryRestored={(restored) => {
+        if (restored?.state) {
+          sync.applyServerSnapshot(restored);
+        } else {
+          sync.pullLatest({ flushFirst: false }).catch(() => {});
+        }
       }}
       onPullFromCloud={handlePullFromCloud}
       onExportData={handleExportData}
@@ -1550,6 +2130,7 @@ function App() {
           currentUser={currentUser}
           workspaceUser={workspaceUser}
           isAdmin={canAccessTeam}
+          readOnly={isReadOnlyWorkspace}
           adminUsers={adminUsers}
           projects={projects}
           view={view}
@@ -1566,12 +2147,35 @@ function App() {
           sync={sync}
           unreadNotifications={unreadNotifications}
           onOpenNotifications={handleOpenNotifications}
-          onOpenAiAssistant={() => setAiModal({ open: true, tab: "capture" })}
-          onOpenCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+          onOpenAiAssistant={() => {
+            if (!isReadOnlyWorkspace) setAiModal({ open: true, tab: "capture" });
+          }}
+          onOpenCreateTask={() => {
+            if (!isReadOnlyWorkspace) setTaskDrawer({ open: true, mode: "create", taskId: null, task: null });
+          }}
           onOpenTask={handleOpenTask}
           onOpenPlanDrawer={handleOpenPlanDrawer}
           onToggleItemDone={handleToggleItemDone}
           onQuickAddPlan={handleQuickAddPlan}
+          onAddInboxItem={(text, day) => {
+            if (isReadOnlyWorkspace) return;
+            dispatch({ type: "addInboxItem", text, day });
+            pushToast("已记入随手记", "success", { onUndo: makeBoundUndo() });
+          }}
+          onToggleInboxItem={(id) => {
+            if (isReadOnlyWorkspace) return;
+            dispatch({ type: "toggleInboxItem", id, todayKey });
+          }}
+          onDeleteInboxItem={(id) => {
+            if (isReadOnlyWorkspace) return;
+            dispatch({ type: "deleteInboxItem", id });
+            pushToast("已删除随手记", "warning", { onUndo: makeBoundUndo() });
+          }}
+          onConvertInboxToTask={(item) => {
+            if (isReadOnlyWorkspace) return;
+            dispatch({ type: "convertInboxToTask", id: item.id, day: todayKey });
+            pushToast("已升级为正式任务并加入今日计划", "success", { onUndo: makeBoundUndo() });
+          }}
           onCarryOverAll={handleCarryOverAll}
           onSwitchWorkspace={(u) => switchWorkspaceUser(u, { targetView: "today" })}
           onLoadSample={handleLoadSample}
@@ -1658,7 +2262,7 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="工作汇报：日报 / 周报 / 月报 (5)" onClick={() => { setReportTarget({ scope: "personal", projectId: null }); setView("report"); }}>
+              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="工作汇报：日报 / 周报 / 月报 (5)" onClick={() => { setReportTarget({ scope: "personal", mode: "weekly", departmentId: null, projectId: null }); setView("report"); }}>
                 <Icon.FileText size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">工作汇报</span> : null}
               </button>
@@ -1723,6 +2327,8 @@ function App() {
                     <button
                       key={t.key}
                       type="button"
+                      title={t.label}
+                      aria-label={`切换到${t.label}主题`}
                       className={`segmented-item ${preferences.themeMode === t.key ? "active" : ""}`}
                       style={{ height: 26, fontSize: 11.5 }}
                       onClick={() => preferences.setThemeMode(t.key)}
@@ -1824,23 +2430,27 @@ function App() {
                   />
                 ) : null}
 
-                <button
-                  type="button"
-                  className="btn btn-ai"
-                  title="唤起 AI 工作台助手 (Ctrl/⌘ + J)"
-                  onClick={() => setAiModal({ open: true, tab: "capture" })}
-                >
-                  <Icon.Sparkles size={14} /> AI 助手
-                </button>
+                {!isReadOnlyWorkspace ? (
+                  <button
+                    type="button"
+                    className="btn btn-ai"
+                    title="唤起 AI 工作台助手 (Ctrl/⌘ + J)"
+                    onClick={() => setAiModal({ open: true, tab: "capture" })}
+                  >
+                    <Icon.Sparkles size={14} /> AI 助手
+                  </button>
+                ) : null}
 
                 <button type="button" className="btn btn-ghost btn-icon notif-btn" title="通知中心" aria-label="通知中心" onClick={handleOpenNotifications}>
                   <Icon.Bell size={17} />
                   {unreadNotifications > 0 ? <span className="notif-dot" /> : null}
                 </button>
 
-                <button type="button" className="btn btn-primary" onClick={() => setTaskDrawer({ open: true, mode: "create", task: null })}>
-                  <Icon.Plus size={15} /> 新建任务
-                </button>
+                {!isReadOnlyWorkspace ? (
+                  <button type="button" className="btn btn-primary" onClick={() => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null })}>
+                    <Icon.Plus size={15} /> 新建任务
+                  </button>
+                ) : null}
               </div>
             </header>
 
@@ -1848,6 +2458,8 @@ function App() {
               <TodayView
                 user={currentUser}
                 workspaceUser={workspaceUser}
+                isImpersonating={isImpersonating}
+                readOnly={isReadOnlyWorkspace}
                 tasks={data.tasks}
                 inbox={data.inbox}
                 categoryColors={data.categoryColors}
@@ -1858,27 +2470,41 @@ function App() {
                 onToggleItemDone={handleToggleItemDone}
                 onQuickAddPlan={handleQuickAddPlan}
                 onAddInboxItem={(text, day) => {
+                  if (isReadOnlyWorkspace) return;
                   dispatch({ type: "addInboxItem", text, day });
-                  pushToast("已记入随手记", "success", { onUndo: handleUndo });
+                  pushToast("已记入随手记", "success", { onUndo: makeBoundUndo() });
                 }}
-                onToggleInboxItem={(id) => dispatch({ type: "toggleInboxItem", id })}
+                onToggleInboxItem={(id) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "toggleInboxItem", id, todayKey });
+                }}
+                onClearCompletedInbox={() => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "clearCompletedInbox" });
+                  pushToast("已清理已完成随手记", "success", { onUndo: makeBoundUndo() });
+                }}
                 onDeleteInboxItem={(id) => {
+                  if (isReadOnlyWorkspace) return;
                   dispatch({ type: "deleteInboxItem", id });
-                  pushToast("已删除随手记", "warning", { onUndo: handleUndo });
+                  pushToast("已删除随手记", "warning", { onUndo: makeBoundUndo() });
                 }}
                 onConvertInboxToTask={(item) => {
+                  if (isReadOnlyWorkspace) return;
                   dispatch({ type: "convertInboxToTask", id: item.id, day: todayKey });
-                  pushToast("已升级为正式任务并加入今日计划", "success", { onUndo: handleUndo });
+                  pushToast("已升级为正式任务并加入今日计划", "success", { onUndo: makeBoundUndo() });
                 }}
                 onDeferItemToDay={handleDeferItemToDay}
+                onUpdateDeferralStatus={handleUpdateDeferralStatus}
                 onCarryOverAll={handleCarryOverAll}
+                onArchiveTask={handleArchiveTask}
                 onOpenTask={handleOpenTask}
                 onOpenPlanDrawer={handleOpenPlanDrawer}
-                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null })}
                 onLoadSample={handleLoadSample}
+                onOpenNotifications={handleOpenNotifications}
                 onJumpToNotification={handleJumpToNotification}
                 onCompleteNotification={handleCompleteNotification}
-                onGoToReport={() => { setReportTarget({ scope: "personal", projectId: null }); setView("report"); }}
+                onGoToReport={() => { setReportTarget({ scope: "personal", mode: "daily", departmentId: null, projectId: null }); setView("report"); }}
                 onOpenAiAssistant={(tab) => setAiModal({ open: true, tab: tab || "capture" })}
               />
             ) : null}
@@ -1890,6 +2516,8 @@ function App() {
                 projects={projects}
                 mentionUsers={mentionUsers}
                 currentUser={currentUser}
+                readOnly={isReadOnlyWorkspace}
+                weekOffset={weekOffset}
                 filteredTasks={filteredTasks}
                 allTasksCount={data.tasks.length}
                 days={days}
@@ -1908,7 +2536,7 @@ function App() {
                 onToggleItemDone={handleToggleItemDone}
                 onQuickAddPlan={handleQuickAddPlan}
                 onDropMovePlan={handleDropMovePlan}
-                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null })}
                 onLoadSample={handleLoadSample}
               />
             ) : null}
@@ -1918,17 +2546,23 @@ function App() {
                 categories={data.categories}
                 categoryColors={data.categoryColors}
                 projects={projects}
+                readOnly={isReadOnlyWorkspace}
                 filteredTasks={filteredTasks}
                 todayKey={todayKey}
-                weekStart={weekStart}
-                weekEnd={weekEnd}
+                weekStart={currentWeekStart}
+                weekEnd={currentWeekEnd}
                 filterCat={filterCat}
                 setFilterCat={setFilterCat}
                 onOpenTask={handleOpenTask}
                 onOpenPlanDrawer={handleOpenPlanDrawer}
-                onQuickUpdateTask={(updated) => dispatch({ type: "updateTask", task: updated })}
+                onQuickUpdateTask={(updated, toastMsg) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "updateTask", task: updated });
+                  if (toastMsg) pushToast(toastMsg, "success", { onUndo: makeBoundUndo() });
+                }}
+                onBatchUpdateTasks={handleBatchUpdateTasks}
                 onArchiveTask={handleArchiveTask}
-                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null })}
               />
             ) : null}
 
@@ -1945,7 +2579,7 @@ function App() {
       <TaskDrawer
         open={taskDrawer.open}
         mode={taskDrawer.mode}
-        initialTask={taskDrawer.task}
+        initialTask={liveTaskDrawerTask}
         workspaceUserId={workspaceUser?.id}
         todayKey={todayKey}
         categories={data.categories}
@@ -1953,31 +2587,45 @@ function App() {
         projects={projects}
         mentionUsers={mentionUsers}
         currentUser={currentUser}
-        onClose={() => setTaskDrawer({ open: false, mode: "create", task: null })}
+        readOnly={isReadOnlyWorkspace}
+        onClose={() => setTaskDrawer({ open: false, mode: "create", taskId: null, task: null })}
+        onRequestCloseWithDirty={(proceed) => askConfirm({
+          title: "放弃未保存的任务修改？",
+          message: "当前表单中有尚未保存的改动，关闭后会丢失这些内容。",
+          confirmLabel: "放弃修改",
+          confirmTone: "danger",
+          onConfirm: () => {
+            setConfirmState(null);
+            proceed();
+          }
+        })}
         onSave={(draft) => {
+          if (isReadOnlyWorkspace) return;
           if (taskDrawer.mode === "edit") {
             dispatch({ type: "updateTask", task: draft });
-            pushToast("任务已更新");
+            pushToast("任务已更新", "success", { onUndo: makeBoundUndo() });
           } else {
             dispatch({ type: "addTask", task: draft });
-            pushToast("任务已创建", "success", { onUndo: handleUndo });
+            pushToast("任务已创建", "success", { onUndo: makeBoundUndo() });
           }
-          setTaskDrawer({ open: false, mode: "create", task: null });
+          setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
         }}
         onArchive={handleArchiveTask}
         onDelete={handleDeleteTask}
         onCompleteMentionTask={handleCompleteMentionTask}
         onOpenPlanDay={(taskId, day) => {
-          setTaskDrawer({ open: false, mode: "create", task: null });
-          setPlanDrawer({ open: true, taskId, day });
+          setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
+          handleOpenPlanDrawer(taskId, day);
         }}
         onApplyBreakdownPlans={(taskId, dailyPlans) => {
+          if (isReadOnlyWorkspace) return;
           dispatch({
             type: "applyDailyPlansBatch",
             entries: dailyPlans.map((p) => ({ taskId, day: p.day, title: p.title, content: p.content || "" }))
           });
-          pushToast(`已将 ${dailyPlans.length} 天拆解计划排入周历`, "success", { onUndo: handleUndo });
+          pushToast(`已将 ${dailyPlans.length} 天拆解计划排入周历`, "success", { onUndo: makeBoundUndo() });
         }}
+        onRefreshAiStatus={() => refreshAiStatus().catch(() => {})}
         onToast={pushToast}
       />
 
@@ -1991,17 +2639,28 @@ function App() {
         onClose={() => setCollabDrawer({ open: false, target: null })}
         onClaimToMyToday={handleClaimCollabToToday}
         onCompleteNotification={handleCompleteNotification}
-        onOpenOwnerWorkspace={(owner, task, day) => {
+        onOpenOwnerWorkspace={async (owner, task, day) => {
           setCollabDrawer({ open: false, target: null });
+          if (Number(owner.id) === Number(workspaceUser?.id)) {
+            setView("week");
+            setHighlightedTaskId(task.id);
+            window.setTimeout(() => setHighlightedTaskId(null), 2200);
+            if (day && !isReadOnlyWorkspace) {
+              setPlanDrawer({ open: true, taskId: task.id, day });
+            } else {
+              const found = dataRef.current.tasks.find((t) => t.id === task.id);
+              if (found) setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
+            }
+            return;
+          }
           const targetUser = adminUsers.find((u) => u.id === owner.id) || owner;
           pendingJumpRef.current = { taskId: task.id, day };
-          setWorkspaceUser(targetUser);
-          setView("week");
+          await switchWorkspaceUser(targetUser, { targetView: "week" });
         }}
         onTaskMutated={({ workspaceUserId }) => {
           setProjectBoardRefreshKey((k) => k + 1);
           if (workspaceUserId && workspaceUser?.id === workspaceUserId) {
-            sync.pullLatest().catch(() => {});
+            sync.pullLatest({ flushFirst: true }).catch(() => {});
           }
         }}
         onToast={pushToast}
@@ -2010,6 +2669,7 @@ function App() {
       <AiAssistantModal
         open={aiModal.open}
         initialTab={aiModal.tab}
+        workspaceUserId={workspaceUser?.id}
         aiStatus={aiStatus}
         todayKey={todayKey}
         categories={data.categories}
@@ -2019,19 +2679,22 @@ function App() {
         currentUser={currentUser}
         onClose={() => setAiModal({ open: false, tab: "capture" })}
         onImportTasks={(parsedTasks) => {
+          if (isReadOnlyWorkspace) return;
           dispatch({ type: "addTasksBatch", tasks: parsedTasks });
           refreshAiStatus().catch(() => {});
-          pushToast(`已智能创建 ${parsedTasks.length} 项任务并写入排期`, "success", { onUndo: handleUndo });
+          pushToast(`已智能创建 ${parsedTasks.length} 项任务并写入排期`, "success", { onUndo: makeBoundUndo() });
         }}
         onApplyTodayPlans={(recs, day) => {
+          if (isReadOnlyWorkspace) return;
           dispatch({
             type: "applyDailyPlansBatch",
             entries: recs.map((r) => ({ taskId: r.taskId, day, title: r.planTitle, content: r.reason ? `AI 建议：${r.reason}` : "" }))
           });
           refreshAiStatus().catch(() => {});
           setView("today");
-          pushToast(`已将 ${recs.length} 项聚焦行动排入今日计划`, "success", { onUndo: handleUndo });
+          pushToast(`已将 ${recs.length} 项聚焦行动排入今日计划`, "success", { onUndo: makeBoundUndo() });
         }}
+        onRefreshAiStatus={() => refreshAiStatus().catch(() => {})}
         onToast={pushToast}
       />
 
@@ -2053,35 +2716,48 @@ function App() {
             proceed();
           }
         })}
+        onAskConfirm={(cfg) => askConfirm({
+          title: cfg.title,
+          message: cfg.description || cfg.message,
+          confirmLabel: cfg.confirmText || cfg.confirmLabel || "确认",
+          confirmTone: cfg.danger ? "danger" : (cfg.confirmTone || "primary"),
+          onConfirm: () => {
+            setConfirmState(null);
+            cfg.onConfirm?.();
+          }
+        })}
         onSave={(taskId, day, validItems) => {
+          if (isReadOnlyWorkspace) return;
           dispatch({ type: "saveCellItems", taskId, day, items: validItems });
           setPlanDrawer({ open: false, taskId: null, day: null });
-          pushToast(validItems.length ? "计划已保存" : "当日计划已清空", "success", { onUndo: handleUndo });
+          pushToast(validItems.length ? "计划已保存" : "当日计划已清空", "success", { onUndo: makeBoundUndo() });
         }}
         onClear={(taskId, day) => {
+          if (isReadOnlyWorkspace) return;
           dispatch({ type: "saveCellItems", taskId, day, items: [] });
           setPlanDrawer({ open: false, taskId: null, day: null });
-          pushToast("当日计划已清空", "warning", { onUndo: handleUndo });
+          pushToast("当日计划已清空", "warning", { onUndo: makeBoundUndo() });
         }}
         onMoveItem={(movePayload) => {
+          if (isReadOnlyWorkspace) return;
           dispatch({ type: "moveCellItem", ...movePayload });
-          pushToast(`已移至 ${movePayload.targetDay}`, "success", { onUndo: handleUndo });
+          pushToast(`已移至 ${movePayload.targetDay}`, "success", { onUndo: makeBoundUndo() });
         }}
         onCompleteMentionPlan={handleCompleteMentionPlan}
+        onToast={pushToast}
       />
 
       <NotificationsDrawer
         open={showNotifications}
         notifications={notifications}
         unreadCount={unreadNotifications}
+        hasMore={notifHasMore}
+        loadingMore={notifLoadingMore}
         onClose={() => setShowNotifications(false)}
-        onMarkAllRead={async () => {
-          await markNotificationsRead();
-          await refreshNotifications();
-          pushToast("已全部标为已读");
-        }}
+        onMarkAllRead={handleMarkAllNotificationsRead}
         onCompleteNotification={handleCompleteNotification}
         onJumpToNotification={handleJumpToNotification}
+        onLoadMore={handleLoadMoreNotifications}
       />
 
       <CommandPalette
@@ -2105,4 +2781,8 @@ function App() {
   );
 }
 
-createRoot(document.getElementById("app")).render(<App />);
+createRoot(document.getElementById("app")).render(
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>
+);

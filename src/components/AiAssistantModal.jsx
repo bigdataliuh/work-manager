@@ -15,6 +15,7 @@ const SAMPLE_PROMPTS = [
 export function AiAssistantModal({
   open,
   initialTab = "capture", // "capture" | "meeting" | "today"
+  workspaceUserId,
   aiStatus,
   todayKey,
   categories,
@@ -25,6 +26,7 @@ export function AiAssistantModal({
   onClose,
   onImportTasks,
   onApplyTodayPlans,
+  onRefreshAiStatus,
   onToast
 }) {
   const [tab, setTab] = useState(initialTab);
@@ -36,6 +38,11 @@ export function AiAssistantModal({
   const [selectedCaptureIdx, setSelectedCaptureIdx] = useState(new Set());
   const [listening, setListening] = useState(false);
   const recognitionRef = useRef(null);
+  const intentionalStopRef = useRef(false);
+  const tabRef = useRef(tab);
+  tabRef.current = tab;
+  const abortRef = useRef(null);
+  const confirmingRef = useRef(false);
 
   // Meeting tab
   const [meetingText, setMeetingText] = useState("");
@@ -48,13 +55,49 @@ export function AiAssistantModal({
 
   const supportsSpeech = typeof window !== "undefined" && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
 
+  function stopSpeech() {
+    if (!recognitionRef.current) return;
+    intentionalStopRef.current = true;
+    try { recognitionRef.current.stop(); } catch { /* ignore */ }
+    recognitionRef.current = null;
+    setListening(false);
+  }
+
   useEffect(() => {
-    if (open) setTab(initialTab || "capture");
+    if (open) {
+      setTab(initialTab || "capture");
+      confirmingRef.current = false;
+    } else {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+      setBusy(false);
+      stopSpeech();
+    }
     return () => {
-      try { recognitionRef.current?.stop(); } catch { /* ignore */ }
-      setListening(false);
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+      stopSpeech();
     };
   }, [open, initialTab]);
+
+  useEffect(() => {
+    setCaptureResult(null);
+    setMeetingResult(null);
+    setTodayResult(null);
+    setSelectedCaptureIdx(new Set());
+    setSelectedMeetingIdx(new Set());
+    setSelectedTodayIdx(new Set());
+  }, [workspaceUserId]);
+
+  function handleTabChange(nextTab) {
+    if (nextTab === tab) return;
+    stopSpeech();
+    setTab(nextTab);
+  }
 
   function toggleVoice() {
     if (!supportsSpeech) {
@@ -62,66 +105,92 @@ export function AiAssistantModal({
       return;
     }
     if (listening) {
-      try { recognitionRef.current?.stop(); } catch { /* ignore */ }
-      setListening(false);
+      stopSpeech();
       return;
     }
-    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-    const rec = new SpeechRec();
-    rec.lang = "zh-CN";
-    rec.continuous = true;
-    rec.interimResults = false;
-    rec.onresult = (event) => {
-      const pieces = [];
-      for (let i = event.resultIndex; i < event.results.length; i += 1) {
-        if (event.results[i].isFinal) pieces.push(event.results[i][0].transcript);
-      }
-      if (pieces.length) {
-        const joined = pieces.join(" ");
-        if (tab === "meeting") setMeetingText((prev) => (prev ? `${prev}\n${joined}` : joined));
-        else setCaptureText((prev) => (prev ? `${prev} ${joined}` : joined));
-      }
-    };
-    rec.onerror = () => {
+    try {
+      const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const rec = new SpeechRec();
+      rec.lang = "zh-CN";
+      rec.continuous = true;
+      rec.interimResults = false;
+      intentionalStopRef.current = false;
+      rec.onresult = (event) => {
+        const pieces = [];
+        for (let i = event.resultIndex; i < event.results.length; i += 1) {
+          if (event.results[i].isFinal) pieces.push(event.results[i][0].transcript);
+        }
+        if (pieces.length) {
+          const joined = pieces.join(" ");
+          if (tabRef.current === "meeting") setMeetingText((prev) => (prev ? `${prev}\n${joined}` : joined));
+          else setCaptureText((prev) => (prev ? `${prev} ${joined}` : joined));
+        }
+      };
+      rec.onerror = (event) => {
+        setListening(false);
+        recognitionRef.current = null;
+        if (intentionalStopRef.current || event?.error === "aborted") return;
+        onToast?.("语音识别中断，请检查麦克风权限", "warning");
+      };
+      rec.onend = () => {
+        setListening(false);
+        recognitionRef.current = null;
+      };
+      recognitionRef.current = rec;
+      rec.start();
+      setListening(true);
+    } catch {
+      recognitionRef.current = null;
       setListening(false);
-      onToast?.("语音识别中断，请检查麦克风权限", "warning");
-    };
-    rec.onend = () => setListening(false);
-    recognitionRef.current = rec;
-    setListening(true);
-    rec.start();
+      onToast?.("无法启动语音识别，请检查浏览器麦克风权限或刷新重试", "warning");
+    }
   }
 
   async function runCaptureParse() {
     if (!captureText.trim() || busy) return;
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setBusy(true);
     try {
-      const res = await aiParseInput({ text: captureText.trim(), todayKey, categories });
+      const res = await aiParseInput({ text: captureText.trim(), todayKey, categories }, { signal: controller.signal });
       setCaptureResult(res);
       setSelectedCaptureIdx(new Set((res.tasks || []).map((_, idx) => idx)));
     } catch (err) {
+      if (err?.code === "ABORTED") return;
       onToast?.(err?.message || "解析失败", "error");
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setBusy(false);
+      onRefreshAiStatus?.();
     }
   }
 
   async function runMeetingExtract() {
     if (!meetingText.trim() || busy) return;
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setBusy(true);
     try {
-      const res = await aiExtractMeeting({ text: meetingText.trim(), todayKey, categories });
+      const res = await aiExtractMeeting({ text: meetingText.trim(), todayKey, categories }, { signal: controller.signal });
       setMeetingResult(res);
       setSelectedMeetingIdx(new Set((res.actionItems || []).map((_, idx) => idx)));
     } catch (err) {
+      if (err?.code === "ABORTED") return;
       onToast?.(err?.message || "提取失败", "error");
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setBusy(false);
+      onRefreshAiStatus?.();
     }
   }
 
   async function runTodayPlanner() {
     if (busy) return;
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
     setBusy(true);
     try {
       const past = collectUnfinishedPastPlans(tasks, todayKey, 7).map((entry) => ({
@@ -130,13 +199,16 @@ export function AiAssistantModal({
         day: entry.day,
         title: entry.item.title || entry.item.content
       }));
-      const res = await aiPlanToday({ todayKey, tasks, pastUnfinished: past });
+      const res = await aiPlanToday({ todayKey, tasks, pastUnfinished: past }, { signal: controller.signal });
       setTodayResult(res);
       setSelectedTodayIdx(new Set((res.recommendations || []).map((_, idx) => idx)));
     } catch (err) {
+      if (err?.code === "ABORTED") return;
       onToast?.(err?.message || "AI 规划失败", "error");
     } finally {
+      if (abortRef.current === controller) abortRef.current = null;
       setBusy(false);
+      onRefreshAiStatus?.();
     }
   }
 
@@ -150,8 +222,10 @@ export function AiAssistantModal({
   }
 
   function confirmImportCapture() {
+    if (confirmingRef.current) return;
     const picked = (captureResult?.tasks || []).filter((_, idx) => selectedCaptureIdx.has(idx));
     if (!picked.length) return;
+    confirmingRef.current = true;
     onImportTasks?.(picked);
     setCaptureText("");
     setCaptureResult(null);
@@ -159,8 +233,10 @@ export function AiAssistantModal({
   }
 
   function confirmImportMeeting() {
+    if (confirmingRef.current) return;
     const picked = (meetingResult?.actionItems || []).filter((_, idx) => selectedMeetingIdx.has(idx));
     if (!picked.length) return;
+    confirmingRef.current = true;
     onImportTasks?.(picked);
     setMeetingText("");
     setMeetingResult(null);
@@ -168,8 +244,10 @@ export function AiAssistantModal({
   }
 
   function confirmApplyToday() {
+    if (confirmingRef.current) return;
     const picked = (todayResult?.recommendations || []).filter((_, idx) => selectedTodayIdx.has(idx));
     if (!picked.length) return;
+    confirmingRef.current = true;
     onApplyTodayPlans?.(picked, todayKey);
     setTodayResult(null);
     onClose?.();
@@ -185,7 +263,7 @@ export function AiAssistantModal({
       subtitle={
         aiStatus?.available
           ? `由 ${aiStatus.providerLabel} · ${aiStatus.model} 驱动（本小时剩余 ${aiStatus.remainingThisHour} 次）`
-          : "本地智能语义模式（超级管理员在「设置 → AI 助手」配置阿里云百炼 Key 后解锁全量 AI 能力）"
+          : "本地智能语义模式（管理员在「设置 → AI 助手」配置大模型 API Key 后可解锁云端 AI 能力）"
       }
       width={680}
     >
@@ -199,7 +277,7 @@ export function AiAssistantModal({
             key={item.key}
             type="button"
             className={`segmented-item ${tab === item.key ? "active" : ""}`}
-            onClick={() => setTab(item.key)}
+            onClick={() => handleTabChange(item.key)}
           >
             {item.label}
           </button>
@@ -256,18 +334,24 @@ export function AiAssistantModal({
             <div>
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                 <span className="ai-badge">
-                  <Icon.Sparkles size={12} /> {captureResult.summary}
+                  <Icon.Sparkles size={12} /> {captureResult.summary || "解析完成"}
                 </span>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!selectedCaptureIdx.size}
-                  onClick={confirmImportCapture}
-                >
-                  <Icon.Check size={14} /> 导入已选 ({selectedCaptureIdx.size})
-                </button>
+                {(captureResult.tasks || []).length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!selectedCaptureIdx.size}
+                    onClick={confirmImportCapture}
+                  >
+                    <Icon.Check size={14} /> 导入已选 ({selectedCaptureIdx.size})
+                  </button>
+                ) : null}
               </div>
-              {(captureResult.tasks || []).map((t, idx) => {
+              {!(captureResult.tasks || []).length ? (
+                <div style={{ padding: "14px 12px", borderRadius: 10, background: "var(--surface-subtle)", fontSize: 12.5, color: "var(--ink-muted)", textAlign: "center" }}>
+                  未从输入中识别出可创建的任务条目，请补充具体事项或截止时间后重试。
+                </div>
+              ) : (captureResult.tasks || []).map((t, idx) => {
                 const checked = selectedCaptureIdx.has(idx);
                 return (
                   <div
@@ -276,7 +360,7 @@ export function AiAssistantModal({
                     onClick={() => toggleIdx(setSelectedCaptureIdx, idx)}
                     style={{ cursor: "pointer" }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
                       <Checkbox checked={checked} readOnly />
                       <strong style={{ fontSize: 13.5 }}>{t.name}</strong>
                       <PriorityBadge priority={t.priority} />
@@ -310,6 +394,11 @@ export function AiAssistantModal({
       {/* Tab 2: Meeting Notes / DingTalk Chat Extract */}
       {tab === "meeting" ? (
         <div>
+          {!aiStatus?.available ? (
+            <div style={{ padding: "8px 12px", borderRadius: 8, background: "var(--warn-soft)", color: "var(--warn-text)", fontSize: 12, marginBottom: 10 }}>
+              提示：当前未配置云端 AI，本功能需要管理员在「设置 → AI 助手」配置可用大模型后使用。
+            </div>
+          ) : null}
           <div className="field">
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
               <span className="field-label" style={{ marginBottom: 0 }}>粘贴会议纪要、钉钉群讨论或录音转文字稿</span>
@@ -321,16 +410,19 @@ export function AiAssistantModal({
                 <Icon.Mic size={13} /> {listening ? "停止语音" : "语音口述"}
               </button>
             </div>
-            <textarea
+            <MentionInput
+              as="textarea"
               className="field-textarea"
               rows={5}
+              users={mentionUsers}
+              currentUser={currentUser}
               value={meetingText}
-              onChange={(e) => setMeetingText(e.target.value)}
-              placeholder="将整段会议记录或钉钉群聊粘贴在这里，AI 自动提炼会议结论并抽取每个人的待办行动项…"
+              onChange={setMeetingText}
+              placeholder="将整段会议记录或钉钉群聊粘贴在这里（支持打 @ 提及同事），AI 自动提炼会议结论并抽取行动项…"
             />
           </div>
           <div style={{ display: "flex", justifyContent: "flex-end", marginBottom: 12 }}>
-            <button type="button" className="btn btn-ai" disabled={!meetingText.trim() || busy} onClick={runMeetingExtract}>
+            <button type="button" className="btn btn-ai" disabled={!meetingText.trim() || busy || !aiStatus?.available} onClick={runMeetingExtract}>
               <Icon.Sparkles size={14} /> {busy ? "正在提炼纪要…" : "AI 提炼摘要与行动项"}
             </button>
           </div>
@@ -351,16 +443,22 @@ export function AiAssistantModal({
 
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                 <span style={{ fontSize: 12.5, fontWeight: 700 }}>抽取出的行动项 ({meetingResult.actionItems?.length || 0})</span>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!selectedMeetingIdx.size}
-                  onClick={confirmImportMeeting}
-                >
-                  <Icon.Check size={14} /> 批量创建任务 ({selectedMeetingIdx.size})
-                </button>
+                {(meetingResult.actionItems || []).length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!selectedMeetingIdx.size}
+                    onClick={confirmImportMeeting}
+                  >
+                    <Icon.Check size={14} /> 批量创建任务 ({selectedMeetingIdx.size})
+                  </button>
+                ) : null}
               </div>
-              {(meetingResult.actionItems || []).map((item, idx) => {
+              {!(meetingResult.actionItems || []).length ? (
+                <div style={{ padding: "14px 12px", borderRadius: 10, background: "var(--surface-subtle)", fontSize: 12.5, color: "var(--ink-muted)", textAlign: "center" }}>
+                  会议纪要中未识别到明确的待办行动项。
+                </div>
+              ) : (meetingResult.actionItems || []).map((item, idx) => {
                 const checked = selectedMeetingIdx.has(idx);
                 return (
                   <div
@@ -369,7 +467,7 @@ export function AiAssistantModal({
                     onClick={() => toggleIdx(setSelectedMeetingIdx, idx)}
                     style={{ cursor: "pointer" }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
                       <Checkbox checked={checked} readOnly />
                       <strong style={{ fontSize: 13.5 }}>{item.name}</strong>
                       <PriorityBadge priority={item.priority} />
@@ -390,6 +488,11 @@ export function AiAssistantModal({
       {/* Tab 3: AI Today Planner */}
       {tab === "today" ? (
         <div>
+          {!aiStatus?.available ? (
+            <div style={{ padding: "8px 12px", borderRadius: 8, background: "var(--warn-soft)", color: "var(--warn-text)", fontSize: 12, marginBottom: 10 }}>
+              提示：当前未配置云端 AI，将以本地优先级规则为您推荐今日行动（配置大模型后支持深度语境排序）。
+            </div>
+          ) : null}
           <div style={{ padding: "12px 14px", borderRadius: 10, background: "var(--surface-subtle)", border: "1px solid var(--border)", marginBottom: 14, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
             <div style={{ fontSize: 13, color: "var(--ink-secondary)", lineHeight: 1.5, flex: 1 }}>
               AI 会扫描你所有推进中的任务、逾期/临期截止日、阻塞卡点和近 7 天未完成计划，为你挑出今天最该聚焦的 <strong>Top 3~5 件事</strong>。
@@ -409,16 +512,22 @@ export function AiAssistantModal({
 
               <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                 <span style={{ fontSize: 12.5, fontWeight: 700 }}>推荐今日行动 ({todayResult.recommendations?.length || 0})</span>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  disabled={!selectedTodayIdx.size}
-                  onClick={confirmApplyToday}
-                >
-                  <Icon.Check size={14} /> 加入今日排期 ({selectedTodayIdx.size})
-                </button>
+                {(todayResult.recommendations || []).length > 0 ? (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={!selectedTodayIdx.size}
+                    onClick={confirmApplyToday}
+                  >
+                    <Icon.Check size={14} /> 加入今日排期 ({selectedTodayIdx.size})
+                  </button>
+                ) : null}
               </div>
-              {(todayResult.recommendations || []).map((rec, idx) => {
+              {!(todayResult.recommendations || []).length ? (
+                <div style={{ padding: "14px 12px", borderRadius: 10, background: "var(--surface-subtle)", fontSize: 12.5, color: "var(--ink-muted)", textAlign: "center" }}>
+                  当前没有需要紧急安排的待办任务，可先在「全部任务」中创建新事项。
+                </div>
+              ) : (todayResult.recommendations || []).map((rec, idx) => {
                 const checked = selectedTodayIdx.has(idx);
                 return (
                   <div
@@ -427,7 +536,7 @@ export function AiAssistantModal({
                     onClick={() => toggleIdx(setSelectedTodayIdx, idx)}
                     style={{ cursor: "pointer" }}
                   >
-                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
                       <Checkbox checked={checked} readOnly />
                       <span className="badge badge-active">{rec.priorityTag}</span>
                       <strong style={{ fontSize: 13.5 }}>{rec.planTitle}</strong>

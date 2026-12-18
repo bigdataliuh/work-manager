@@ -1,36 +1,71 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { diffDays, formatDeadline, getAvatarColor, getUserInitials } from "../data.js";
-import { CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 
-let lockCount = 0;
+// Centralized overlay stack: fixes cascading Escape closure, permanent body scroll lock,
+// and lets global keyboard shortcuts detect view-local modals automatically.
+const overlayStack = [];
+let savedBodyOverflow = "";
+let globalEscAttached = false;
 
-function useOverlayBehavior(open, onClose) {
-  useEffect(() => {
-    if (!open) return undefined;
-    lockCount += 1;
-    const prev = document.body.style.overflow;
-    if (lockCount === 1) document.body.style.overflow = "hidden";
-
-    function onKeyDown(event) {
-      if (event.key === "Escape") onClose?.();
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => {
-      window.removeEventListener("keydown", onKeyDown);
-      lockCount = Math.max(0, lockCount - 1);
-      if (lockCount === 0) document.body.style.overflow = prev;
-    };
-  }, [open, onClose]);
+function handleOverlayGlobalKeyDown(event) {
+  if (event.key !== "Escape") return;
+  if (event.isComposing || event.keyCode === 229) return;
+  if (!overlayStack.length) return;
+  const top = overlayStack[overlayStack.length - 1];
+  if (top?.onCloseRef?.current) {
+    event.preventDefault();
+    top.onCloseRef.current();
+  }
 }
 
-export function Modal({ open, onClose, title, subtitle, width, footer, children }) {
+export function hasOpenOverlay() {
+  return overlayStack.length > 0;
+}
+
+function useOverlayBehavior(open, onClose) {
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const entry = { onCloseRef };
+    const prevFocus = typeof document !== "undefined" ? document.activeElement : null;
+
+    if (overlayStack.length === 0) {
+      savedBodyOverflow = document.body.style.overflow;
+      document.body.style.overflow = "hidden";
+    }
+    overlayStack.push(entry);
+    if (!globalEscAttached) {
+      window.addEventListener("keydown", handleOverlayGlobalKeyDown);
+      globalEscAttached = true;
+    }
+
+    return () => {
+      const idx = overlayStack.lastIndexOf(entry);
+      if (idx >= 0) overlayStack.splice(idx, 1);
+      if (overlayStack.length === 0) {
+        document.body.style.overflow = savedBodyOverflow;
+        if (globalEscAttached) {
+          window.removeEventListener("keydown", handleOverlayGlobalKeyDown);
+          globalEscAttached = false;
+        }
+      }
+      if (prevFocus && typeof prevFocus.focus === "function" && document.contains(prevFocus)) {
+        window.setTimeout(() => prevFocus.focus(), 0);
+      }
+    };
+  }, [open]);
+}
+
+export function Modal({ open, onClose, title, subtitle, width, elevated = false, footer, children }) {
   const titleId = useId();
   useOverlayBehavior(open, onClose);
   if (!open) return null;
 
   return (
-    <div className="backdrop center" onClick={onClose}>
+    <div className={`backdrop center ${elevated ? "elevated" : ""}`} onClick={onClose}>
       <div
         className="modal-panel"
         role="dialog"
@@ -114,6 +149,7 @@ export function ConfirmDialog({ open, title, message, confirmLabel = "确认", c
       onClose={pending ? undefined : onClose}
       title={title || "请确认"}
       width={400}
+      elevated
       footer={(
         <>
           <span />
@@ -139,67 +175,36 @@ export function ConfirmDialog({ open, title, message, confirmLabel = "确认", c
 export function ToastStack({ toasts, onDismiss }) {
   if (!toasts.length) return null;
   return (
-    <div className="toast-stack" role="status" aria-live="polite">
-      {toasts.map((toast) => (
-        <div key={toast.id} className={`toast ${toast.type || "success"}`}>
-          <span className="toast-msg">{toast.message}</span>
-          {toast.onUndo ? (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => {
-                toast.onUndo();
-                onDismiss?.(toast.id);
-              }}
-            >
-              <Icon.Undo size={13} />
-              撤销
+    <div className="toast-stack">
+      {toasts.map((toast) => {
+        const isAlert = toast.type === "error" || toast.type === "warning";
+        return (
+          <div
+            key={toast.id}
+            className={`toast ${toast.type || "success"}`}
+            role={isAlert ? "alert" : "status"}
+            aria-live={isAlert ? "assertive" : "polite"}
+          >
+            <span className="toast-msg">{toast.message}</span>
+            {toast.onUndo ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  toast.onUndo();
+                  onDismiss?.(toast.id);
+                }}
+              >
+                <Icon.Undo size={13} />
+                撤销
+              </button>
+            ) : null}
+            <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="关闭提示" onClick={() => onDismiss?.(toast.id)}>
+              <Icon.X size={13} />
             </button>
-          ) : null}
-          <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="关闭提示" onClick={() => onDismiss?.(toast.id)}>
-            <Icon.X size={13} />
-          </button>
-        </div>
-      ))}
-    </div>
-  );
-}
-
-export function Field({ label, value, onChange, placeholder, options, rows, type = "text", help, autoFocus = false }) {
-  const inputId = useId();
-  return (
-    <div className="field">
-      {label ? <label className="field-label" htmlFor={inputId}>{label}</label> : null}
-      {options ? (
-        <CustomSelect
-          id={inputId}
-          value={value}
-          onChange={onChange}
-          options={options}
-          ariaLabel={label}
-        />
-      ) : rows ? (
-        <textarea
-          id={inputId}
-          className="field-textarea"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          placeholder={placeholder}
-          rows={rows}
-          autoFocus={autoFocus}
-        />
-      ) : (
-        <input
-          id={inputId}
-          className="field-input"
-          value={value}
-          onChange={(event) => onChange(event.target.value)}
-          placeholder={placeholder}
-          type={type}
-          autoFocus={autoFocus}
-        />
-      )}
-      {help ? <div className="field-help">{help}</div> : null}
+          </div>
+        );
+      })}
     </div>
   );
 }
@@ -272,8 +277,17 @@ export function ProgressRing({ value = 0, total = 0, size = 54, stroke = 5 }) {
   const pct = total > 0 ? Math.min(1, value / total) : 0;
   const offset = circumference * (1 - pct);
 
+  const pctInt = total > 0 ? Math.round(pct * 100) : 0;
+
   return (
-    <div style={{ position: "relative", width: size, height: size, flexShrink: 0 }}>
+    <div
+      role="progressbar"
+      aria-valuenow={pctInt}
+      aria-valuemin={0}
+      aria-valuemax={100}
+      aria-label={total > 0 ? `完成进度 ${pctInt}%` : "暂无进度"}
+      style={{ position: "relative", width: size, height: size, flexShrink: 0 }}
+    >
       <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
         <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="var(--border)" strokeWidth={stroke} />
         <circle
@@ -323,6 +337,7 @@ export function CommandPalette({ open, onClose, items = [] }) {
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef(null);
+  const listRef = useRef(null);
 
   useOverlayBehavior(open, onClose);
 
@@ -342,12 +357,22 @@ export function CommandPalette({ open, onClose, items = [] }) {
         const hay = `${item.label} ${item.keywords || ""} ${item.sub || ""}`.toLowerCase();
         return hay.includes(q);
       })
-      .slice(0, 18);
+      .slice(0, 24);
   }, [items, query]);
 
   useEffect(() => {
     setSelectedIndex(0);
   }, [query]);
+
+  useEffect(() => {
+    setSelectedIndex((prev) => (filtered.length ? Math.min(prev, filtered.length - 1) : 0));
+  }, [filtered.length]);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const node = listRef.current.querySelector(".cmd-item.selected");
+    node?.scrollIntoView({ block: "nearest" });
+  }, [selectedIndex, open]);
 
   if (!open) return null;
 
@@ -358,6 +383,7 @@ export function CommandPalette({ open, onClose, items = [] }) {
   }
 
   function handleKeyDown(event) {
+    if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       setSelectedIndex((current) => (filtered.length ? (current + 1) % filtered.length : 0));
@@ -398,7 +424,7 @@ export function CommandPalette({ open, onClose, items = [] }) {
           />
           <span className="kbd">ESC</span>
         </div>
-        <div className="cmd-list">
+        <div className="cmd-list" ref={listRef}>
           {!filtered.length ? (
             <div style={{ padding: "28px 16px", textAlign: "center", fontSize: 13, color: "var(--ink-muted)" }}>
               没有匹配的命令或任务

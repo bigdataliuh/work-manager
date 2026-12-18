@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "node:crypto";
 import { pathToFileURL } from "node:url";
 
 import { ensureAuthSchema, hashPassword } from "./auth-repository.js";
@@ -105,7 +106,12 @@ export const COMPANY_USERS = [
   { username: "liusiyu", displayName: "柳思雨", jobTitle: "新媒体运营", role: "user", department: "品牌活动部", deptRole: "member" }
 ];
 
-export async function seedCompanyOrg() {
+function generateRandomTempPassword() {
+  const token = crypto.randomBytes(9).toString("base64url");
+  return `Js${token}9a`;
+}
+
+export async function seedCompanyOrg({ syncExisting = false, reactivate = false } = {}) {
   await ensureAuthSchema();
   await ensureOrgSchema();
 
@@ -140,6 +146,7 @@ export async function seedCompanyOrg() {
 
   let usersCreated = 0;
   let usersUpdated = 0;
+  const generatedPasswords = [];
   const seededUsernames = new Set();
 
   for (const entry of COMPANY_USERS) {
@@ -156,42 +163,52 @@ export async function seedCompanyOrg() {
     const deptRole = departmentId && entry.deptRole === "manager" ? "manager" : "member";
     const jobTitle = String(entry.jobTitle || "").trim().slice(0, 80);
 
-    const [existing] = await pool.query("SELECT id FROM users WHERE username = ? LIMIT 1", [username]);
+    const [existing] = await pool.query("SELECT id, is_active FROM users WHERE username = ? LIMIT 1", [username]);
     if (existing.length) {
-      // Idempotent update: NEVER overwrite existing password_hash or user_states.
+      // Safe idempotent update: NEVER overwrite password_hash, user_states, or manually deactivated status unless explicitly requested
       const userId = Number(existing[0].id);
       if (entry.isExistingRoot) {
         await pool.query(
-          "UPDATE users SET display_name = ?, job_title = ?, role = ?, admin_level = ?, is_super_admin = ?, department_id = ?, dept_role = ?, must_change_password = 0, is_active = 1 WHERE id = ?",
+          "UPDATE users SET display_name = ?, job_title = ?, role = ?, admin_level = ?, is_super_admin = ?, department_id = ?, dept_role = ?, must_change_password = 0 WHERE id = ?",
           [entry.displayName, jobTitle, role, adminLevel, isSuper ? 1 : 0, departmentId, deptRole, userId]
         );
-      } else {
+        usersUpdated += 1;
+      } else if (syncExisting) {
+        const nextActive = reactivate ? 1 : Number(existing[0].is_active ? 1 : 0);
         await pool.query(
-          "UPDATE users SET display_name = ?, job_title = ?, role = ?, admin_level = ?, is_super_admin = ?, department_id = ?, dept_role = ?, is_active = 1 WHERE id = ?",
-          [entry.displayName, jobTitle, role, adminLevel, isSuper ? 1 : 0, departmentId, deptRole, userId]
+          "UPDATE users SET display_name = ?, job_title = ?, role = ?, admin_level = ?, is_super_admin = ?, department_id = ?, dept_role = ?, is_active = ? WHERE id = ?",
+          [entry.displayName, jobTitle, role, adminLevel, isSuper ? 1 : 0, departmentId, deptRole, nextActive, userId]
         );
+        usersUpdated += 1;
       }
-      usersUpdated += 1;
     } else {
       if (entry.isExistingRoot) {
         throw new Error(`Expected existing root account '${username}' was not found in database.`);
       }
-      const passwordHash = await hashPassword(username);
+      const initialPassword = generateRandomTempPassword();
+      const passwordHash = await hashPassword(initialPassword);
       await pool.query(
         "INSERT INTO users (username, display_name, job_title, role, admin_level, is_super_admin, department_id, dept_role, password_hash, must_change_password, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)",
         [username, entry.displayName, jobTitle, role, adminLevel, isSuper ? 1 : 0, departmentId, deptRole, passwordHash]
       );
+      generatedPasswords.push({ username, displayName: entry.displayName, initialPassword });
       usersCreated += 1;
     }
   }
 
-  // Remove explicitly confirmed retired accounts
-  const retiredDeleted = [];
+  // Soft-deactivate retired accounts instead of hard DELETE (protects shared projects, comments, and audit history)
+  const retiredDeactivated = [];
   for (const retiredUsername of RETIRED_USERNAMES) {
     const clean = String(retiredUsername || "").trim().toLowerCase();
     if (!clean || seededUsernames.has(clean)) continue;
-    const [result] = await pool.query("DELETE FROM users WHERE username = ?", [clean]);
-    if (result.affectedRows > 0) retiredDeleted.push(clean);
+    const [uRows] = await pool.query("SELECT id FROM users WHERE username = ? AND is_active = 1 LIMIT 1", [clean]);
+    if (uRows.length) {
+      const uid = Number(uRows[0].id);
+      await pool.query("UPDATE users SET is_active = 0 WHERE id = ?", [uid]);
+      await pool.query("DELETE FROM sessions WHERE user_id = ?", [uid]);
+      await pool.query("UPDATE dingtalk_webhooks SET is_enabled = 0 WHERE created_by_user_id = ? OR (scope_type = 'personal' AND scope_id = ?)", [uid, uid]).catch(() => {});
+      retiredDeactivated.push(clean);
+    }
   }
 
   const [allUsers] = await pool.query("SELECT id, username, display_name, is_active FROM users ORDER BY id ASC");
@@ -202,7 +219,8 @@ export async function seedCompanyOrg() {
   return {
     departments: { total: COMPANY_DEPARTMENTS.length, created: deptCreated, updated: deptUpdated },
     users: { totalRoster: COMPANY_USERS.length, created: usersCreated, updated: usersUpdated, dbTotal: allUsers.length },
-    retiredDeleted,
+    generatedPasswords,
+    retiredDeactivated,
     otherUsers
   };
 }

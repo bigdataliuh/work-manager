@@ -1,5 +1,16 @@
 import React, { useState } from "react";
 import { Icon } from "../components/Icons.jsx";
+import { Checkbox } from "../components/FormControls.jsx";
+
+const REMEMBERED_USER_KEY = "wm_remembered_username_v1";
+
+function loadRememberedUsername() {
+  try {
+    return window.localStorage.getItem(REMEMBERED_USER_KEY) || "";
+  } catch {
+    return "";
+  }
+}
 
 export function LoadingScreen() {
   return (
@@ -43,24 +54,26 @@ export function ServiceUnavailableScreen({ onRetry }) {
 export function checkStrongPassword(password, currentPassword = "") {
   const value = String(password || "");
   const minLength = value.length >= 8;
+  const maxLength = value.length <= 128;
   const hasUpper = /[A-Z]/.test(value);
   const hasLower = /[a-z]/.test(value);
   const hasDigit = /[0-9]/.test(value);
   const notSame = !currentPassword || value !== currentPassword;
   return {
     minLength,
+    maxLength,
     hasUpper,
     hasLower,
     hasDigit,
     notSame,
-    ok: minLength && hasUpper && hasLower && hasDigit && notSame
+    ok: minLength && maxLength && hasUpper && hasLower && hasDigit && notSame
   };
 }
 
 export function PasswordStrengthChecklist({ password, currentPassword = "" }) {
   const check = checkStrongPassword(password, currentPassword);
   const rules = [
-    { key: "len", pass: check.minLength, label: "长度至少 8 位" },
+    { key: "len", pass: check.minLength && check.maxLength, label: "长度 8–128 位" },
     { key: "upper", pass: check.hasUpper, label: "包含大写字母 (A-Z)" },
     { key: "lower", pass: check.hasLower, label: "包含小写字母 (a-z)" },
     { key: "digit", pass: check.hasDigit, label: "包含数字 (0-9)" }
@@ -79,15 +92,28 @@ export function PasswordStrengthChecklist({ password, currentPassword = "" }) {
   );
 }
 
-export function LoginView({ onSubmit, error, loading }) {
-  const [username, setUsername] = useState("");
+export function LoginView({ onSubmit, error, sessionNotice, onClearError, loading }) {
+  const [username, setUsername] = useState(() => loadRememberedUsername());
+  const [rememberUsername, setRememberUsername] = useState(() => Boolean(loadRememberedUsername()));
   const [password, setPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
+
+  function handlePasswordKeyEvent(event) {
+    if (typeof event.getModifierState === "function") {
+      setCapsLockOn(Boolean(event.getModifierState("CapsLock")));
+    }
+  }
 
   function handleSubmit(event) {
     event.preventDefault();
-    if (!username.trim() || !password) return;
-    onSubmit(username.trim(), password);
+    const trimmed = username.trim();
+    if (!trimmed || !password) return;
+    try {
+      if (rememberUsername) window.localStorage.setItem(REMEMBERED_USER_KEY, trimmed);
+      else window.localStorage.removeItem(REMEMBERED_USER_KEY);
+    } catch { /* ignore */ }
+    onSubmit(trimmed, password);
   }
 
   return (
@@ -103,16 +129,26 @@ export function LoginView({ onSubmit, error, loading }) {
           </div>
         </div>
 
+        {sessionNotice ? (
+          <div className="alert-box warning" role="status">
+            <Icon.Alert size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>{sessionNotice}</span>
+          </div>
+        ) : null}
+
         <div className="field">
           <label className="field-label" htmlFor="login-user">登录账号</label>
           <input
             id="login-user"
             className="field-input"
             value={username}
-            onChange={(event) => setUsername(event.target.value)}
-            placeholder="请输入姓名全拼小写"
+            onChange={(event) => {
+              setUsername(event.target.value);
+              if (error) onClearError?.();
+            }}
+            placeholder="请输入公司分配的登录账号"
             autoComplete="username"
-            autoFocus
+            autoFocus={!username}
           />
         </div>
 
@@ -124,9 +160,15 @@ export function LoginView({ onSubmit, error, loading }) {
               className="field-input"
               type={showPassword ? "text" : "password"}
               value={password}
-              onChange={(event) => setPassword(event.target.value)}
-              placeholder="首次登录请输入初始密码（同账号）"
+              onChange={(event) => {
+                setPassword(event.target.value);
+                if (error) onClearError?.();
+              }}
+              onKeyDown={handlePasswordKeyEvent}
+              onKeyUp={handlePasswordKeyEvent}
+              placeholder="请输入登录密码"
               autoComplete="current-password"
+              autoFocus={Boolean(username)}
             />
             <button
               type="button"
@@ -137,6 +179,19 @@ export function LoginView({ onSubmit, error, loading }) {
               {showPassword ? <Icon.EyeOff size={15} /> : <Icon.Eye size={15} />}
             </button>
           </div>
+          {capsLockOn ? (
+            <div style={{ marginTop: 5, fontSize: 11.5, color: "var(--warn-text)" }}>
+              提示：当前键盘大写锁定（Caps Lock）已开启
+            </div>
+          ) : null}
+        </div>
+
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 14 }}>
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 12.5, color: "var(--ink-secondary)", cursor: "pointer" }}>
+            <Checkbox checked={rememberUsername} onChange={setRememberUsername} ariaLabel="记住账号" />
+            <span>记住账号</span>
+          </label>
+          <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>忘记密码请联系管理员重置</span>
         </div>
 
         {error ? (
@@ -154,25 +209,33 @@ export function LoginView({ onSubmit, error, loading }) {
           {loading ? "登录中…" : "进入工作台"}
         </button>
 
-        <div style={{ marginTop: 18, fontSize: 11.5, color: "var(--ink-muted)", textAlign: "center" }}>
-          使用公司分配的拼音账号登录 · 首次登录需修改初始密码
+        <div style={{ marginTop: 18, fontSize: 11.5, color: "var(--ink-muted)", textAlign: "center", lineHeight: 1.5 }}>
+          请使用公司统一分配的内部账号登录 · 首次登录需设置专属安全密码
         </div>
       </form>
     </div>
   );
 }
 
-export function ForcePasswordChangeView({ user, onSubmit, onLogout, error, loading }) {
+export function ForcePasswordChangeView({ user, onSubmit, onLogout, onClearError, error, loading }) {
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showCurrent, setShowCurrent] = useState(false);
   const [showNew, setShowNew] = useState(false);
+  const [capsLockOn, setCapsLockOn] = useState(false);
 
   const strength = checkStrongPassword(newPassword, currentPassword);
   const confirmMismatch = Boolean(confirmPassword && confirmPassword !== newPassword);
   const sameAsOld = Boolean(currentPassword && newPassword && currentPassword === newPassword);
+  const tooLong = newPassword.length > 128;
   const canSubmit = Boolean(!loading && currentPassword && strength.ok && confirmPassword === newPassword);
+
+  function handleKeyEvent(event) {
+    if (typeof event.getModifierState === "function") {
+      setCapsLockOn(Boolean(event.getModifierState("CapsLock")));
+    }
+  }
 
   function handleSubmit(event) {
     event.preventDefault();
@@ -195,7 +258,7 @@ export function ForcePasswordChangeView({ user, onSubmit, onLogout, error, loadi
 
         <div className="alert-box info">
           <Icon.Shield size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>为保障账号与部门数据安全，请先将初始密码修改为<strong>至少 8 位且同时包含大写字母、小写字母和数字</strong>的新密码。</span>
+          <span>为保障账号与部门数据安全，请先将初始密码修改为<strong> 8–128 位且同时包含大写字母、小写字母和数字</strong>的新密码。</span>
         </div>
 
         <div className="field">
@@ -206,7 +269,12 @@ export function ForcePasswordChangeView({ user, onSubmit, onLogout, error, loadi
               className="field-input"
               type={showCurrent ? "text" : "password"}
               value={currentPassword}
-              onChange={(event) => setCurrentPassword(event.target.value)}
+              onChange={(event) => {
+                setCurrentPassword(event.target.value);
+                if (error) onClearError?.();
+              }}
+              onKeyDown={handleKeyEvent}
+              onKeyUp={handleKeyEvent}
               placeholder="请输入刚才登录用的初始密码"
               autoComplete="current-password"
               autoFocus
@@ -230,8 +298,13 @@ export function ForcePasswordChangeView({ user, onSubmit, onLogout, error, loadi
               className="field-input"
               type={showNew ? "text" : "password"}
               value={newPassword}
-              onChange={(event) => setNewPassword(event.target.value)}
-              placeholder="如 Jswc2026（大小写字母 + 数字，至少 8 位）"
+              onChange={(event) => {
+                setNewPassword(event.target.value);
+                if (error) onClearError?.();
+              }}
+              onKeyDown={handleKeyEvent}
+              onKeyUp={handleKeyEvent}
+              placeholder="请输入 8 位以上新密码（大小写字母 + 数字）"
               autoComplete="new-password"
             />
             <button
@@ -243,9 +316,21 @@ export function ForcePasswordChangeView({ user, onSubmit, onLogout, error, loadi
               {showNew ? <Icon.EyeOff size={15} /> : <Icon.Eye size={15} />}
             </button>
           </div>
+          {capsLockOn ? (
+            <div style={{ marginTop: 5, fontSize: 11.5, color: "var(--warn-text)" }}>
+              提示：当前键盘大写锁定（Caps Lock）已开启
+            </div>
+          ) : null}
         </div>
 
         <PasswordStrengthChecklist password={newPassword} currentPassword={currentPassword} />
+
+        {tooLong ? (
+          <div className="alert-box warning" role="alert">
+            <Icon.Alert size={15} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span>密码长度不能超过 128 位。</span>
+          </div>
+        ) : null}
 
         {sameAsOld ? (
           <div className="alert-box warning" role="alert">
@@ -261,7 +346,10 @@ export function ForcePasswordChangeView({ user, onSubmit, onLogout, error, loadi
             className="field-input"
             type={showNew ? "text" : "password"}
             value={confirmPassword}
-            onChange={(event) => setConfirmPassword(event.target.value)}
+            onChange={(event) => {
+              setConfirmPassword(event.target.value);
+              if (error) onClearError?.();
+            }}
             placeholder="请再次输入新密码"
             autoComplete="new-password"
           />

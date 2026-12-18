@@ -13,8 +13,10 @@ export function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 14
     const rect = trigger.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
+    const safeMaxW = Math.max(160, Math.min(360, vw - 16));
     const popHeight = Math.min(popoverRef.current?.offsetHeight || maxHeight, maxHeight);
-    const width = matchTriggerWidth ? Math.max(rect.width, minWidth) : minWidth;
+    const desiredWidth = matchTriggerWidth ? Math.max(rect.width, minWidth) : minWidth;
+    const width = Math.min(desiredWidth, safeMaxW);
 
     const spaceBelow = vh - rect.bottom - 10;
     const spaceAbove = rect.top - 10;
@@ -29,14 +31,15 @@ export function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 14
     if (left + width > vw - 8) {
       left = Math.max(8, rect.right - width);
     }
+    if (left < 8) left = 8;
 
     setStyle({
       position: "fixed",
       top,
       left,
-      minWidth: matchTriggerWidth ? rect.width : minWidth,
+      minWidth: Math.min(matchTriggerWidth ? rect.width : minWidth, safeMaxW),
       width: matchTriggerWidth ? undefined : width,
-      maxWidth: Math.min(360, vw - 16),
+      maxWidth: safeMaxW,
       zIndex,
       visibility: "visible"
     });
@@ -51,38 +54,60 @@ export function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 14
 
   useEffect(() => {
     if (!open) return undefined;
-    const onResizeOrScroll = () => reposition();
-    window.addEventListener("resize", onResizeOrScroll);
-    window.addEventListener("scroll", onResizeOrScroll, true);
-    return () => {
-      window.removeEventListener("resize", onResizeOrScroll);
-      window.removeEventListener("scroll", onResizeOrScroll, true);
+    const onResize = () => reposition();
+    const onScroll = (event) => {
+      // Ignore scrolling inside the popover's own scrollable list to avoid unnecessary re-renders
+      if (popoverRef.current && event.target && popoverRef.current.contains(event.target)) return;
+      reposition();
     };
-  }, [open, reposition]);
+    window.addEventListener("resize", onResize);
+    window.addEventListener("scroll", onScroll, true);
+
+    let ro = null;
+    if (typeof ResizeObserver === "function" && popoverRef.current) {
+      ro = new ResizeObserver(() => reposition());
+      ro.observe(popoverRef.current);
+    }
+    return () => {
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("scroll", onScroll, true);
+      ro?.disconnect();
+    };
+  }, [open, popoverRef, reposition]);
 
   return style;
 }
 
 export function useDismissOnOutsideAndEsc(open, refs, onClose) {
+  const refsRef = useRef(refs);
+  const onCloseRef = useRef(onClose);
+  refsRef.current = refs;
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return undefined;
     function onPointerDown(event) {
-      if (refs.some((ref) => ref.current && ref.current.contains(event.target))) return;
-      onClose();
+      if ((refsRef.current || []).some((ref) => ref?.current && ref.current.contains(event.target))) return;
+      onCloseRef.current?.();
     }
     function onKeyDown(event) {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
         event.stopPropagation();
-        onClose();
+        event.stopImmediatePropagation?.();
+        onCloseRef.current?.();
       }
     }
-    document.addEventListener("mousedown", onPointerDown);
+    // Use pointerdown (plus touchstart fallback) so iOS Safari outside taps dismiss popovers reliably
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("touchstart", onPointerDown, { passive: true });
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
-      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("touchstart", onPointerDown);
       document.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open, refs, onClose]);
+  }, [open]);
 }
 
 /**
@@ -152,6 +177,21 @@ export function CustomSelect({
     }
   }, [open, showSearch, filtered, currentValue]);
 
+  useEffect(() => {
+    if (!open || !popoverRef.current) return;
+    const activeNode = popoverRef.current.querySelector(".cselect-option.active");
+    activeNode?.scrollIntoView({ block: "nearest" });
+  }, [activeIdx, open]);
+
+  function findNextEnabledIndex(startIdx, delta) {
+    if (!filtered.length) return -1;
+    for (let step = 1; step <= filtered.length; step += 1) {
+      const idx = (startIdx + delta * step + filtered.length * 2) % filtered.length;
+      if (!filtered[idx]?.disabled) return idx;
+    }
+    return startIdx;
+  }
+
   function selectOption(opt) {
     if (!opt || opt.disabled) return;
     onChange?.(opt.value);
@@ -161,6 +201,7 @@ export function CustomSelect({
 
   function handleKeyDown(event) {
     if (disabled) return;
+    if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
     if (!open) {
       if (["Enter", " ", "ArrowDown", "ArrowUp"].includes(event.key)) {
         event.preventDefault();
@@ -168,15 +209,19 @@ export function CustomSelect({
       }
       return;
     }
+    if (event.key === "Tab") {
+      close();
+      return;
+    }
     if (event.key === "ArrowDown") {
       event.preventDefault();
-      setActiveIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+      setActiveIdx((i) => findNextEnabledIndex(i < 0 ? -1 : i, 1));
     } else if (event.key === "ArrowUp") {
       event.preventDefault();
-      setActiveIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
+      setActiveIdx((i) => findNextEnabledIndex(i < 0 ? 0 : i, -1));
     } else if (event.key === "Enter") {
       event.preventDefault();
-      selectOption(filtered[activeIdx] || filtered[0]);
+      selectOption(filtered[activeIdx] || filtered.find((o) => !o.disabled));
     }
   }
 
@@ -276,7 +321,8 @@ export function CustomDatePicker({
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
 
-  const today = useMemo(() => new Date(), []);
+  // Recompute `today` whenever picker opens so overnight tabs never show yesterday as "今天"
+  const today = useMemo(() => (open ? new Date() : new Date()), [open]);
   const todayStr = useMemo(() => dateKey(today), [today]);
 
   const initialCursor = useMemo(() => {
@@ -340,34 +386,41 @@ export function CustomDatePicker({
     return shiftDayKey(todayStr, 8 - dow);
   }, [today, todayStr]);
 
-  const thisFriday = useMemo(() => {
+  const { thisFriday, fridayLabel } = useMemo(() => {
     const dow = today.getDay() === 0 ? 7 : today.getDay();
     const diff = 5 - dow;
-    return shiftDayKey(todayStr, diff >= 0 ? diff : diff + 7);
+    return {
+      thisFriday: shiftDayKey(todayStr, diff >= 0 ? diff : diff + 7),
+      fridayLabel: diff >= 0 ? "本周五" : "下周五"
+    };
   }, [today, todayStr]);
 
   return (
     <>
-      <button
-        ref={triggerRef}
-        id={id}
-        type="button"
-        disabled={disabled}
-        aria-label={ariaLabel || placeholder}
-        aria-expanded={open}
-        className={`cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
-        style={style}
-        onClick={() => !disabled && setOpen((prev) => !prev)}
-      >
-        <span className={`cselect-value tabular ${formattedDisplay ? "" : "placeholder"}`}>
-          <Icon.Calendar size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
-          <span className="cselect-value-text">{formattedDisplay || placeholder}</span>
-        </span>
-        {clearable && value ? (
-          <span
-            role="button"
-            tabIndex={-1}
-            className="cdate-clear"
+      <div className="cdate-trigger-wrap" style={style}>
+        <button
+          ref={triggerRef}
+          id={id}
+          type="button"
+          disabled={disabled}
+          aria-label={ariaLabel || placeholder}
+          aria-expanded={open}
+          className={`cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
+          style={{ width: "100%", paddingRight: clearable && value ? 30 : undefined }}
+          onClick={() => !disabled && setOpen((prev) => !prev)}
+        >
+          <span className={`cselect-value tabular ${formattedDisplay ? "" : "placeholder"}`}>
+            <Icon.Calendar size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+            <span className="cselect-value-text">{formattedDisplay || placeholder}</span>
+          </span>
+          {!(clearable && value) ? (
+            <Icon.ChevronDown size={14} className={`cselect-chevron ${open ? "open" : ""}`} />
+          ) : null}
+        </button>
+        {clearable && value && !disabled ? (
+          <button
+            type="button"
+            className="cdate-clear cdate-clear-btn"
             aria-label="清除日期"
             onClick={(e) => {
               e.stopPropagation();
@@ -375,11 +428,9 @@ export function CustomDatePicker({
             }}
           >
             <Icon.X size={12} />
-          </span>
-        ) : (
-          <Icon.ChevronDown size={14} className={`cselect-chevron ${open ? "open" : ""}`} />
-        )}
-      </button>
+          </button>
+        ) : null}
+      </div>
 
       {open && typeof document !== "undefined"
         ? createPortal(
@@ -387,17 +438,27 @@ export function CustomDatePicker({
               <div className="cdate-presets">
                 <button type="button" className="cdate-preset-btn" onClick={() => pickDay(todayStr)}>今天</button>
                 <button type="button" className="cdate-preset-btn" onClick={() => pickDay(shiftDayKey(todayStr, 1))}>明天</button>
-                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(thisFriday)}>本周五</button>
+                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(thisFriday)}>{fridayLabel}</button>
                 <button type="button" className="cdate-preset-btn" onClick={() => pickDay(nextMonday)}>下周一</button>
               </div>
               <div className="cdate-head">
-                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" onClick={() => stepMonth(-1)}>
-                  <Icon.ChevronLeft size={15} />
-                </button>
+                <div style={{ display: "flex", gap: 2 }}>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" title="上一年" onClick={() => stepMonth(-12)}>
+                    <Icon.ChevronLeft size={13} />
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" title="上个月" onClick={() => stepMonth(-1)}>
+                    <Icon.ChevronLeft size={15} />
+                  </button>
+                </div>
                 <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
-                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" onClick={() => stepMonth(1)}>
-                  <Icon.ChevronRight size={15} />
-                </button>
+                <div style={{ display: "flex", gap: 2 }}>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" title="下个月" onClick={() => stepMonth(1)}>
+                    <Icon.ChevronRight size={15} />
+                  </button>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" title="下一年" onClick={() => stepMonth(12)}>
+                    <Icon.ChevronRight size={13} />
+                  </button>
+                </div>
               </div>
               <div className="cdate-weekdays">
                 {["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}
@@ -460,7 +521,10 @@ export function CustomTimePicker({
     if (!open) return;
     window.setTimeout(() => {
       popoverRef.current?.querySelectorAll(".ctime-cell.selected").forEach((el) => {
-        el.scrollIntoView({ block: "center" });
+        const list = el.parentElement;
+        if (list) {
+          list.scrollTop = Math.max(0, el.offsetTop - list.clientHeight / 2 + el.clientHeight / 2);
+        }
       });
     }, 0);
   }, [open]);
@@ -620,9 +684,15 @@ export function CustomWeekPicker({
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
 
-  const today = useMemo(() => new Date(), []);
+  const today = useMemo(() => (open ? new Date() : new Date()), [open]);
   const thisMondayStr = useMemo(() => dateKey(getMonday(today)), [today]);
-  const selectedMonday = value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : thisMondayStr;
+  const selectedMonday = useMemo(() => {
+    if (value && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      const dt = new Date(`${value}T00:00:00`);
+      if (!Number.isNaN(dt.getTime())) return dateKey(getMonday(dt));
+    }
+    return thisMondayStr;
+  }, [value, thisMondayStr]);
   const selectedSunday = shiftDayKey(selectedMonday, 6);
   const selectedWeekInfo = useMemo(() => getIsoWeekInfo(selectedMonday), [selectedMonday]);
 
@@ -771,7 +841,7 @@ export function CustomMonthPicker({
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
 
-  const today = useMemo(() => new Date(), []);
+  const today = useMemo(() => (open ? new Date() : new Date()), [open]);
   const thisMonthKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
   const prevMonthDate = useMemo(() => new Date(today.getFullYear(), today.getMonth() - 1, 1), [today]);
   const prevMonthKey = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, "0")}`;

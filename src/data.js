@@ -5,7 +5,7 @@ const BACKUP_PREFIX = "work-mgr-backup:v1";
 const LEGACY_KEY_PREFIXES = ["work-mgr-server-revision", "work-mgr-server-workspace"];
 
 export const CATEGORIES = ["日常任务", "紧急任务", "临时事项", "行政商务流程"];
-export const STATUS_OPTIONS = ["进行中", "待启动", "已完成", "已搁置"];
+export const STATUS_OPTIONS = ["待启动", "进行中", "已搁置", "已完成"];
 export const PRIORITY_OPTIONS = ["高", "中", "低"];
 export const DEADLINE_MODES = ["none", "date", "text"];
 export const PLAN_ITEM_STATUSES = ["pending", "done", "waiting", "canceled"];
@@ -20,10 +20,6 @@ export const CAT_COLORS = {
   开发: "#548235",
   临时任务: "#BF8F00",
   机器人: "#7030A0"
-};
-
-const LEGACY_CATEGORY_MAP = {
-  活动: "机器人"
 };
 
 const PRIORITY_RANK = { 高: 0, 中: 1, 低: 2 };
@@ -44,8 +40,7 @@ export function catColor(category, customColors) {
 
 function normalizeCategoryName(category) {
   if (typeof category !== "string") return "";
-  const trimmed = category.trim();
-  return LEGACY_CATEGORY_MAP[trimmed] || trimmed;
+  return category.trim();
 }
 
 export function normalizeCategories(rawCategories, taskLists = []) {
@@ -139,11 +134,23 @@ export function sortTasks(tasks) {
 
 function normalizeDeadlineFields(raw = {}) {
   if (DEADLINE_MODES.includes(raw.deadlineMode)) {
-    return {
-      deadlineMode: raw.deadlineMode,
-      deadlineDate: raw.deadlineDate || "",
-      deadlineText: raw.deadlineText || ""
-    };
+    const mode = raw.deadlineMode;
+    const rawDate = typeof raw.deadlineDate === "string" ? raw.deadlineDate.trim() : "";
+    const rawText = typeof raw.deadlineText === "string" ? raw.deadlineText.trim() : "";
+    if (mode === "date") {
+      if (rawDate && isValidDayKey(rawDate)) {
+        return { deadlineMode: "date", deadlineDate: rawDate, deadlineText: "" };
+      }
+      return { deadlineMode: "none", deadlineDate: "", deadlineText: "" };
+    }
+    if (mode === "text") {
+      const textVal = rawText || (typeof raw.deadline === "string" ? raw.deadline.trim() : "");
+      if (textVal) {
+        return { deadlineMode: "text", deadlineDate: "", deadlineText: textVal };
+      }
+      return { deadlineMode: "none", deadlineDate: "", deadlineText: "" };
+    }
+    return { deadlineMode: "none", deadlineDate: "", deadlineText: "" };
   }
 
   if (typeof raw.deadline === "string" && raw.deadline.trim()) {
@@ -387,18 +394,22 @@ export function saveWorkspaceCache(userId, workspaceId, record) {
   }
 }
 
-// Remove cached workspaces of a user (e.g. on logout). Unsynced (dirty) caches are kept
-// so the edits can still be pushed on the next login.
-export function clearUserCaches(userId, { keepDirty = true } = {}) {
+// Remove cached workspaces (and optionally local backups) of a user on logout.
+// Unsynced (dirty) caches are kept by default so edits can still be pushed on next login.
+export function clearUserCaches(userId, { keepDirty = true, clearBackups = true } = {}) {
   try {
-    const prefix = `${CACHE_PREFIX}:${userId}:`;
+    const cachePrefix = `${CACHE_PREFIX}:${userId}:`;
+    const backupExact = `${BACKUP_PREFIX}:${userId}`;
+    const backupPrefix = `${BACKUP_PREFIX}:${userId}:`;
     const keys = [];
     for (let index = 0; index < localStorage.length; index += 1) {
       const key = localStorage.key(index);
-      if (key?.startsWith(prefix)) keys.push(key);
+      if (!key) continue;
+      if (key.startsWith(cachePrefix)) keys.push({ key, isBackup: false });
+      else if (clearBackups && (key === backupExact || key.startsWith(backupPrefix))) keys.push({ key, isBackup: true });
     }
-    keys.forEach((key) => {
-      if (keepDirty) {
+    keys.forEach(({ key, isBackup }) => {
+      if (!isBackup && keepDirty) {
         try {
           if (JSON.parse(localStorage.getItem(key) || "{}").dirty) return;
         } catch {
@@ -429,15 +440,33 @@ export function purgeLegacyStorage() {
   }
 }
 
-// Compare user-visible content, ignoring timestamps.
+function canonicalizeObjectKeys(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeObjectKeys);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const k of Object.keys(value).sort()) {
+      if (value[k] !== undefined) out[k] = canonicalizeObjectKeys(value[k]);
+    }
+    return out;
+  }
+  return value;
+}
+
+// Compare user-visible content, ignoring timestamps, server version metadata, and object key insertion order.
 export function sameContent(left, right) {
   const stripMeta = (list) => (list || []).map((t) => {
     const { version: _v, updatedAt: _u, updatedByUserId: _uid, updatedByName: _un, ...rest } = t || {};
-    return rest;
+    return canonicalizeObjectKeys(rest);
   });
   const pick = (value) => {
     const normalized = normalizeData(value);
-    return JSON.stringify([normalized.categories, normalized.categoryColors, stripMeta(normalized.tasks), stripMeta(normalized.archivedTasks), normalized.inbox]);
+    return JSON.stringify([
+      normalized.categories,
+      canonicalizeObjectKeys(normalized.categoryColors),
+      stripMeta(normalized.tasks),
+      stripMeta(normalized.archivedTasks),
+      canonicalizeObjectKeys(normalized.inbox)
+    ]);
   };
   try {
     return pick(left) === pick(right);
@@ -655,6 +684,7 @@ export function buildWorkReport(data, {
   const doneItems = [];
   const inProgressItems = [];
   const nextPlanItems = [];
+  const tasksWithDoneActions = new Set();
 
   for (const task of allTasks) {
     const isArchived = !tasks.includes(task);
@@ -666,7 +696,8 @@ export function buildWorkReport(data, {
           if (!text) return;
           if (item.done || item.status === "done") {
             doneItems.push({ task: task.name, category: task.category, day, text });
-          } else {
+            tasksWithDoneActions.add(task.id);
+          } else if (!isArchived) {
             inProgressItems.push({ task: task.name, category: task.category, day, text, waiting: item.status === "waiting" });
           }
         });
@@ -681,37 +712,43 @@ export function buildWorkReport(data, {
     }
 
     if (isArchived && task.archivedAt) {
-      const archDay = dateKey(new Date(task.archivedAt));
-      if (archDay >= rangeStart && archDay <= rangeEnd) {
-        doneItems.push({ task: task.name, category: task.category, day: archDay, text: "任务已完结归档" });
+      const archDt = new Date(task.archivedAt);
+      if (!Number.isNaN(archDt.getTime())) {
+        const archDay = dateKey(archDt);
+        if (archDay >= rangeStart && archDay <= rangeEnd && !tasksWithDoneActions.has(task.id)) {
+          doneItems.push({ task: task.name, category: task.category, day: archDay, text: "任务已完结归档" });
+        }
       }
     }
   }
 
   const risks = [];
+  const riskRefDay = dayKey && isValidDayKey(dayKey) ? dayKey : dateKey(new Date());
   if (includeRisks) {
     for (const task of tasks) {
       if (task.status === "已完成") continue;
       if (task.blocked) {
         risks.push(`${task.name}（阻塞中${task.blockerReason ? `：${task.blockerReason}` : ""}）`);
       }
-      if (task.deadlineMode === "date" && task.deadlineDate) {
-        const delta = diffDays(rangeEnd, task.deadlineDate);
+      if (task.deadlineMode === "date" && task.deadlineDate && isValidDayKey(task.deadlineDate)) {
+        const delta = diffDays(riskRefDay, task.deadlineDate);
         if (delta < 0) risks.push(`${task.name}（已逾期 ${Math.abs(delta)} 天，截止 ${task.deadlineDate}）`);
         else if (delta <= 3) risks.push(`${task.name}（${delta === 0 ? "今日截止" : `${delta} 天后截止`}，${task.deadlineDate}）`);
       }
     }
   }
 
+  const safeRangeStart = rangeStart || riskRefDay;
+  const safeRangeEnd = rangeEnd || safeRangeStart;
   let headerTitle;
   if (isMonthly) {
-    const [yy, mm] = rangeStart.split("-");
-    headerTitle = `工作月报（${yy}年${mm}月 · ${rangeStart} ~ ${rangeEnd}）${authorName ? ` · ${authorName}` : ""}`;
+    const [yy, mm] = safeRangeStart.split("-");
+    headerTitle = `工作月报（${yy}年${mm}月 · ${safeRangeStart} ~ ${safeRangeEnd}）${authorName ? ` · ${authorName}` : ""}`;
   } else if (isWeekly) {
-    const wk = getIsoWeekInfo(rangeStart);
-    headerTitle = `工作周报（${wk.year}年第${wk.week}周 · ${rangeStart} ~ ${rangeEnd}）${authorName ? ` · ${authorName}` : ""}`;
+    const wk = getIsoWeekInfo(safeRangeStart);
+    headerTitle = `工作周报（${wk.year}年第${wk.week}周 · ${safeRangeStart} ~ ${safeRangeEnd}）${authorName ? ` · ${authorName}` : ""}`;
   } else {
-    headerTitle = `工作日报（${rangeStart}）${authorName ? ` · ${authorName}` : ""}`;
+    headerTitle = `工作日报（${safeRangeStart}）${authorName ? ` · ${authorName}` : ""}`;
   }
 
   const groupByTask = (list) => {
