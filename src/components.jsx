@@ -1,5 +1,5 @@
-import React from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, dateKey, dayLabel, formatDeadline, getMonday, isToday } from "./data.js";
+import React, { useEffect, useId, useState } from "react";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyPlanItem, dateKey, dayLabel, formatDeadline, getMonday } from "./data.js";
 
 export function PBadge({ priority, small = false }) {
   const cls = priority === "高" ? "badge-priority-high" : priority === "中" ? "badge-priority-mid" : "badge-priority-low";
@@ -11,14 +11,42 @@ export function SBadge({ status, small = false }) {
   return <span className={`badge ${small ? "badge-sm" : ""} ${cls}`}>{status}</span>;
 }
 
+let openModalCount = 0;
+
 export function Modal({ open, onClose, title, width, children }) {
+  const titleId = useId();
+
+  useEffect(() => {
+    if (!open) return undefined;
+    openModalCount += 1;
+    const prevOverflow = document.body.style.overflow;
+    if (openModalCount === 1) document.body.style.overflow = "hidden";
+
+    function handleKeyDown(event) {
+      if (event.key === "Escape") onClose?.();
+    }
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      openModalCount = Math.max(0, openModalCount - 1);
+      if (openModalCount === 0) document.body.style.overflow = prevOverflow;
+    };
+  }, [open, onClose]);
+
   if (!open) return null;
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="modal-box" style={{ width: width || 420 }} onClick={(event) => event.stopPropagation()}>
+      <div
+        className="modal-box"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        style={{ width: width || 420 }}
+        onClick={(event) => event.stopPropagation()}
+      >
         <div className="modal-header">
-          <span className="modal-title">{title}</span>
-          <button className="modal-close" onClick={onClose}>×</button>
+          <span id={titleId} className="modal-title">{title}</span>
+          <button type="button" className="modal-close" aria-label="关闭" onClick={onClose}>×</button>
         </div>
         <div className="modal-body">{children}</div>
       </div>
@@ -27,17 +55,19 @@ export function Modal({ open, onClose, title, width, children }) {
 }
 
 export function Field({ label, value, onChange, placeholder, options, rows, type = "text", help }) {
+  const inputId = useId();
   return (
     <div className="field">
-      <label className="field-label">{label}</label>
+      {label ? <label className="field-label" htmlFor={inputId}>{label}</label> : null}
       {options ? (
-        <select className="field-select" value={value} onChange={(event) => onChange(event.target.value)}>
+        <select id={inputId} className="field-select" value={value} onChange={(event) => onChange(event.target.value)}>
           {options.map((option) => (
             <option key={option} value={option}>{option}</option>
           ))}
         </select>
       ) : rows ? (
         <textarea
+          id={inputId}
           className="field-textarea"
           value={value}
           onChange={(event) => onChange(event.target.value)}
@@ -46,6 +76,7 @@ export function Field({ label, value, onChange, placeholder, options, rows, type
         />
       ) : (
         <input
+          id={inputId}
           className="field-input"
           value={value}
           onChange={(event) => onChange(event.target.value)}
@@ -125,66 +156,6 @@ export function DeadlineField({ task, onChange }) {
   );
 }
 
-function renderPlanItem(item, onToggle, compact = false) {
-  const label = item.title || item.content.split("\n")[0];
-  return (
-    <div
-      key={`${label}-${item.content}`}
-      style={{
-        display: "flex",
-        alignItems: compact ? "center" : "flex-start",
-        gap: compact ? 4 : 10,
-        padding: compact ? 0 : "6px 0",
-        borderBottom: compact ? "none" : undefined
-      }}
-    >
-      <span
-        onClick={onToggle}
-        style={{
-          flexShrink: 0,
-          width: compact ? 14 : 20,
-          height: compact ? 14 : 20,
-          marginTop: compact ? 0 : 2,
-          borderRadius: compact ? 3 : 5,
-          border: `${compact ? 1.5 : 2}px solid ${item.done ? "#22c55e" : "#ddd"}`,
-          background: item.done ? "#22c55e" : "transparent",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          cursor: "pointer"
-        }}
-      >
-        {item.done ? <span style={{ color: "#fff", fontSize: compact ? 10 : 13, lineHeight: 1 }}>✓</span> : null}
-      </span>
-      <div style={{ flex: 1, opacity: item.done ? 0.5 : 1 }}>
-        {compact ? (
-          <span
-            style={{
-              fontSize: 12,
-              lineHeight: 1.4,
-              color: item.done ? "#aaa" : "#333",
-              textDecoration: item.done ? "line-through" : "none",
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              display: "block"
-            }}
-          >
-            {label}
-          </span>
-        ) : (
-          <>
-            <div style={{ fontSize: 14, fontWeight: 600, color: "#222", textDecoration: item.done ? "line-through" : "none", lineHeight: 1.4 }}>
-              {label}
-            </div>
-            {item.title && item.content ? <div style={{ fontSize: 12, color: "#999", marginTop: 3, lineHeight: 1.5 }}>{item.content}</div> : null}
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function renderMobilePlanItem(item, onToggle) {
   const label = item.title || item.content.split("\n")[0];
   const muted = item.done || item.status === "waiting";
@@ -196,6 +167,7 @@ function renderMobilePlanItem(item, onToggle) {
           className={`mobile-plan-check ${item.done ? "done" : ""}`}
           onClick={onToggle}
           aria-label={item.done ? "取消完成" : "标记完成"}
+          aria-pressed={item.done}
         >
           {item.done ? "✓" : ""}
         </button>
@@ -208,21 +180,40 @@ function renderMobilePlanItem(item, onToggle) {
   );
 }
 
-export function MobileTaskCard({ task, day, getItems, onToggleItemDone, onEditTask, onEditCell, setCellItems }) {
+export const MobileTaskCard = React.memo(function MobileTaskCard({
+  task,
+  day,
+  isSelectedToday,
+  getItems,
+  onToggleItemDone,
+  onEditTask,
+  onOpenCellEditor
+}) {
   const items = getItems(task, day);
   const allItems = getItems(task, day, { includeCanceled: true });
   const hasItems = items && items.length > 0;
   const deadline = formatDeadline(task);
+  const dayPlanLabel = isSelectedToday ? "今日计划" : "当日计划";
 
   function openPlanEditor() {
-    onEditCell({ taskId: task.id, day });
-    setCellItems(allItems?.length ? allItems.map((item) => ({ ...item })) : [{ title: "", content: "", done: false, status: "pending" }]);
+    onOpenCellEditor(task.id, day, allItems?.length ? allItems : [createEmptyPlanItem()]);
   }
 
   return (
     <div className="mobile-task-card" style={{ borderLeftColor: catColor(task.category) }}>
       <div className="mobile-task-header">
-        <div style={{ flex: 1, minWidth: 0 }} onClick={() => onEditTask({ ...task })}>
+        <div
+          style={{ flex: 1, minWidth: 0 }}
+          role="button"
+          tabIndex={0}
+          onClick={() => onEditTask(task)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" || event.key === " ") {
+              event.preventDefault();
+              onEditTask(task);
+            }
+          }}
+        >
           <div className="mobile-task-name">{task.name}</div>
           <div className="mobile-task-meta-row">
             <span className="mobile-task-meta-pill" style={{ background: `${catColor(task.category)}12`, color: catColor(task.category) }}>{task.category}</span>
@@ -230,15 +221,15 @@ export function MobileTaskCard({ task, day, getItems, onToggleItemDone, onEditTa
           </div>
         </div>
         <div className="mobile-task-quick-actions">
-          <button className="mobile-mini-btn" onClick={openPlanEditor}>{hasItems ? "记录计划" : "记录今日计划"}</button>
-          <button className="mobile-mini-btn" onClick={() => onEditTask({ ...task })}>编辑</button>
+          <button type="button" className="mobile-mini-btn" onClick={openPlanEditor}>{hasItems ? "记录计划" : `记录${dayPlanLabel}`}</button>
+          <button type="button" className="mobile-mini-btn" onClick={() => onEditTask(task)}>编辑</button>
         </div>
       </div>
       {hasItems ? (
         <>
           <div className="mobile-plan-divider" />
           <div className="mobile-plan-area">
-            <div className="mobile-plan-label">今日计划</div>
+            <div className="mobile-plan-label">{dayPlanLabel}</div>
             {items.map((item, index) => (
               <div key={`${task.id}-${day}-${index}`} className="mobile-plan-item" style={{ borderBottom: index < items.length - 1 ? "1px solid #f5f5f5" : "none" }}>
                 {renderMobilePlanItem(
@@ -252,12 +243,13 @@ export function MobileTaskCard({ task, day, getItems, onToggleItemDone, onEditTa
       ) : null}
     </div>
   );
-}
+});
 
 export function MobileView({
   data,
   categories,
   mobileDay,
+  todayKey = dateKey(new Date()),
   setMobileDay,
   searchQuery,
   setSearchQuery,
@@ -266,8 +258,7 @@ export function MobileView({
   getCellItems,
   onToggleItemDone,
   onEditTask,
-  onEditCell,
-  setCellItems
+  onOpenCellEditor
 }) {
   const mobileDayObj = new Date(`${mobileDay}T00:00:00`);
   const monday = getMonday(mobileDayObj);
@@ -276,17 +267,20 @@ export function MobileView({
     date.setDate(date.getDate() + index);
     return date;
   });
+  const isSelectedToday = mobileDay === todayKey;
+  const plannedCount = data.filter((task) => Boolean(getCellItems(task, mobileDay))).length;
 
   return (
     <>
       <div className="mobile-toolbar">
         <div className="mobile-search">
-          <input value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="🔍 搜索任务…" />
+          <input value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="🔍 搜索任务…" aria-label="搜索任务" />
         </div>
         <div className="mobile-filter-strip">
           {["全部", ...categories].map((category) => (
             <button
               key={category}
+              type="button"
               className={`mobile-filter-chip ${filterCat === category ? "active" : ""}`}
               style={filterCat === category ? { background: category === "全部" ? "#1a1a2e" : catColor(category) } : {}}
               onClick={() => setFilterCat(category)}
@@ -298,6 +292,8 @@ export function MobileView({
       </div>
       <div className="mobile-day-strip">
         <button
+          type="button"
+          aria-label="上一周"
           onClick={() => {
             const previous = new Date(monday);
             previous.setDate(previous.getDate() - 7);
@@ -310,17 +306,21 @@ export function MobileView({
         {days.map((date) => {
           const key = dateKey(date);
           return (
-            <div
+            <button
               key={key}
+              type="button"
               onClick={() => setMobileDay(key)}
-              className={`mobile-day-chip ${key === mobileDay ? "active" : ""} ${isToday(date) ? "today-chip" : ""}`}
+              aria-pressed={key === mobileDay}
+              className={`mobile-day-chip ${key === mobileDay ? "active" : ""} ${key === todayKey ? "today-chip" : ""}`}
             >
               <span className="mobile-day-chip-label">{dayLabel(date)}</span>
               <span className="mobile-day-chip-num">{date.getDate()}</span>
-            </div>
+            </button>
           );
         })}
         <button
+          type="button"
+          aria-label="下一周"
           onClick={() => {
             const next = new Date(monday);
             next.setDate(next.getDate() + 7);
@@ -334,7 +334,7 @@ export function MobileView({
       <div className="mobile-day-summary">
         <div>
           <div className="mobile-day-summary-label">{mobileDayObj.toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "short" })}</div>
-          <div className="mobile-day-summary-count">{data.length} 个任务</div>
+          <div className="mobile-day-summary-count">共 {data.length} 个任务 · 当日有计划 {plannedCount} 个</div>
         </div>
       </div>
       <div className="mobile-task-list">
@@ -344,11 +344,11 @@ export function MobileView({
             key={task.id}
             task={task}
             day={mobileDay}
+            isSelectedToday={isSelectedToday}
             getItems={getCellItems}
             onToggleItemDone={onToggleItemDone}
             onEditTask={onEditTask}
-            onEditCell={onEditCell}
-            setCellItems={setCellItems}
+            onOpenCellEditor={onOpenCellEditor}
           />
         ))}
       </div>
@@ -408,12 +408,35 @@ export function TaskForm({ task, setTask, categories, mentionUsers = [] }) {
 }
 
 export function ConfirmDialog({ open, title, message, confirmLabel, confirmTone = "dark", onConfirm, onClose }) {
+  const [pending, setPending] = useState(false);
+
+  useEffect(() => {
+    if (!open) setPending(false);
+  }, [open]);
+
+  async function handleConfirm() {
+    if (pending || !onConfirm) return;
+    setPending(true);
+    try {
+      await onConfirm();
+    } finally {
+      setPending(false);
+    }
+  }
+
   return (
-    <Modal open={open} onClose={onClose} title={title || "请确认"} width={400}>
+    <Modal open={open} onClose={pending ? undefined : onClose} title={title || "请确认"} width={400}>
       <div className="dialog-text">{message}</div>
       <div className="dialog-actions">
-        <button className="btn btn-outline" onClick={onClose}>取消</button>
-        <button className={`btn ${confirmTone === "danger" ? "btn-danger" : "btn-dark"}`} onClick={onConfirm}>{confirmLabel || "确认"}</button>
+        <button type="button" className="btn btn-outline" onClick={onClose} disabled={pending}>取消</button>
+        <button
+          type="button"
+          className={`btn ${confirmTone === "danger" ? "btn-danger" : "btn-dark"}`}
+          onClick={handleConfirm}
+          disabled={pending}
+        >
+          {pending ? "处理中…" : (confirmLabel || "确认")}
+        </button>
       </div>
     </Modal>
   );
@@ -422,7 +445,7 @@ export function ConfirmDialog({ open, title, message, confirmLabel, confirmTone 
 export function ToastStack({ toasts }) {
   if (!toasts.length) return null;
   return (
-    <div className="toast-stack">
+    <div className="toast-stack" role="status" aria-live="polite">
       {toasts.map((toast) => (
         <div key={toast.id} className={`toast ${toast.type || ""}`}>{toast.message}</div>
       ))}

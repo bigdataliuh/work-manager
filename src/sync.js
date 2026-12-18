@@ -1,9 +1,4 @@
-export const GIST_ID_KEY = "work-mgr-server-workspace";
-export const SESSION_TOKEN_KEY = "work-mgr-server-sync-session";
-
-const REVISION_KEY_PREFIX = "work-mgr-server-revision";
 export const DEFAULT_WORKSPACE_ID = "primary";
-const CONNECTED_SESSION = "server-sync";
 
 function normalizeApiBase(base) {
   if (!base) return "/api";
@@ -14,48 +9,19 @@ function getApiBase() {
   return normalizeApiBase(globalThis.window?.WORK_MANAGER_API_BASE || "/api");
 }
 
-function getAuthToken() {
-  const token = sessionStorage.getItem(SESSION_TOKEN_KEY) || "";
-  if (token === CONNECTED_SESSION || token === "session") {
-    sessionStorage.removeItem(SESSION_TOKEN_KEY);
-    return "";
-  }
-  return token;
+function statePath(workspaceId, suffix = "") {
+  const base = `/state${suffix}`;
+  if (!workspaceId || workspaceId === DEFAULT_WORKSPACE_ID) return base;
+  return `${base}?userId=${encodeURIComponent(workspaceId)}`;
 }
 
-function writeAuthToken(token) {
-  if (token) {
-    sessionStorage.setItem(SESSION_TOKEN_KEY, token);
-  }
-}
-
-function revisionKey(workspaceId = DEFAULT_WORKSPACE_ID) {
-  return `${REVISION_KEY_PREFIX}:${workspaceId || DEFAULT_WORKSPACE_ID}`;
-}
-
-function readStoredRevision(workspaceId) {
-  const raw = localStorage.getItem(revisionKey(workspaceId));
-  return raw ? Number(raw) || 0 : 0;
-}
-
-function writeStoredRevision(workspaceId, revision) {
-  if (typeof revision !== "number" || Number.isNaN(revision)) return;
-  localStorage.setItem(revisionKey(workspaceId), String(revision));
-}
-
-function statePath(workspaceId) {
-  if (!workspaceId || workspaceId === DEFAULT_WORKSPACE_ID) return "/state";
-  return `/state?userId=${encodeURIComponent(workspaceId)}`;
-}
-
+// Authentication is carried by the httpOnly session cookie only.
 export async function request(path, options = {}) {
-  const authToken = getAuthToken();
   const response = await fetch(`${getApiBase()}${path}`, {
     ...options,
     credentials: "include",
     headers: {
       "Content-Type": "application/json",
-      ...(authToken ? { Authorization: `Bearer ${authToken}` } : {}),
       ...(options.headers || {})
     }
   });
@@ -77,22 +43,11 @@ export async function request(path, options = {}) {
   return payload;
 }
 
-function createEmptyRemoteState() {
-  return {
-    schemaVersion: 4,
-    _lastModified: 0,
-    categories: [],
-    tasks: [],
-    archivedTasks: []
-  };
-}
-
 export async function login(username, password) {
   const json = await request("/auth/login", {
     method: "POST",
     body: JSON.stringify({ username, password })
   });
-  writeAuthToken(json.sessionToken);
   return json.user;
 }
 
@@ -102,8 +57,14 @@ export async function logout() {
 
 export async function getCurrentUser() {
   const json = await request("/auth/me");
-  writeAuthToken(json.sessionToken);
   return json.user;
+}
+
+export async function changePassword(currentPassword, newPassword) {
+  await request("/auth/password", {
+    method: "POST",
+    body: JSON.stringify({ currentPassword, newPassword })
+  });
 }
 
 export async function listAdminUsers() {
@@ -184,76 +145,62 @@ export async function completeMentionPlan(userId, taskId, day, index) {
   return json.completedCount || 0;
 }
 
-export async function gistCreate(_token, data) {
-  const workspaceId = DEFAULT_WORKSPACE_ID;
-  const json = await request(statePath(workspaceId), {
-    method: "PUT",
-    body: JSON.stringify({
-      state: data,
-      baseRevision: readStoredRevision(workspaceId)
-    })
-  });
+// ---- workspace state (revision based optimistic concurrency) ----
 
-  writeStoredRevision(workspaceId, json.revision || 0);
-  return workspaceId;
+export async function loadWorkspaceState(workspaceId) {
+  const json = await request(statePath(workspaceId));
+  return {
+    state: json?.state || null,
+    revision: Number(json?.revision || 0),
+    updatedAt: json?.updatedAt || null
+  };
 }
 
-export async function gistUpdate(_token, workspaceId, data) {
-  const targetWorkspaceId = workspaceId || DEFAULT_WORKSPACE_ID;
+export async function loadWorkspaceMeta(workspaceId) {
+  const json = await request(statePath(workspaceId, "/meta"));
+  return {
+    revision: Number(json?.revision || 0),
+    updatedAt: json?.updatedAt || null
+  };
+}
 
-  async function putState() {
-    return request(statePath(targetWorkspaceId), {
-      method: "PUT",
-      body: JSON.stringify({
-        state: data,
-        baseRevision: readStoredRevision(targetWorkspaceId)
-      })
-    });
-  }
-
-  let json;
+// Throws an error with `error.conflict = { state, revision, updatedAt }` on 409.
+export async function saveWorkspaceState(workspaceId, state, baseRevision) {
   try {
-    json = await putState();
+    const json = await request(statePath(workspaceId), {
+      method: "PUT",
+      body: JSON.stringify({ state, baseRevision })
+    });
+    return {
+      revision: Number(json?.revision || 0),
+      lastModified: typeof json?.lastModified === "number" ? json.lastModified : Date.now()
+    };
   } catch (error) {
-    if (error?.status !== 409 || typeof error?.payload?.revision !== "number") {
-      throw error;
+    if (error?.status === 409 && typeof error?.payload?.revision === "number") {
+      error.conflict = {
+        state: error.payload.state || null,
+        revision: error.payload.revision,
+        updatedAt: error.payload.updatedAt || null
+      };
     }
-
-    writeStoredRevision(targetWorkspaceId, error.payload.revision);
-    json = await putState();
+    throw error;
   }
-
-  writeStoredRevision(targetWorkspaceId, json.revision || 0);
-  return true;
 }
 
-export async function gistLoad(_token, workspaceId) {
-  const targetWorkspaceId = workspaceId || DEFAULT_WORKSPACE_ID;
-  const json = await request(statePath(targetWorkspaceId));
-  writeStoredRevision(targetWorkspaceId, json?.revision || 0);
-  return json?.state || createEmptyRemoteState();
-}
-
-export function getSessionToken() {
-  return getAuthToken();
-}
-
-export function setSessionToken(token) {
-  writeAuthToken(token || CONNECTED_SESSION);
-}
-
-export function clearSessionToken() {
-  sessionStorage.removeItem(SESSION_TOKEN_KEY);
-}
-
-export function getSavedGistId() {
-  return localStorage.getItem(GIST_ID_KEY) || "";
-}
-
-export function setSavedGistId(gistId) {
-  localStorage.setItem(GIST_ID_KEY, gistId || DEFAULT_WORKSPACE_ID);
-}
-
-export function clearSavedGistId() {
-  localStorage.removeItem(GIST_ID_KEY);
+// Best-effort save while the page is being closed. Browsers cap keepalive bodies at ~64KB.
+export function saveWorkspaceStateOnExit(workspaceId, state, baseRevision) {
+  try {
+    const body = JSON.stringify({ state, baseRevision });
+    if (body.length > 60000) return false;
+    fetch(`${getApiBase()}${statePath(workspaceId)}`, {
+      method: "PUT",
+      body,
+      keepalive: true,
+      credentials: "include",
+      headers: { "Content-Type": "application/json" }
+    }).catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
 }

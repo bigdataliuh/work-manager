@@ -1,5 +1,8 @@
 export const STORAGE_KEY = "work-mgr-v3";
 export const BACKUP_KEY = "work-mgr-local-backup";
+const CACHE_PREFIX = "work-mgr-cache:v1";
+const BACKUP_PREFIX = "work-mgr-backup:v1";
+const LEGACY_KEY_PREFIXES = ["work-mgr-server-revision", "work-mgr-server-workspace"];
 
 export const CATEGORIES = ["日常任务", "紧急任务", "临时事项", "行政商务流程"];
 export const STATUS_OPTIONS = ["进行中", "待启动", "已完成", "已搁置"];
@@ -149,7 +152,11 @@ function normalizeDeadlineFields(raw = {}) {
   };
 }
 
-function normalizePlanItem(item) {
+export function createEmptyPlanItem() {
+  return { title: "", content: "", done: false, status: "pending" };
+}
+
+export function normalizePlanItem(item) {
   if (!item) return null;
   if (typeof item === "string") {
     const content = item.trim();
@@ -168,11 +175,16 @@ function normalizePlanItem(item) {
     status
   };
 
-  if (typeof item.handledAt === "string") normalized.handledAt = item.handledAt;
-  if (typeof item.handledReason === "string") normalized.handledReason = item.handledReason;
-  if (typeof item.deferredFrom === "string") normalized.deferredFrom = item.deferredFrom;
+  if (typeof item.handledAt === "string" && item.handledAt) normalized.handledAt = item.handledAt;
+  if (typeof item.handledReason === "string" && item.handledReason) normalized.handledReason = item.handledReason;
+  if (typeof item.deferredFrom === "string" && item.deferredFrom) normalized.deferredFrom = item.deferredFrom;
 
   return normalized;
+}
+
+export function normalizePlanItems(items = []) {
+  const list = Array.isArray(items) ? items : [items];
+  return list.map(normalizePlanItem).filter(Boolean);
 }
 
 function normalizeDailyActions(dailyActions = {}) {
@@ -249,27 +261,105 @@ export function normalizeData(input) {
 }
 
 export function loadData() {
+  return defaultData();
+}
+
+// ---- per-user, per-workspace local cache ----
+
+function cacheKey(userId, workspaceId) {
+  return `${CACHE_PREFIX}:${userId}:${workspaceId}`;
+}
+
+export function loadWorkspaceCache(userId, workspaceId) {
+  if (!userId || !workspaceId) return null;
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    return raw ? normalizeData(JSON.parse(raw)) : defaultData();
+    const raw = localStorage.getItem(cacheKey(userId, workspaceId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.data) return null;
+    return {
+      data: normalizeData(parsed.data),
+      baseRevision: Number(parsed.baseRevision || 0),
+      dirty: Boolean(parsed.dirty)
+    };
   } catch (error) {
     console.error(error);
-    return defaultData();
+    return null;
   }
 }
 
-export function saveData(data) {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizeData(data)));
-  } catch (error) {
-    console.error(error);
-  }
-}
-
-export function saveBackup(data, reason = "手动备份") {
+export function saveWorkspaceCache(userId, workspaceId, record) {
+  if (!userId || !workspaceId) return;
   try {
     localStorage.setItem(
-      BACKUP_KEY,
+      cacheKey(userId, workspaceId),
+      JSON.stringify({ data: record.data, baseRevision: record.baseRevision, dirty: record.dirty, savedAt: Date.now() })
+    );
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+// Remove cached workspaces of a user (e.g. on logout). Unsynced (dirty) caches are kept
+// so the edits can still be pushed on the next login.
+export function clearUserCaches(userId, { keepDirty = true } = {}) {
+  try {
+    const prefix = `${CACHE_PREFIX}:${userId}:`;
+    const keys = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key?.startsWith(prefix)) keys.push(key);
+    }
+    keys.forEach((key) => {
+      if (keepDirty) {
+        try {
+          if (JSON.parse(localStorage.getItem(key) || "{}").dirty) return;
+        } catch {
+          // fall through and remove unreadable entries
+        }
+      }
+      localStorage.removeItem(key);
+    });
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+// Old builds stored data under global keys shared by every account on the browser.
+export function purgeLegacyStorage() {
+  try {
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(BACKUP_KEY);
+    const keys = [];
+    for (let index = 0; index < localStorage.length; index += 1) {
+      const key = localStorage.key(index);
+      if (key && LEGACY_KEY_PREFIXES.some((prefix) => key.startsWith(prefix))) keys.push(key);
+    }
+    keys.forEach((key) => localStorage.removeItem(key));
+    sessionStorage.removeItem("work-mgr-server-sync-session");
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+// Compare user-visible content, ignoring timestamps.
+export function sameContent(left, right) {
+  const pick = (value) => {
+    const normalized = normalizeData(value);
+    return JSON.stringify([normalized.categories, normalized.tasks, normalized.archivedTasks]);
+  };
+  try {
+    return pick(left) === pick(right);
+  } catch {
+    return false;
+  }
+}
+
+export function saveBackup(userId, data, reason = "手动备份") {
+  if (!userId) return;
+  try {
+    localStorage.setItem(
+      `${BACKUP_PREFIX}:${userId}`,
       JSON.stringify({
         savedAt: Date.now(),
         reason,
@@ -281,9 +371,10 @@ export function saveBackup(data, reason = "手动备份") {
   }
 }
 
-export function loadBackup() {
+export function loadBackup(userId) {
+  if (!userId) return null;
   try {
-    const raw = localStorage.getItem(BACKUP_KEY);
+    const raw = localStorage.getItem(`${BACKUP_PREFIX}:${userId}`);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed?.data) return null;
@@ -298,18 +389,29 @@ export function loadBackup() {
   }
 }
 
+// State is normalized on load and per-mutation; updating the timestamp should not re-scan every task.
 export function updateTimestamp(data) {
   return {
-    ...normalizeData(data),
+    ...data,
     _lastModified: Date.now()
   };
+}
+
+function isNormalizedPlanArray(value) {
+  return (
+    Array.isArray(value) &&
+    value.every((item) => item && typeof item === "object" && typeof item.status === "string" && typeof item.done === "boolean")
+  );
 }
 
 export function getCellItems(task, day, { includeCanceled = false } = {}) {
   const raw = task.dailyActions?.[day];
   if (!raw) return null;
-  const normalized = (Array.isArray(raw) ? raw.map(normalizePlanItem) : [normalizePlanItem(raw)])
-    .filter(Boolean)
-    .filter((item) => includeCanceled || item.status !== "canceled");
-  return normalized.length ? normalized : null;
+  const normalized = isNormalizedPlanArray(raw) ? raw : normalizePlanItems(raw);
+  if (!normalized.length) return null;
+  if (includeCanceled) return normalized;
+  const visible = normalized.some((item) => item.status === "canceled")
+    ? normalized.filter((item) => item.status !== "canceled")
+    : normalized;
+  return visible.length ? visible : null;
 }

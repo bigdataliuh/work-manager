@@ -1352,7 +1352,7 @@ textarea {
   padding: 7px 12px;
   border: 1.5px solid #eee;
   border-radius: 20px;
-  font-size: 13px;
+  font-size: 16px;
   outline: none;
   background: #fafafa;
   box-sizing: border-box;
@@ -1419,6 +1419,8 @@ textarea {
   flex: 1;
   min-width: 40px;
   border: 1.5px solid transparent;
+  background: transparent;
+  font-family: inherit;
   transition: all 0.15s;
 }
 
@@ -1790,4 +1792,43 @@ textarea {
     min-width: 0;
     max-width: none;
   }
+}
+
+.plan-check-btn {
+  position: relative;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 4px;
+  border: 1.5px solid #ccc;
+  background: transparent;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+  font-size: 10px;
+  line-height: 1;
+  font-weight: 700;
+}
+
+.plan-check-btn::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
+}
+
+.workspace-select:focus-visible,
+.search-input:focus-visible,
+.archive-search-input:focus-visible,
+.mobile-search input:focus-visible,
+.field-input:focus-visible,
+.field-select:focus-visible,
+.field-textarea:focus-visible,
+.daily-cell:focus-visible,
+.task-info:focus-visible,
+button:focus-visible {
+  outline: 2px solid #2563eb;
+  outline-offset: 2px;
 }
