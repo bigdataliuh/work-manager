@@ -6,8 +6,15 @@ import { getDbPool } from "./db.js";
 export const SESSION_COOKIE = "work_manager_session";
 
 const scryptAsync = promisify(crypto.scrypt);
-const SESSION_TTL_DAYS = Number(process.env.SESSION_TTL_DAYS || 14);
+const SESSION_TTL_DAYS = (() => {
+  const days = Number(process.env.SESSION_TTL_DAYS || 14);
+  return Number.isFinite(days) && days > 0 && days <= 365 ? Math.floor(days) : 14;
+})();
+const SESSION_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
 const SUPER_ADMIN_USERNAME = normalizeUsername(process.env.ADMIN_USERNAME || "admin");
+// OWASP scrypt profile: N=2^15, r=8, p=3 (~32 MiB per hash).
+const SCRYPT_PARAMS = { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
+const PASSWORD_MAX_LENGTH = 128;
 
 function normalizeAdminLevel(value) {
   const level = Number(value);
@@ -60,6 +67,11 @@ function validatePassword(password) {
       code: "INVALID_PASSWORD"
     });
   }
+  if (password.length > PASSWORD_MAX_LENGTH) {
+    throw Object.assign(new Error(`Password must be at most ${PASSWORD_MAX_LENGTH} characters.`), {
+      code: "INVALID_PASSWORD"
+    });
+  }
 }
 
 function canViewAdminTargetByLevel(actor, target) {
@@ -101,20 +113,46 @@ export function presentUserForActor(actor, user) {
   return visibleUser;
 }
 
-async function hashPassword(password) {
+export async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
-  const derived = await scryptAsync(password, salt, 64);
-  return `scrypt$${salt}$${derived.toString("hex")}`;
+  const { N, r, p } = SCRYPT_PARAMS;
+  const derived = await scryptAsync(password, salt, 64, SCRYPT_PARAMS);
+  return `scrypt2$${N}$${r}$${p}$${salt}$${derived.toString("hex")}`;
 }
 
-async function verifyPassword(password, passwordHash) {
-  const [scheme, salt, expectedHex] = String(passwordHash || "").split("$");
-  if (scheme !== "scrypt" || !salt || !expectedHex) return false;
+function parsePasswordHash(passwordHash) {
+  const parts = String(passwordHash || "").split("$");
+  if (parts[0] === "scrypt" && parts.length === 3) {
+    // legacy format: Node defaults (N=16384, r=8, p=1)
+    return { params: { N: 16384, r: 8, p: 1 }, salt: parts[1], expectedHex: parts[2], legacy: true };
+  }
+  if (parts[0] === "scrypt2" && parts.length === 6) {
+    const [N, r, p] = parts.slice(1, 4).map(Number);
+    if (![N, r, p].every(Number.isInteger)) return null;
+    return { params: { N, r, p }, salt: parts[4], expectedHex: parts[5], legacy: false };
+  }
+  return null;
+}
 
-  const actual = await scryptAsync(password, salt, 64);
-  const expected = Buffer.from(expectedHex, "hex");
+function needsRehash(parsed) {
+  return parsed.legacy || parsed.params.N !== SCRYPT_PARAMS.N || parsed.params.r !== SCRYPT_PARAMS.r || parsed.params.p !== SCRYPT_PARAMS.p;
+}
+
+export async function verifyPassword(password, passwordHash) {
+  const parsed = parsePasswordHash(passwordHash);
+  if (!parsed || !parsed.salt || !parsed.expectedHex) return false;
+
+  const actual = await scryptAsync(password, parsed.salt, 64, { ...parsed.params, maxmem: SCRYPT_PARAMS.maxmem });
+  const expected = Buffer.from(parsed.expectedHex, "hex");
   if (actual.length !== expected.length) return false;
   return crypto.timingSafeEqual(actual, expected);
+}
+
+// Used when the username does not exist, so response time does not reveal valid usernames.
+let dummyPasswordHash = null;
+async function getDummyPasswordHash() {
+  if (!dummyPasswordHash) dummyPasswordHash = await hashPassword(crypto.randomBytes(16).toString("hex"));
+  return dummyPasswordHash;
 }
 
 function hashSessionToken(token) {
@@ -136,6 +174,11 @@ export function getSessionCookieOptions() {
     path: "/",
     maxAge
   };
+}
+
+export function getClearSessionCookieOptions() {
+  const { maxAge: _maxAge, ...options } = getSessionCookieOptions();
+  return options;
 }
 
 export async function ensureAuthSchema() {
@@ -242,16 +285,24 @@ export async function getFirstAdminUser() {
 }
 
 export async function authenticateUser(usernameInput, password) {
-  if (typeof password !== "string") return null;
+  if (typeof password !== "string" || password.length > PASSWORD_MAX_LENGTH) return null;
 
   const username = normalizeUsername(usernameInput);
   const pool = getDbPool();
   const [rows] = await pool.query("SELECT * FROM users WHERE username = ? LIMIT 1", [username]);
   const row = rows[0];
 
-  if (!row || !row.is_active) return null;
+  if (!row || !row.is_active) {
+    await verifyPassword(password, await getDummyPasswordHash());
+    return null;
+  }
   const passwordOk = await verifyPassword(password, row.password_hash);
   if (!passwordOk) return null;
+
+  const parsed = parsePasswordHash(row.password_hash);
+  if (parsed && needsRehash(parsed)) {
+    await pool.query("UPDATE users SET password_hash = ? WHERE id = ?", [await hashPassword(password), row.id]);
+  }
 
   await pool.query("UPDATE users SET last_login_at = CURRENT_TIMESTAMP WHERE id = ?", [row.id]);
   return publicUser({ ...row, last_login_at: new Date() });
@@ -263,10 +314,13 @@ export async function createSession(userId) {
   const expiresAt = sessionExpiresAt();
   const pool = getDbPool();
 
+  // Compute expiry in SQL so Node and MySQL time zones cannot disagree.
   await pool.query(
-    "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (?, ?, ?)",
-    [userId, tokenHash, expiresAt]
+    "INSERT INTO sessions (user_id, token_hash, expires_at) VALUES (?, ?, DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? DAY))",
+    [userId, tokenHash, SESSION_TTL_DAYS]
   );
+  // Opportunistic cleanup of expired sessions.
+  await pool.query("DELETE FROM sessions WHERE expires_at < CURRENT_TIMESTAMP");
 
   return { token, expiresAt };
 }
@@ -281,7 +335,7 @@ export async function getUserBySessionToken(token) {
   if (!token) return null;
   const pool = getDbPool();
   const [rows] = await pool.query(
-    `SELECT users.*
+    `SELECT users.*, sessions.last_seen_at AS session_last_seen_at
        FROM sessions
        JOIN users ON users.id = sessions.user_id
       WHERE sessions.token_hash = ?
@@ -292,7 +346,10 @@ export async function getUserBySessionToken(token) {
   );
 
   if (!rows.length) return null;
-  await pool.query("UPDATE sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE token_hash = ?", [hashSessionToken(token)]);
+  const lastSeen = rows[0].session_last_seen_at ? new Date(rows[0].session_last_seen_at).getTime() : 0;
+  if (!lastSeen || Date.now() - lastSeen > SESSION_TOUCH_INTERVAL_MS) {
+    await pool.query("UPDATE sessions SET last_seen_at = CURRENT_TIMESTAMP WHERE token_hash = ?", [hashSessionToken(token)]);
+  }
   return publicUser(rows[0]);
 }
 
@@ -326,9 +383,10 @@ export async function listVisibleUsers(actor) {
 export async function listActiveUsers() {
   const pool = getDbPool();
   const [rows] = await pool.query(
-    "SELECT * FROM users WHERE is_active = 1 ORDER BY display_name ASC, username ASC"
+    "SELECT id, username, display_name FROM users WHERE is_active = 1 ORDER BY display_name ASC, username ASC"
   );
-  return rows.map(publicUser);
+  // Minimal projection: used for @mentions by every signed-in user.
+  return rows.map((row) => ({ id: Number(row.id), username: row.username, displayName: row.display_name }));
 }
 
 export async function getUserById(userId) {
@@ -369,18 +427,26 @@ export async function updateUser(userId, { displayName, role, adminLevel, isActi
   }
 
   const nextDisplayName = displayName === undefined ? target.displayName : normalizeDisplayName(displayName, target.username);
-  const nextRole = role === "admin" ? "admin" : "user";
+  const nextRole = role === undefined ? target.role : (role === "admin" ? "admin" : "user");
   const nextAdminLevel = nextRole === "admin" ? normalizeAdminLevel(adminLevel === undefined ? target.adminLevel : adminLevel) : 3;
   const nextActive = isActive === undefined ? target.isActive : Boolean(isActive);
-  const pool = getDbPool();
+  const connection = await getDbPool().getConnection();
 
-  await pool.query(
-    "UPDATE users SET display_name = ?, role = ?, admin_level = ?, is_active = ? WHERE id = ?",
-    [nextDisplayName, nextRole, nextAdminLevel, nextActive ? 1 : 0, userId]
-  );
-
-  if (!nextActive) {
-    await pool.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
+  try {
+    await connection.beginTransaction();
+    await connection.query(
+      "UPDATE users SET display_name = ?, role = ?, admin_level = ?, is_active = ? WHERE id = ?",
+      [nextDisplayName, nextRole, nextAdminLevel, nextActive ? 1 : 0, userId]
+    );
+    if (!nextActive) {
+      await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
+    }
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
   }
 
   return getUserById(userId);
@@ -397,6 +463,31 @@ export async function deleteUser(userId) {
   return target;
 }
 
+export async function changeOwnPassword(userId, currentPassword, newPassword, keepSessionToken) {
+  validatePassword(newPassword);
+  const pool = getDbPool();
+  const [rows] = await pool.query("SELECT password_hash FROM users WHERE id = ? AND is_active = 1 LIMIT 1", [userId]);
+  if (!rows.length) throw Object.assign(new Error("User not found."), { code: "USER_NOT_FOUND" });
+  if (typeof currentPassword !== "string" || !(await verifyPassword(currentPassword, rows[0].password_hash))) {
+    throw Object.assign(new Error("Current password is incorrect."), { code: "INVALID_CURRENT_PASSWORD" });
+  }
+
+  const passwordHash = await hashPassword(newPassword);
+  const connection = await pool.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query("UPDATE users SET password_hash = ? WHERE id = ?", [passwordHash, userId]);
+    // Sign out every other device.
+    await connection.query("DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?", [userId, hashSessionToken(keepSessionToken || "")]);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
 export async function resetUserPassword(userId, password) {
   validatePassword(password);
 
@@ -406,8 +497,17 @@ export async function resetUserPassword(userId, password) {
   }
 
   const passwordHash = await hashPassword(password);
-  const pool = getDbPool();
-  await pool.query("UPDATE users SET password_hash = ? WHERE id = ?", [passwordHash, userId]);
-  await pool.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
+  const connection = await getDbPool().getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.query("UPDATE users SET password_hash = ? WHERE id = ?", [passwordHash, userId]);
+    await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback();
+    throw error;
+  } finally {
+    connection.release();
+  }
   return getUserById(userId);
 }

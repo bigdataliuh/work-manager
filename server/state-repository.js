@@ -75,6 +75,19 @@ export async function ensureSchema() {
   `);
 
   await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_state_history (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      user_id INT UNSIGNED NOT NULL,
+      revision BIGINT UNSIGNED NOT NULL,
+      data_json LONGTEXT NOT NULL,
+      actor_user_id INT UNSIGNED NULL,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_state_history_user_revision (user_id, revision),
+      CONSTRAINT fk_state_history_user_id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+  `);
+
+  await pool.query(`
     CREATE TABLE IF NOT EXISTS app_state (
       id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
       data_json LONGTEXT NOT NULL,
@@ -108,6 +121,63 @@ export async function migrateLegacyStateToAdmin() {
   );
 }
 
+function parseStoredState(raw, userId) {
+  try {
+    return normalizeStateShape(JSON.parse(raw));
+  } catch (error) {
+    console.error(`[state] corrupted data_json for user ${userId}`, error);
+    throw Object.assign(new Error("Stored workspace data is corrupted."), { code: "STATE_CORRUPTED" });
+  }
+}
+
+const MAX_TASKS = 5000;
+const MAX_ID_LENGTH = 64;
+const MAX_TEXT_LENGTH = 5000;
+const STATE_HISTORY_KEEP = 50;
+
+function invalidState(message) {
+  return Object.assign(new Error(message), { code: "INVALID_STATE" });
+}
+
+// Structural validation only: reject payloads that would break every client,
+// without being so strict that existing saved data stops syncing.
+export function validateStatePayload(state) {
+  if (!state || typeof state !== "object" || Array.isArray(state)) {
+    throw invalidState("state must be an object.");
+  }
+  for (const listName of ["tasks", "archivedTasks"]) {
+    const list = state[listName];
+    if (list === undefined) continue;
+    if (!Array.isArray(list)) throw invalidState(`${listName} must be an array.`);
+    if (list.length > MAX_TASKS) throw invalidState(`${listName} exceeds ${MAX_TASKS} items.`);
+    for (const task of list) {
+      if (!task || typeof task !== "object" || Array.isArray(task)) throw invalidState(`${listName} contains a non-object item.`);
+      if (typeof task.id !== "string" || !task.id || task.id.length > MAX_ID_LENGTH) throw invalidState(`${listName} contains an invalid id.`);
+      if (task.name !== undefined && (typeof task.name !== "string" || task.name.length > MAX_TEXT_LENGTH)) {
+        throw invalidState(`${listName} contains an invalid name.`);
+      }
+      if (task.dailyActions !== undefined && (typeof task.dailyActions !== "object" || task.dailyActions === null || Array.isArray(task.dailyActions))) {
+        throw invalidState(`${listName} contains invalid dailyActions.`);
+      }
+    }
+  }
+  if (state.categories !== undefined) {
+    if (!Array.isArray(state.categories) || state.categories.length > 200 || state.categories.some((item) => typeof item !== "string" || item.length > 100)) {
+      throw invalidState("categories must be an array of short strings.");
+    }
+  }
+}
+
+export async function getStateMeta(userId) {
+  const pool = getDbPool();
+  const [rows] = await pool.query("SELECT revision, updated_at FROM user_states WHERE user_id = ? LIMIT 1", [userId]);
+  if (!rows.length) return { revision: 0, updatedAt: null };
+  return {
+    revision: Number(rows[0].revision || 0),
+    updatedAt: rows[0].updated_at ? new Date(rows[0].updated_at).toISOString() : null
+  };
+}
+
 export async function getStateRecord(userId) {
   const pool = getDbPool();
   const [rows] = await pool.query(
@@ -125,7 +195,7 @@ export async function getStateRecord(userId) {
 
   const row = rows[0];
   return {
-    state: normalizeStateShape(JSON.parse(row.data_json)),
+    state: parseStoredState(row.data_json, userId),
     revision: Number(row.revision || 0),
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null
   };
@@ -133,6 +203,14 @@ export async function getStateRecord(userId) {
 
 export async function saveStateRecord(userId, state, baseRevision, { actorUserId = userId } = {}) {
   const pool = getDbPool();
+
+  // Make sure the row exists before locking it, so concurrent first saves
+  // serialize on the row lock instead of deadlocking on a gap lock.
+  await pool.query(
+    "INSERT IGNORE INTO user_states (user_id, data_json, revision) VALUES (?, '{}', 0)",
+    [userId]
+  );
+
   const connection = await pool.getConnection();
 
   try {
@@ -143,42 +221,9 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
       [userId]
     );
 
-    const normalizedState = normalizeStateShape(state);
-    const previousState = rows.length ? normalizeStateShape(JSON.parse(rows[0].data_json)) : normalizeStateShape(null);
-
-    if (!rows.length) {
-      if (baseRevision && Number(baseRevision) !== 0) {
-        throw Object.assign(new Error("Revision conflict"), {
-          code: "REVISION_CONFLICT",
-          latest: {
-            state: normalizeStateShape(null),
-            revision: 0,
-            updatedAt: null
-          }
-        });
-      }
-
-      await connection.query(
-        "INSERT INTO user_states (user_id, data_json, revision) VALUES (?, ?, 1)",
-        [userId, JSON.stringify(normalizedState)]
-      );
-      await createMentionNotifications(connection, {
-        actorUserId,
-        workspaceUserId: userId,
-        beforeState: previousState,
-        afterState: normalizedState
-      });
-
-      await connection.commit();
-      return {
-        state: normalizedState,
-        revision: 1,
-        updatedAt: new Date().toISOString()
-      };
-    }
-
     const currentRow = rows[0];
-    const currentRevision = Number(currentRow.revision || 0);
+    const currentRevision = Number(currentRow?.revision || 0);
+    const previousState = currentRow ? parseStoredState(currentRow.data_json, userId) : normalizeStateShape(null);
 
     if (Number(baseRevision || 0) !== currentRevision) {
       throw Object.assign(new Error("Revision conflict"), {
@@ -186,12 +231,28 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
         latest: {
           state: previousState,
           revision: currentRevision,
-          updatedAt: currentRow.updated_at ? new Date(currentRow.updated_at).toISOString() : null
+          updatedAt: currentRow?.updated_at ? new Date(currentRow.updated_at).toISOString() : null
         }
       });
     }
 
+    // The server owns the modification time; client clocks are not trusted.
+    const normalizedState = { ...normalizeStateShape(state), _lastModified: Date.now() };
     const nextRevision = currentRevision + 1;
+
+    if (currentRevision > 0) {
+      await connection.query(
+        "INSERT INTO user_state_history (user_id, revision, data_json, actor_user_id) VALUES (?, ?, ?, ?)",
+        [userId, currentRevision, currentRow.data_json, actorUserId]
+      );
+      if (currentRevision > STATE_HISTORY_KEEP) {
+        await connection.query(
+          "DELETE FROM user_state_history WHERE user_id = ? AND revision <= ?",
+          [userId, currentRevision - STATE_HISTORY_KEEP]
+        );
+      }
+    }
+
     await connection.query(
       "UPDATE user_states SET data_json = ?, revision = ? WHERE user_id = ?",
       [JSON.stringify(normalizedState), nextRevision, userId]
@@ -205,8 +266,8 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
 
     await connection.commit();
     return {
-      state: normalizedState,
       revision: nextRevision,
+      lastModified: normalizedState._lastModified,
       updatedAt: new Date().toISOString()
     };
   } catch (error) {

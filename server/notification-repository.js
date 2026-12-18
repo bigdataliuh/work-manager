@@ -114,34 +114,45 @@ function normalizePlanMap(task = {}) {
   return map;
 }
 
-async function insertNotification(connection, notification) {
-  await connection.query(
-    `INSERT IGNORE INTO notifications
-      (recipient_user_id, actor_user_id, workspace_user_id, source_type, source_key, source_title, source_content, source_meta)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
+function clip(value, max) {
+  const text = String(value ?? "");
+  return text.length > max ? text.slice(0, max) : text;
+}
+
+async function insertNotifications(connection, notifications) {
+  if (!notifications.length) return;
+  const rows = notifications
+    .filter((notification) => notification.sourceKey.length <= 160)
+    .map((notification) => [
       notification.recipientUserId,
       notification.actorUserId,
       notification.workspaceUserId,
       notification.sourceType,
       notification.sourceKey,
-      notification.sourceTitle,
-      notification.sourceContent,
-      notification.sourceMeta
-    ]
+      clip(notification.sourceTitle, 255),
+      clip(notification.sourceContent, 10000),
+      clip(notification.sourceMeta, 255)
+    ]);
+  if (!rows.length) return;
+  await connection.query(
+    `INSERT INTO notifications
+      (recipient_user_id, actor_user_id, workspace_user_id, source_type, source_key, source_title, source_content, source_meta)
+     VALUES ?
+     ON DUPLICATE KEY UPDATE id = id`,
+    [rows]
   );
 }
 
-async function notifyMentionedUsers(connection, users, notification) {
+function collectMentionNotifications(target, users, notification) {
   for (const user of users.values()) {
     const recipientUserId = Number(user.id);
     if (recipientUserId === notification.actorUserId) continue;
-
-    await insertNotification(connection, {
-      ...notification,
-      recipientUserId
-    });
+    target.push({ ...notification, recipientUserId });
   }
+}
+
+function escapeLike(value) {
+  return String(value).replace(/[\\%_]/g, (char) => `\\${char}`);
 }
 
 export async function ensureNotificationSchema() {
@@ -195,7 +206,7 @@ export async function ensureNotificationSchema() {
        FROM INFORMATION_SCHEMA.STATISTICS
       WHERE TABLE_SCHEMA = DATABASE()
         AND TABLE_NAME = 'notifications'
-        AND INDEX_NAME IN ('idx_notifications_source_key', 'idx_notifications_completed_at')`
+        AND INDEX_NAME IN ('idx_notifications_source_key', 'idx_notifications_completed_at', 'idx_notifications_workspace_source')`
   );
   const existingIndexes = new Set(indexes.map((index) => index.INDEX_NAME));
 
@@ -205,6 +216,10 @@ export async function ensureNotificationSchema() {
 
   if (!existingIndexes.has("idx_notifications_completed_at")) {
     await pool.query("CREATE INDEX idx_notifications_completed_at ON notifications (completed_at)");
+  }
+
+  if (!existingIndexes.has("idx_notifications_workspace_source")) {
+    await pool.query("CREATE INDEX idx_notifications_workspace_source ON notifications (workspace_user_id, source_type, source_key)");
   }
 }
 
@@ -217,6 +232,7 @@ export async function createMentionNotifications(connection, { actorUserId, work
   const mentionMap = buildUserMentionMap(users);
   const beforeTasks = normalizeTaskMap(beforeState);
   const afterTasks = normalizeTaskMap(afterState);
+  const pending = [];
 
   for (const [taskId, task] of afterTasks.entries()) {
     const currentTaskText = taskText(task);
@@ -225,7 +241,7 @@ export async function createMentionNotifications(connection, { actorUserId, work
 
     if (currentTaskSignature !== taskSignature(previousTask)) {
       const mentionedUsers = resolveMentionedUsers(currentTaskText, mentionMap);
-      await notifyMentionedUsers(connection, mentionedUsers, {
+      collectMentionNotifications(pending, mentionedUsers, {
         actorUserId,
         workspaceUserId,
         sourceType: "task",
@@ -248,7 +264,7 @@ export async function createMentionNotifications(connection, { actorUserId, work
       if (currentPlanSignature === planSignature(previousPlan?.item)) continue;
 
       const mentionedUsers = resolveMentionedUsers(currentPlanText, mentionMap);
-      await notifyMentionedUsers(connection, mentionedUsers, {
+      collectMentionNotifications(pending, mentionedUsers, {
         actorUserId,
         workspaceUserId,
         sourceType: "plan",
@@ -259,6 +275,8 @@ export async function createMentionNotifications(connection, { actorUserId, work
       });
     }
   }
+
+  await insertNotifications(connection, pending);
 }
 
 export async function listNotifications(userId, { limit = 50 } = {}) {
@@ -333,8 +351,8 @@ export async function completeNotificationSourceByTask({ actorUserId, workspaceU
             completed_by_user_id = COALESCE(completed_by_user_id, ?)
       WHERE workspace_user_id = ?
         AND source_type = 'task'
-        AND source_key LIKE CONCAT(?, '%')`,
-    [actorUserId, safeWorkspaceUserId, sourcePrefix]
+        AND source_key LIKE ?`,
+    [actorUserId, safeWorkspaceUserId, `${escapeLike(sourcePrefix)}%`]
   );
 
   return Number(result.affectedRows || 0);
@@ -364,8 +382,8 @@ export async function completeNotificationSourceByPlan({ actorUserId, workspaceU
             completed_by_user_id = COALESCE(completed_by_user_id, ?)
       WHERE workspace_user_id = ?
         AND source_type = 'plan'
-        AND source_key LIKE CONCAT(?, '%')`,
-    [actorUserId, safeWorkspaceUserId, sourcePrefix]
+        AND source_key LIKE ?`,
+    [actorUserId, safeWorkspaceUserId, `${escapeLike(sourcePrefix)}%`]
   );
 
   return Number(result.affectedRows || 0);
@@ -373,9 +391,11 @@ export async function completeNotificationSourceByPlan({ actorUserId, workspaceU
 
 export async function markNotificationsRead(userId, ids = []) {
   const pool = getDbPool();
-  const safeIds = Array.isArray(ids)
-    ? ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)
-    : [];
+  const requestedIds = Array.isArray(ids) ? ids : [];
+  const safeIds = requestedIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0);
+
+  // Ids were provided but none are valid: do nothing rather than marking everything read.
+  if (requestedIds.length && !safeIds.length) return;
 
   if (!safeIds.length) {
     await pool.query(

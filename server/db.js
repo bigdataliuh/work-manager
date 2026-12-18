@@ -12,7 +12,11 @@ export function getDbPool() {
       database: process.env.DB_NAME || "work_manager",
       waitForConnections: true,
       connectionLimit: Number(process.env.DB_CONNECTION_LIMIT || 10),
-      namedPlaceholders: true,
+      connectTimeout: 10000,
+      enableKeepAlive: true,
+      keepAliveInitialDelay: 10000,
+      maxIdle: 5,
+      idleTimeout: 60000,
       charset: "utf8mb4"
     });
   }

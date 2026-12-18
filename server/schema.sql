@@ -34,6 +34,17 @@ CREATE TABLE IF NOT EXISTS user_states (
   CONSTRAINT fk_user_states_user_id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS user_state_history (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  user_id INT UNSIGNED NOT NULL,
+  revision BIGINT UNSIGNED NOT NULL,
+  data_json LONGTEXT NOT NULL,
+  actor_user_id INT UNSIGNED NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_state_history_user_revision (user_id, revision),
+  CONSTRAINT fk_state_history_user_id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS notifications (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   recipient_user_id INT UNSIGNED NOT NULL,
@@ -53,6 +64,7 @@ CREATE TABLE IF NOT EXISTS notifications (
   INDEX idx_notifications_recipient_read (recipient_user_id, read_at),
   INDEX idx_notifications_source_key (source_key),
   INDEX idx_notifications_completed_at (completed_at),
+  INDEX idx_notifications_workspace_source (workspace_user_id, source_type, source_key),
   CONSTRAINT fk_notifications_recipient FOREIGN KEY (recipient_user_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT fk_notifications_actor FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE CASCADE,
   CONSTRAINT fk_notifications_workspace FOREIGN KEY (workspace_user_id) REFERENCES users(id) ON DELETE CASCADE
