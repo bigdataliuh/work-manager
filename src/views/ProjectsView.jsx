@@ -1,15 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   createProject,
+  createProjectTask,
   deleteProject,
   getProjectBoard,
+  patchCollabTask,
   setProjectMembers,
   updateProject
 } from "../sync.js";
-import { Checkbox, CustomSelect } from "../components/FormControls.jsx";
+import { CATEGORIES, PRIORITY_OPTIONS } from "../data.js";
+import { Checkbox, CustomDatePicker, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
+import { MentionInput } from "../components/MentionInput.jsx";
+import { MentionPicker } from "../components/MentionPicker.jsx";
 import { Avatar, DeadlineChip, EmptyState, Modal, PriorityBadge, StatusBadge } from "../components/UI.jsx";
-import { getMentionLabel, groupUsersByDepartment, rankMentionCandidates } from "../mentions.js";
+import { appendUserMention, findMentionedUsers, getMentionLabel, groupUsersByDepartment, rankMentionCandidates, removeUserMention } from "../mentions.js";
 
 const PROJECT_COLORS = ["#2563EB", "#0F766E", "#7C3AED", "#D97706", "#DC2626", "#0284C7", "#059669", "#DB2777"];
 
@@ -22,7 +27,10 @@ export function ProjectsView({
   todayKey,
   weekStart,
   weekEnd,
+  boardRefreshKey = 0,
+  categories = CATEGORIES,
   onRefreshProjects,
+  onOwnWorkspaceMutated,
   onOpenCollabTask,
   onOpenOwnTask,
   onGoToProjectReport,
@@ -32,8 +40,22 @@ export function ProjectsView({
   const [selectedId, setSelectedId] = useState(() => projects[0]?.id || null);
   const [board, setBoard] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [boardMode, setBoardMode] = useState("kanban"); // "kanban" | "list"
   const [statusFilter, setStatusFilter] = useState("all"); // all | active | blocked | done
   const [memberFilter, setMemberFilter] = useState("all");
+  const [dragTask, setDragTask] = useState(null);
+  const [dragOverCol, setDragOverCol] = useState(null);
+
+  // Quick-create project task modal
+  const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [newTaskForm, setNewTaskForm] = useState({
+    name: "",
+    category: categories[0] || "日常任务",
+    priority: "高",
+    deadlineDate: "",
+    participants: "",
+    description: ""
+  });
 
   // Create / Edit Project modal
   const [projectModal, setProjectModal] = useState({ open: false, mode: "create", project: null });
@@ -76,7 +98,74 @@ export function ProjectsView({
 
   useEffect(() => {
     refreshBoard();
-  }, [refreshBoard]);
+  }, [refreshBoard, boardRefreshKey]);
+
+  const newTaskMentionedUsers = useMemo(
+    () => findMentionedUsers(newTaskForm.participants, mentionUsers),
+    [newTaskForm.participants, mentionUsers]
+  );
+
+  async function handleCreateProjectTask(event) {
+    event.preventDefault();
+    if (!activeProject || !newTaskForm.name.trim() || saving) return;
+    setSaving(true);
+    try {
+      await createProjectTask(activeProject.id, {
+        name: newTaskForm.name.trim(),
+        category: newTaskForm.category,
+        priority: newTaskForm.priority,
+        status: "进行中",
+        deadlineMode: newTaskForm.deadlineDate ? "date" : "none",
+        deadlineDate: newTaskForm.deadlineDate || "",
+        participants: newTaskForm.participants,
+        description: newTaskForm.description
+      });
+      setNewTaskOpen(false);
+      setNewTaskForm({ name: "", category: categories[0] || "日常任务", priority: "高", deadlineDate: "", participants: "", description: "" });
+      await refreshBoard();
+      onOwnWorkspaceMutated?.();
+      onToast?.("项目任务已创建并同步至看板");
+    } catch (err) {
+      onToast?.(err?.message || "创建项目任务失败", "error");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleKanbanMove(task, targetCol) {
+    if (!task?.workspaceUser?.id || !task?.id) return;
+    let patch = null;
+    if (targetCol === "blocked") {
+      if (task.blocked && task.status !== "已完成") return;
+      patch = { blocked: true, status: task.status === "已完成" ? "进行中" : task.status };
+    } else {
+      if (task.status === targetCol && !task.blocked) return;
+      patch = { status: targetCol, blocked: false };
+    }
+    try {
+      await patchCollabTask(task.workspaceUser.id, task.id, patch, task.version ?? null);
+      await refreshBoard();
+      if (task.workspaceUser.id === currentUser?.id) onOwnWorkspaceMutated?.();
+      onToast?.(targetCol === "blocked" ? `已标记「${task.name}」为阻塞` : `已移至「${targetCol}」`);
+    } catch (err) {
+      if (err?.status === 409) {
+        onToast?.("该任务已被其他成员更新，已刷新最新看板", "warning");
+        await refreshBoard();
+      } else {
+        onToast?.(err?.message || "更新状态失败", "error");
+      }
+    }
+  }
+
+  const kanbanColumns = useMemo(() => {
+    const list = (board?.tasks || []).filter((t) => memberFilter === "all" || String(t.workspaceUser?.id) === memberFilter);
+    return [
+      { key: "待启动", label: "待启动", tone: "neutral", tasks: list.filter((t) => !t.blocked && t.status === "待启动") },
+      { key: "进行中", label: "进行中", tone: "active", tasks: list.filter((t) => !t.blocked && (t.status === "进行中" || t.status === "已搁置")) },
+      { key: "blocked", label: "阻塞预警", tone: "danger", tasks: list.filter((t) => t.blocked && t.status !== "已完成") },
+      { key: "已完成", label: "已完成", tone: "success", tasks: list.filter((t) => t.status === "已完成") }
+    ];
+  }, [board, memberFilter]);
 
   function openCreateModal() {
     setForm({ name: "", code: "", description: "", color: PROJECT_COLORS[projects.length % PROJECT_COLORS.length] });
@@ -281,7 +370,17 @@ export function ProjectsView({
                       </div>
 
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <button type="button" className="btn btn-primary btn-sm" onClick={() => onGoToProjectReport?.(activeProject.id)}>
+                        <button
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          onClick={() => {
+                            setNewTaskForm({ name: "", category: categories[0] || "日常任务", priority: "高", deadlineDate: "", participants: "", description: "" });
+                            setNewTaskOpen(true);
+                          }}
+                        >
+                          <Icon.Plus size={13} /> 新建项目任务
+                        </button>
+                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => onGoToProjectReport?.(activeProject.id)}>
                           <Icon.FileText size={13} /> 生成项目周报
                         </button>
                         {canManageActive ? (
@@ -338,25 +437,54 @@ export function ProjectsView({
                     </div>
                   ) : null}
 
-                  {/* Project Tasks List */}
+                  {/* Project Tasks Board (Kanban + List Co-Edit View) */}
                   <div className="card">
-                    <div className="card-header" style={{ flexWrap: "wrap" }}>
-                      <div className="segmented">
-                        {[
-                          { key: "all", label: "全部" },
-                          { key: "active", label: "推进中" },
-                          { key: "blocked", label: `阻塞 (${board?.stats?.blockedTasks || 0})` },
-                          { key: "done", label: "已完成" }
-                        ].map((tab) => (
+                    <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <div className="segmented" role="tablist" aria-label="项目看板视图">
                           <button
-                            key={tab.key}
                             type="button"
-                            className={`segmented-item ${statusFilter === tab.key ? "active" : ""}`}
-                            onClick={() => setStatusFilter(tab.key)}
+                            role="tab"
+                            aria-selected={boardMode === "kanban"}
+                            className={`segmented-item ${boardMode === "kanban" ? "active" : ""}`}
+                            onClick={() => setBoardMode("kanban")}
                           >
-                            {tab.label}
+                            <Icon.LayoutGrid size={13} /> 协同看板
                           </button>
-                        ))}
+                          <button
+                            type="button"
+                            role="tab"
+                            aria-selected={boardMode === "list"}
+                            className={`segmented-item ${boardMode === "list" ? "active" : ""}`}
+                            onClick={() => setBoardMode("list")}
+                          >
+                            <Icon.List size={13} /> 列表视图
+                          </button>
+                        </div>
+
+                        {boardMode === "list" ? (
+                          <div className="segmented">
+                            {[
+                              { key: "all", label: "全部" },
+                              { key: "active", label: "推进中" },
+                              { key: "blocked", label: `阻塞 (${board?.stats?.blockedTasks || 0})` },
+                              { key: "done", label: "已完成" }
+                            ].map((tab) => (
+                              <button
+                                key={tab.key}
+                                type="button"
+                                className={`segmented-item ${statusFilter === tab.key ? "active" : ""}`}
+                                onClick={() => setStatusFilter(tab.key)}
+                              >
+                                {tab.label}
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                            支持多人拖拽流转状态 · 点击卡片直接共编清单与排期
+                          </span>
+                        )}
                       </div>
 
                       <CustomSelect
@@ -377,11 +505,87 @@ export function ProjectsView({
 
                     {loading && !board ? (
                       <div style={{ padding: 36, textAlign: "center", color: "var(--ink-muted)" }}>正在汇总项目任务…</div>
+                    ) : boardMode === "kanban" ? (
+                      <div className="project-kanban">
+                        {kanbanColumns.map((col) => (
+                          <div
+                            key={col.key}
+                            className={`kanban-col ${dragOverCol === col.key ? "drag-over" : ""}`}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              if (dragOverCol !== col.key) setDragOverCol(col.key);
+                            }}
+                            onDragLeave={() => {
+                              if (dragOverCol === col.key) setDragOverCol(null);
+                            }}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              setDragOverCol(null);
+                              if (dragTask) {
+                                handleKanbanMove(dragTask, col.key);
+                                setDragTask(null);
+                              }
+                            }}
+                          >
+                            <div className={`kanban-col-head tone-${col.tone}`}>
+                              <span>{col.label}</span>
+                              <span className="kanban-col-count tabular">{col.tasks.length}</span>
+                            </div>
+                            <div className="kanban-col-body">
+                              {!col.tasks.length ? (
+                                <div className="kanban-empty">拖拽任务至此列</div>
+                              ) : col.tasks.map((task) => {
+                                const isMine = task.workspaceUser?.id === currentUser?.id;
+                                return (
+                                  <div
+                                    key={`${task.workspaceUser?.id}-${task.id}`}
+                                    className="kanban-card"
+                                    draggable
+                                    onDragStart={() => setDragTask(task)}
+                                    onDragEnd={() => { setDragTask(null); setDragOverCol(null); }}
+                                    onClick={() => onOpenCollabTask?.({ workspaceUserId: task.workspaceUser?.id, taskId: task.id })}
+                                  >
+                                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 6, marginBottom: 6 }}>
+                                      <strong style={{ fontSize: 13, lineHeight: 1.4 }}>{task.name}</strong>
+                                      <PriorityBadge priority={task.priority} />
+                                    </div>
+                                    {task.blocked && task.blockerReason ? (
+                                      <div style={{ fontSize: 11.5, color: "var(--danger-text)", marginBottom: 6 }}>
+                                        阻塞：{task.blockerReason}
+                                      </div>
+                                    ) : null}
+                                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+                                      <DeadlineChip task={task} todayKey={todayKey} />
+                                      {task.checklistTotal > 0 ? (
+                                        <span className="badge badge-neutral tabular">清单 {task.checklistDone}/{task.checklistTotal}</span>
+                                      ) : null}
+                                      {task.weekPlanTotal > 0 ? (
+                                        <span className="badge badge-neutral tabular">本周 {task.weekPlanDone}/{task.weekPlanTotal}</span>
+                                      ) : null}
+                                    </div>
+                                    <div className="kanban-card-foot">
+                                      <span style={{ display: "inline-flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+                                        <Avatar name={task.workspaceUser?.displayName || task.workspaceUser?.username} seed={task.workspaceUser?.username} size={18} />
+                                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                          {task.workspaceUser?.displayName || task.workspaceUser?.username}
+                                        </span>
+                                      </span>
+                                      <span style={{ fontSize: 11, color: "var(--ink-faint)", flexShrink: 0 }} className="tabular">
+                                        {isMine ? "我的" : "共编"}{task.version ? ` · v${task.version}` : ""}
+                                      </span>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
                     ) : !filteredTasks.length ? (
                       <EmptyState
                         icon={<Icon.Briefcase size={22} />}
                         title="该项目组下暂无匹配任务"
-                        description="成员在新建或编辑任务时选择「所属项目组」，该任务就会自动同步到这个跨部门空间中。"
+                        description="成员可点击右上角「新建项目任务」，或在个人工作台为任务选择所属项目组，任务会自动同步到此协同空间。"
                       />
                     ) : filteredTasks.map((task) => {
                       const isMine = task.workspaceUser?.id === currentUser?.id;
@@ -419,10 +623,13 @@ export function ProjectsView({
                               {task.weekPlanTotal > 0 ? (
                                 <span className="tabular">本周计划 {task.weekPlanDone}/{task.weekPlanTotal}</span>
                               ) : null}
+                              {task.updatedByName ? (
+                                <span className="tabular">最近编辑：{task.updatedByName}{task.version ? ` (v${task.version})` : ""}</span>
+                              ) : null}
                             </div>
                           </div>
                           <span className="btn btn-ghost btn-sm" style={{ flexShrink: 0 }}>
-                            {isMine ? "编辑" : "查看与评论"} <Icon.ArrowRight size={13} />
+                            {isMine ? "编辑" : "协作共编"} <Icon.ArrowRight size={13} />
                           </span>
                         </div>
                       );
@@ -480,6 +687,108 @@ export function ProjectsView({
                 />
               ))}
             </div>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Quick Create Project Task Modal */}
+      <Modal
+        open={newTaskOpen}
+        onClose={() => setNewTaskOpen(false)}
+        title={`在「${activeProject?.name || ""}」新建任务`}
+        subtitle="任务将归属到你的工作台并自动同步到该项目协同看板，供全组共编"
+        width={480}
+        footer={(
+          <>
+            <span />
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setNewTaskOpen(false)}>取消</button>
+              <button type="button" className="btn btn-primary" disabled={!newTaskForm.name.trim() || saving} onClick={handleCreateProjectTask}>
+                <Icon.Plus size={14} /> {saving ? "创建中…" : "创建并上墙"}
+              </button>
+            </div>
+          </>
+        )}
+      >
+        <form onSubmit={handleCreateProjectTask}>
+          <div className="field">
+            <label className="field-label" htmlFor="proj-new-task-name">任务名称</label>
+            <input
+              id="proj-new-task-name"
+              className="field-input"
+              autoFocus
+              value={newTaskForm.name}
+              onChange={(e) => setNewTaskForm((f) => ({ ...f, name: e.target.value }))}
+              placeholder="如：现场点位采集方案评审"
+            />
+          </div>
+          <div className="field-row">
+            <div className="field">
+              <span className="field-label">优先级</span>
+              <div className="segmented full">
+                {PRIORITY_OPTIONS.map((p) => (
+                  <button
+                    key={p}
+                    type="button"
+                    className={`segmented-item ${newTaskForm.priority === p ? "active" : ""}`}
+                    onClick={() => setNewTaskForm((f) => ({ ...f, priority: p }))}
+                  >
+                    {p}
+                  </button>
+                ))}
+              </div>
+            </div>
+            <div className="field">
+              <span className="field-label">截止日期（可选）</span>
+              <CustomDatePicker
+                value={newTaskForm.deadlineDate}
+                onChange={(val) => setNewTaskForm((f) => ({ ...f, deadlineDate: val || "" }))}
+                placeholder="选择日期"
+                clearable
+                ariaLabel="项目任务截止日期"
+              />
+            </div>
+          </div>
+          <div className="field">
+            <span className="field-label">分类</span>
+            <CustomSelect
+              value={newTaskForm.category}
+              onChange={(val) => setNewTaskForm((f) => ({ ...f, category: val }))}
+              options={categories}
+              ariaLabel="项目任务分类"
+            />
+          </div>
+          <div className="field">
+            <span className="field-label">协同参与人（打 @ 选人）</span>
+            <MentionInput
+              className="field-input"
+              users={mentionUsers}
+              currentUser={currentUser}
+              value={newTaskForm.participants}
+              onChange={(val) => setNewTaskForm((f) => ({ ...f, participants: val }))}
+              placeholder="输入 @ 提及项目成员"
+            />
+            <MentionPicker
+              users={mentionUsers}
+              mentionedUsers={newTaskMentionedUsers}
+              currentUser={currentUser}
+              triggerLabel="选择参与人"
+              onAdd={(u) => setNewTaskForm((f) => ({ ...f, participants: appendUserMention(f.participants, u) }))}
+              onRemove={(u) => setNewTaskForm((f) => ({ ...f, participants: removeUserMention(f.participants, u) }))}
+            />
+          </div>
+          <div className="field">
+            <span className="field-label">任务说明（可选）</span>
+            <MentionInput
+              as="textarea"
+              rows={2}
+              className="field-textarea"
+              users={mentionUsers}
+              currentUser={currentUser}
+              value={newTaskForm.description}
+              onChange={(val) => setNewTaskForm((f) => ({ ...f, description: val }))}
+              placeholder="简述交付目标与协作要求…"
+            />
           </div>
         </form>
       </Modal>

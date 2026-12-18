@@ -101,6 +101,14 @@ import {
   saveStateRecord,
   validateStatePayload
 } from "./state-repository.js";
+import {
+  createProjectTaskRelational,
+  ensureTaskSchema,
+  getAnalyticsOverview,
+  migrateJsonWorkspacesToRelational,
+  patchTaskRelational,
+  saveTaskDayPlansRelational
+} from "./task-repository.js";
 
 const app = express();
 const port = Number(process.env.PORT || 8787);
@@ -403,7 +411,7 @@ app.get("/api/state", requireAuth, async (request, response, next) => {
   try {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
-    const record = await getStateRecord(userId);
+    const record = await getStateRecord(userId, request.user);
     response.json(record);
   } catch (error) {
     next(error);
@@ -417,7 +425,7 @@ app.put("/api/state", requireAuth, async (request, response, next) => {
 
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
-    const saved = await saveStateRecord(userId, state, baseRevision, { actorUserId: request.user.id });
+    const saved = await saveStateRecord(userId, state, baseRevision, { actorUserId: request.user.id, actor: request.user });
 
     // Fire-and-forget real-time DingTalk notifications (never blocks save response)
     const { events, ...publicSaved } = saved;
@@ -843,6 +851,173 @@ app.get("/api/projects/:id/board", requireAuth, async (request, response, next) 
   }
 });
 
+app.post("/api/projects/:id/tasks", requireAuth, async (request, response, next) => {
+  try {
+    const projectId = Number(request.params.id);
+    if (!(await canViewProject(request.user, projectId))) {
+      response.status(403).json({ message: "你不是该项目组成员，无权在此项目下新建任务" });
+      return;
+    }
+    const result = await createProjectTaskRelational({
+      actor: request.user,
+      projectId,
+      payload: request.body || {}
+    });
+    if (result.events?.createdMentions?.length) {
+      dispatchMentionDingTalk({ actorUser: request.user, mentions: result.events.createdMentions, projectId }).catch(() => {});
+    }
+    if (result.events?.newlyBlocked?.length) {
+      dispatchBlockerDingTalk({ actorUser: request.user, workspaceUser: request.user, tasks: result.events.newlyBlocked }).catch(() => {});
+    }
+    response.status(201).json({ task: result.task, revision: result.revision });
+  } catch (error) {
+    if (["INVALID_TASK", "PROJECT_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "PROJECT_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+// ---- Task-Level Relational Co-Editing (Per-Task Optimistic Concurrency) ----
+
+app.patch("/api/tasks/:workspaceUserId/:taskId", requireAuth, async (request, response, next) => {
+  try {
+    const access = await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
+    if (!access.canCoEdit) {
+      response.status(403).json({ message: "仅工作台成员或同项目组成员可直接协作编辑该任务" });
+      return;
+    }
+    const { baseVersion, ...patch } = request.body || {};
+    const result = await patchTaskRelational({
+      workspaceUserId: access.workspaceUser.id,
+      taskId: request.params.taskId,
+      patch,
+      baseVersion: baseVersion === undefined ? null : baseVersion,
+      actorUserId: request.user.id,
+      allowProjectChange: access.canEditWorkspace,
+      actor: request.user
+    });
+    if (result.events?.createdMentions?.length) {
+      dispatchMentionDingTalk({
+        actorUser: request.user,
+        mentions: result.events.createdMentions,
+        projectId: result.task?.projectId || null
+      }).catch(() => {});
+    }
+    if (result.events?.newlyBlocked?.length) {
+      const wsOwner = access.workspaceUser.id === request.user.id
+        ? request.user
+        : await getUserById(access.workspaceUser.id).catch(() => access.workspaceUser);
+      dispatchBlockerDingTalk({
+        actorUser: request.user,
+        workspaceUser: wsOwner,
+        tasks: result.events.newlyBlocked
+      }).catch(() => {});
+    }
+    response.json({ task: result.task, archived: result.archived, revision: result.revision });
+  } catch (error) {
+    if (error?.code === "TASK_CONFLICT") {
+      response.status(409).json({ message: error.message, code: error.code, latestTask: error.latestTask });
+      return;
+    }
+    if (["INVALID_TARGET", "INVALID_TASK"].includes(error?.code)) { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.put("/api/tasks/:workspaceUserId/:taskId/plans/:day", requireAuth, async (request, response, next) => {
+  try {
+    const access = await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
+    if (!access.canCoEdit) {
+      response.status(403).json({ message: "仅工作台成员或同项目组成员可直接协作编辑排期" });
+      return;
+    }
+    const { items = [], baseVersion = null } = request.body || {};
+    const result = await saveTaskDayPlansRelational({
+      workspaceUserId: access.workspaceUser.id,
+      taskId: request.params.taskId,
+      day: request.params.day,
+      items,
+      baseVersion,
+      actorUserId: request.user.id,
+      actor: request.user
+    });
+    if (result.events?.createdMentions?.length) {
+      dispatchMentionDingTalk({
+        actorUser: request.user,
+        mentions: result.events.createdMentions,
+        projectId: result.task?.projectId || null
+      }).catch(() => {});
+    }
+    response.json({ task: result.task, day: result.day, items: result.items, revision: result.revision });
+  } catch (error) {
+    if (error?.code === "TASK_CONFLICT") {
+      response.status(409).json({ message: error.message, code: error.code, latestTask: error.latestTask });
+      return;
+    }
+    if (["INVALID_TARGET", "INVALID_DAY"].includes(error?.code)) { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+// ---- Pure SQL BI Analytics Overview (Org / Department / Project Scoped) ----
+
+app.get("/api/analytics/overview", requireAuth, async (request, response, next) => {
+  try {
+    const projectIdParam = request.query.projectId ? Number(request.query.projectId) : null;
+    const deptIdParam = request.query.departmentId ? Number(request.query.departmentId) : null;
+    const days = Number(request.query.days || 14);
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const todayKey = datePattern.test(String(request.query.today || "")) ? String(request.query.today) : "";
+
+    let scopedUsers = [];
+    if (projectIdParam && Number.isInteger(projectIdParam) && projectIdParam > 0) {
+      if (!(await canViewProject(request.user, projectIdParam))) {
+        response.status(403).json({ message: "你不是该项目组成员，无权查看项目数据统计" });
+        return;
+      }
+      const project = await getProjectById(projectIdParam, request.user);
+      if (!project) {
+        response.status(404).json({ message: "项目组不存在" });
+        return;
+      }
+      const allActive = (await listUsers()).filter((u) => u.isActive);
+      const memberSet = new Set([
+        ...(project.members || []).map((m) => Number(m.userId)),
+        Number(project.ownerUserId)
+      ]);
+      scopedUsers = allActive.filter((u) => memberSet.has(u.id));
+    } else {
+      if (!canAccessTeamOverview(request.user)) {
+        response.status(403).json({ message: "仅部门负责人或管理员可查看团队数据看板" });
+        return;
+      }
+      const visible = (await listVisibleUsers(request.user)).filter((u) => u.isActive);
+      if (deptIdParam && Number.isInteger(deptIdParam) && deptIdParam > 0) {
+        const subtree = await getDepartmentSubtreeIds(deptIdParam);
+        scopedUsers = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
+      } else {
+        scopedUsers = visible;
+      }
+    }
+
+    const analytics = await getAnalyticsOverview({
+      users: scopedUsers,
+      projectId: projectIdParam,
+      todayKey,
+      days
+    });
+    response.json(analytics);
+  } catch (error) {
+    next(error);
+  }
+});
+
 // ---- Cross-workspace Collaboration Detail & Comments ----
 
 app.get("/api/collab/item", requireAuth, async (request, response, next) => {
@@ -1185,10 +1360,12 @@ async function initializeDatabase() {
       await bootstrapAdminUser();
       await ensureNotificationSchema();
       await ensureSchema();
+      await ensureTaskSchema();
       await ensureCollabSchema();
       await ensureDingTalkSchema();
       await ensureAiSchema();
       await migrateLegacyStateToAdmin();
+      await migrateJsonWorkspacesToRelational();
       return;
     } catch (error) {
       if (attempt >= 10) throw error;

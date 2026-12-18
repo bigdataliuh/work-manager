@@ -281,6 +281,10 @@ export function normalizeTask(raw = {}, categories = CATEGORIES) {
     ...(checklist.length ? { checklist } : {}),
     ...(links.length ? { links } : {}),
     ...(blocked ? { blocked: true, ...(blockerReason ? { blockerReason } : {}) } : {}),
+    ...(Number.isInteger(Number(raw.version)) && Number(raw.version) >= 1 ? { version: Number(raw.version) } : {}),
+    ...(raw.updatedByUserId ? { updatedByUserId: Number(raw.updatedByUserId) } : {}),
+    ...(raw.updatedByName ? { updatedByName: String(raw.updatedByName) } : {}),
+    ...(raw.updatedAt ? { updatedAt: String(raw.updatedAt) } : {}),
     ...deadlineFields
   };
 }
@@ -427,9 +431,13 @@ export function purgeLegacyStorage() {
 
 // Compare user-visible content, ignoring timestamps.
 export function sameContent(left, right) {
+  const stripMeta = (list) => (list || []).map((t) => {
+    const { version: _v, updatedAt: _u, updatedByUserId: _uid, updatedByName: _un, ...rest } = t || {};
+    return rest;
+  });
   const pick = (value) => {
     const normalized = normalizeData(value);
-    return JSON.stringify([normalized.categories, normalized.categoryColors, normalized.tasks, normalized.archivedTasks, normalized.inbox]);
+    return JSON.stringify([normalized.categories, normalized.categoryColors, stripMeta(normalized.tasks), stripMeta(normalized.archivedTasks), normalized.inbox]);
   };
   try {
     return pick(left) === pick(right);

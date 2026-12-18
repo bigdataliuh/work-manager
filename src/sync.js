@@ -174,6 +174,45 @@ export async function getProjectBoard(projectId, { today, weekStart, weekEnd } =
   return request(`/projects/${encodeURIComponent(projectId)}/board${query ? `?${query}` : ""}`);
 }
 
+export async function createProjectTask(projectId, payload) {
+  return request(`/projects/${encodeURIComponent(projectId)}/tasks`, {
+    method: "POST",
+    body: JSON.stringify(payload)
+  });
+}
+
+// ---- Task-Level Multi-User Co-Editing & SQL BI Analytics ----
+
+export async function patchCollabTask(workspaceUserId, taskId, patch, baseVersion = null) {
+  return request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({
+      ...patch,
+      ...(baseVersion !== null && baseVersion !== undefined ? { baseVersion } : {})
+    })
+  });
+}
+
+export async function saveCollabTaskPlans(workspaceUserId, taskId, day, items, baseVersion = null) {
+  return request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/plans/${encodeURIComponent(day)}`, {
+    method: "PUT",
+    body: JSON.stringify({
+      items,
+      ...(baseVersion !== null && baseVersion !== undefined ? { baseVersion } : {})
+    })
+  });
+}
+
+export async function getAnalyticsOverview({ today, days = 14, departmentId, projectId } = {}) {
+  const params = new URLSearchParams();
+  if (today) params.set("today", today);
+  if (days) params.set("days", String(days));
+  if (departmentId) params.set("departmentId", String(departmentId));
+  if (projectId) params.set("projectId", String(projectId));
+  const query = params.toString();
+  return request(`/analytics/overview${query ? `?${query}` : ""}`);
+}
+
 // ---- Cross-workspace Collaboration & Task Comments ----
 
 export async function getCollabItem({ workspaceUserId, taskId, day } = {}) {
@@ -385,7 +424,9 @@ export async function saveWorkspaceState(workspaceId, state, baseRevision) {
     });
     return {
       revision: Number(json?.revision || 0),
-      lastModified: typeof json?.lastModified === "number" ? json.lastModified : Date.now()
+      lastModified: typeof json?.lastModified === "number" ? json.lastModified : Date.now(),
+      merged: Boolean(json?.merged),
+      state: json?.state || null
     };
   } catch (error) {
     if (error?.status === 409 && typeof error?.payload?.revision === "number") {

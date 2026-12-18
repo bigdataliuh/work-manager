@@ -400,6 +400,7 @@ function App() {
   const [taskDrawer, setTaskDrawer] = useState({ open: false, mode: "create", task: null });
   const [planDrawer, setPlanDrawer] = useState({ open: false, taskId: null, day: null });
   const [collabDrawer, setCollabDrawer] = useState({ open: false, target: null });
+  const [projectBoardRefreshKey, setProjectBoardRefreshKey] = useState(0);
   const [aiModal, setAiModal] = useState({ open: false, tab: "capture" });
   const [reportTarget, setReportTarget] = useState({ scope: "personal", departmentId: null, projectId: null });
   const [showNotifications, setShowNotifications] = useState(false);
@@ -1393,7 +1394,14 @@ function App() {
       todayKey={todayKey}
       weekStart={weekStart}
       weekEnd={weekEnd}
+      boardRefreshKey={projectBoardRefreshKey}
+      categories={data.categories}
       onRefreshProjects={refreshProjects}
+      onOwnWorkspaceMutated={() => {
+        if (workspaceUser?.id === currentUser?.id) {
+          sync.pullLatest().catch(() => {});
+        }
+      }}
       onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
       onOpenOwnTask={(taskId) => {
         const found = data.tasks.find((t) => t.id === taskId);
@@ -1989,6 +1997,12 @@ function App() {
           pendingJumpRef.current = { taskId: task.id, day };
           setWorkspaceUser(targetUser);
           setView("week");
+        }}
+        onTaskMutated={({ workspaceUserId }) => {
+          setProjectBoardRefreshKey((k) => k + 1);
+          if (workspaceUserId && workspaceUser?.id === workspaceUserId) {
+            sync.pullLatest().catch(() => {});
+          }
         }}
         onToast={pushToast}
       />

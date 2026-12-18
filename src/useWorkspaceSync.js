@@ -122,8 +122,13 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
       window.clearTimeout(retryTimerRef.current);
       if (metaRef.current.key !== key) return;
       meta.baseRevision = result.revision;
-      if (meta.editSeq === seq) meta.dirty = false;
-      writeCacheNow();
+      if (result.merged && result.state && meta.editSeq === seq) {
+        applyRemote(result.state, result.revision);
+        callbacksRef.current.onNotice?.("已自动合并协作同事的最新修改");
+      } else {
+        if (meta.editSeq === seq) meta.dirty = false;
+        writeCacheNow();
+      }
       setErrorMessage("");
       setStatus(meta.dirty ? "pending" : "ok");
     } catch (error) {
@@ -153,7 +158,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
         }
       }
     }
-  }, [scheduleRetry, setConflictState, writeCacheNow]);
+  }, [applyRemote, scheduleRetry, setConflictState, writeCacheNow]);
 
   const fetchAndReconcile = useCallback(async (key) => {
     const meta = metaRef.current;

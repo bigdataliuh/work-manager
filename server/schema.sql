@@ -75,8 +75,65 @@ CREATE TABLE IF NOT EXISTS user_states (
   user_id INT UNSIGNED NOT NULL PRIMARY KEY,
   data_json LONGTEXT NOT NULL,
   revision BIGINT UNSIGNED NOT NULL DEFAULT 1,
+  tasks_migrated TINYINT(1) NOT NULL DEFAULT 0,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   CONSTRAINT fk_user_states_user_id FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS tasks (
+  workspace_user_id INT UNSIGNED NOT NULL,
+  id VARCHAR(64) NOT NULL,
+  name VARCHAR(500) NOT NULL DEFAULT '',
+  category VARCHAR(100) NOT NULL DEFAULT '日常任务',
+  status VARCHAR(32) NOT NULL DEFAULT '进行中',
+  priority VARCHAR(16) NOT NULL DEFAULT '高',
+  responsible VARCHAR(120) NOT NULL DEFAULT '',
+  participants VARCHAR(500) NOT NULL DEFAULT '',
+  project_id INT UNSIGNED NULL DEFAULT NULL,
+  description TEXT NULL,
+  checklist_json MEDIUMTEXT NULL,
+  links_json MEDIUMTEXT NULL,
+  blocked TINYINT(1) NOT NULL DEFAULT 0,
+  blocker_reason VARCHAR(500) NOT NULL DEFAULT '',
+  deadline_mode VARCHAR(16) NOT NULL DEFAULT 'none',
+  deadline_date CHAR(10) NULL DEFAULT NULL,
+  deadline_text VARCHAR(120) NOT NULL DEFAULT '',
+  is_archived TINYINT(1) NOT NULL DEFAULT 0,
+  archived_at VARCHAR(40) NULL DEFAULT NULL,
+  sort_order INT NOT NULL DEFAULT 0,
+  version INT UNSIGNED NOT NULL DEFAULT 1,
+  updated_by_user_id INT UNSIGNED NULL DEFAULT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  PRIMARY KEY (workspace_user_id, id),
+  INDEX idx_tasks_project (project_id, is_archived, status),
+  INDEX idx_tasks_workspace_archived (workspace_user_id, is_archived, sort_order),
+  INDEX idx_tasks_deadline (is_archived, status, deadline_date),
+  INDEX idx_tasks_blocked (is_archived, blocked),
+  INDEX idx_tasks_category (category, is_archived),
+  CONSTRAINT fk_tasks_workspace_user FOREIGN KEY (workspace_user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_tasks_project FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE SET NULL,
+  CONSTRAINT fk_tasks_updated_by FOREIGN KEY (updated_by_user_id) REFERENCES users(id) ON DELETE SET NULL
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS task_daily_actions (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  workspace_user_id INT UNSIGNED NOT NULL,
+  task_id VARCHAR(64) NOT NULL,
+  day_key CHAR(10) NOT NULL,
+  sort_order SMALLINT UNSIGNED NOT NULL DEFAULT 0,
+  title VARCHAR(500) NOT NULL DEFAULT '',
+  content TEXT NULL,
+  status VARCHAR(20) NOT NULL DEFAULT 'pending',
+  done TINYINT(1) NOT NULL DEFAULT 0,
+  handled_at VARCHAR(40) NULL DEFAULT NULL,
+  handled_reason VARCHAR(64) NULL DEFAULT NULL,
+  deferred_from CHAR(10) NULL DEFAULT NULL,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_tda_workspace_day (workspace_user_id, day_key),
+  INDEX idx_tda_task_day (workspace_user_id, task_id, day_key, sort_order),
+  INDEX idx_tda_day_status (day_key, status, done),
+  CONSTRAINT fk_tda_task FOREIGN KEY (workspace_user_id, task_id) REFERENCES tasks(workspace_user_id, id) ON DELETE CASCADE
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
 CREATE TABLE IF NOT EXISTS user_state_history (

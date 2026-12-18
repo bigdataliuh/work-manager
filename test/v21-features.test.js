@@ -18,7 +18,15 @@ import { buildUserMentionMap, resolveMentionedUsers } from "../server/notificati
 import { COMPANY_DEPARTMENTS, COMPANY_USERS, RETIRED_USERNAMES } from "../server/seed-company-org.js";
 import { decryptSecret, encryptSecret, maskSecret } from "../server/crypto-utils.js";
 import { signDingTalkUrl, validateDingTalkWebhookUrl } from "../server/dingtalk-service.js";
-import { buildWorkReport, getIsoWeekInfo, getMonthBounds, normalizeData, normalizeTask } from "../src/data.js";
+import { buildWorkReport, getIsoWeekInfo, getMonthBounds, normalizeData, normalizeTask, sameContent } from "../src/data.js";
+import {
+  dailyActionsFingerprint,
+  hydrateActionRow,
+  hydrateTaskRow,
+  mergeWorkspaceStatesThreeWay,
+  normalizeTaskServer,
+  taskFieldsFingerprint
+} from "../server/task-repository.js";
 import {
   appendUserMention,
   findMentionedUsers,
@@ -510,5 +518,116 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
     assert.match(formal.text, /三、下月计划/);
     assert.equal(formal.text.includes("###"), false);
     assert.equal(formal.text.includes("**"), false);
+  });
+});
+
+describe("V3.0 relational task repository, hydration & 3-way merge", () => {
+  test("mergeWorkspaceStatesThreeWay merges concurrent edits on different tasks and different fields/days of same task", () => {
+    const ancestor = {
+      categories: ["日常任务", "紧急任务"],
+      categoryColors: {},
+      inbox: [{ id: "i1", text: "寄合同", done: false, day: "2026-12-18" }],
+      tasks: [
+        {
+          id: "t1",
+          name: "大报恩寺智能馆长",
+          category: "紧急任务",
+          status: "进行中",
+          priority: "高",
+          projectId: 10,
+          checklist: [{ id: "c1", text: "现场采集", done: false }],
+          dailyActions: {
+            "2026-12-18": [{ title: "点位勘测", content: "", done: false, status: "pending" }]
+          }
+        },
+        {
+          id: "t2",
+          name: "个人报销整理",
+          category: "日常任务",
+          status: "待启动",
+          priority: "低",
+          dailyActions: {}
+        }
+      ],
+      archivedTasks: []
+    };
+
+    // Teammate co-edited t1's checklist & status on server + added an inbox item doesn't conflict
+    const serverCurrent = structuredClone(ancestor);
+    serverCurrent.tasks[0].status = "已完成";
+    serverCurrent.tasks[0].checklist[0].done = true;
+
+    // Owner simultaneously edited t2 AND added a new day plan on t1 (different day/field!) + added inbox item
+    const clientIncoming = structuredClone(ancestor);
+    clientIncoming.tasks[0].dailyActions["2026-12-19"] = [{ title: "输出复盘报告", content: "", done: false, status: "pending" }];
+    clientIncoming.tasks[1].status = "进行中";
+    clientIncoming.inbox.push({ id: "i2", text: "订高铁票", done: false, day: "2026-12-18" });
+
+    const res = mergeWorkspaceStatesThreeWay(ancestor, serverCurrent, clientIncoming);
+    assert.equal(res.ok, true);
+    const mergedT1 = res.mergedState.tasks.find((t) => t.id === "t1");
+    const mergedT2 = res.mergedState.tasks.find((t) => t.id === "t2");
+    assert.equal(mergedT1.status, "已完成");
+    assert.equal(mergedT1.checklist[0].done, true);
+    assert.equal(mergedT1.dailyActions["2026-12-19"]?.[0]?.title, "输出复盘报告");
+    assert.equal(mergedT2.status, "进行中");
+    assert.equal(res.mergedState.inbox.length, 2);
+
+    // True conflict: both server and client change t1.status differently -> rejected cleanly!
+    const conflictingClient = structuredClone(ancestor);
+    conflictingClient.tasks[0].status = "已搁置";
+    const conflictRes = mergeWorkspaceStatesThreeWay(ancestor, serverCurrent, conflictingClient);
+    assert.equal(conflictRes.ok, false);
+    assert.deepEqual(conflictRes.conflictingTaskIds, ["t1"]);
+  });
+
+  test("relational task normalization, FK projectId sanitization, hydration, and sameContent ignore version metadata", () => {
+    const validProjects = new Set([10]);
+    const sanitized = normalizeTaskServer(
+      { id: "x1", name: "测试", projectId: 999, blocked: true, blockerReason: "卡点" },
+      { validProjectIds: validProjects }
+    );
+    assert.equal(sanitized.projectId, undefined);
+    assert.equal(sanitized.blocked, true);
+
+    const hydrated = hydrateTaskRow(
+      {
+        id: "t1",
+        name: "协同任务",
+        category: "紧急任务",
+        status: "进行中",
+        priority: "高",
+        responsible: "刘昊",
+        participants: "@卜彦文",
+        project_id: 10,
+        description: "说明",
+        checklist_json: JSON.stringify([{ id: "c1", text: "步1", done: true }]),
+        links_json: JSON.stringify([{ id: "l1", title: "文档", url: "https://example.com" }]),
+        blocked: 1,
+        blocker_reason: "等审批",
+        deadline_mode: "date",
+        deadline_date: "2026-12-20",
+        deadline_text: "",
+        is_archived: 0,
+        version: 4,
+        updated_by_user_id: 2,
+        updated_by_display_name: "卜彦文",
+        updated_at: "2026-12-18T08:00:00Z"
+      },
+      {
+        "2026-12-18": [hydrateActionRow({ title: "行动1", content: "", status: "done", done: 1 })]
+      }
+    );
+    assert.equal(hydrated.version, 4);
+    assert.equal(hydrated.updatedByName, "卜彦文");
+    assert.equal(hydrated.projectId, 10);
+    assert.equal(hydrated.dailyActions["2026-12-18"][0].done, true);
+
+    // Fingerprints & sameContent treat identical task content with different server version as equal
+    const v1 = normalizeTask({ ...hydrated, version: 1, updatedByName: "刘昊" });
+    const v4 = normalizeTask({ ...hydrated, version: 4, updatedByName: "卜彦文" });
+    assert.equal(taskFieldsFingerprint(v1), taskFieldsFingerprint(v4));
+    assert.equal(dailyActionsFingerprint(v1.dailyActions), dailyActionsFingerprint(v4.dailyActions));
+    assert.equal(sameContent({ tasks: [v1] }, { tasks: [v4] }), true);
   });
 });

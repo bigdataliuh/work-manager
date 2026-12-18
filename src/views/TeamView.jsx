@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { getTeamOverview } from "../sync.js";
 import { CustomSelect } from "../components/FormControls.jsx";
+import { AnalyticsPanel } from "../components/AnalyticsPanel.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { Avatar, EmptyState, PriorityBadge } from "../components/UI.jsx";
 
@@ -9,7 +10,7 @@ const TEAM_VIEW_MODE_KEY = "wm_team_view_mode_v1";
 function loadSavedViewMode() {
   try {
     const val = window.localStorage.getItem(TEAM_VIEW_MODE_KEY);
-    if (val === "tree" || val === "list" || val === "cards") return val;
+    if (val === "tree" || val === "list" || val === "cards" || val === "analytics") return val;
   } catch {
     // ignore storage failures
   }
@@ -608,6 +609,15 @@ export function TeamView({
               >
                 <Icon.LayoutGrid size={13} /> 卡片视图
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "analytics"}
+                className={`segmented-item ${viewMode === "analytics" ? "active" : ""}`}
+                onClick={() => changeViewMode("analytics")}
+              >
+                <Icon.BarChart size={13} /> 数据看板
+              </button>
             </div>
 
             <div className="search-box">
@@ -679,7 +689,13 @@ export function TeamView({
           </div>
         </div>
 
-        {loading && !members.length ? (
+        {viewMode === "analytics" ? (
+          <AnalyticsPanel
+            todayKey={todayKey}
+            departmentId={selectedNode.startsWith("dept:") ? Number(selectedNode.slice(5)) : null}
+            onToast={onToast}
+          />
+        ) : loading && !members.length ? (
           <div className="card" style={{ padding: 40, textAlign: "center", color: "var(--ink-muted)" }}>
             正在汇总团队进度…
           </div>

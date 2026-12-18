@@ -4522,3 +4522,361 @@ textarea:focus-visible,
   font-size: 11.5px;
   color: var(--ink-muted);
 }
+
+/* ==========================================================================
+   V3.0 — Multi-User Task Co-Editing, Project Kanban & SQL BI Dashboard
+   ========================================================================== */
+
+.coedit-quick-bar {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+}
+
+.coedit-mini-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.coedit-form-card {
+  padding: 12px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--border));
+  background: var(--surface-subtle);
+}
+
+/* Project Multi-User Kanban Board */
+.project-kanban {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  padding: 14px;
+}
+
+@media (max-width: 1180px) {
+  .project-kanban {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .project-kanban {
+    grid-template-columns: 1fr;
+  }
+}
+
+.kanban-col {
+  display: flex;
+  flex-direction: column;
+  min-height: 220px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-subtle);
+  background: var(--surface-subtle);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+
+.kanban-col.drag-over {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.kanban-col-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 11px;
+  font-size: 12.5px;
+  font-weight: 700;
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.kanban-col-head.tone-active { color: var(--accent); }
+.kanban-col-head.tone-danger { color: var(--danger-text); }
+.kanban-col-head.tone-success { color: var(--success-text); }
+.kanban-col-head.tone-neutral { color: var(--ink-secondary); }
+
+.kanban-col-count {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--ink-muted);
+  border: 1px solid var(--border-subtle);
+}
+
+.kanban-col-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px;
+  flex: 1;
+}
+
+.kanban-empty {
+  flex: 1;
+  min-height: 90px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.kanban-card {
+  padding: 10px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.kanban-card:hover {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-sm);
+  transform: translateY(-1px);
+}
+
+.kanban-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+/* SQL BI Analytics Panel */
+.analytics-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.analytics-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.analytics-legend-dot {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.analytics-trend-chart {
+  display: flex;
+  align-items: flex-end;
+  gap: 6px;
+  height: 170px;
+  padding: 8px 4px 0;
+}
+
+.analytics-trend-col {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.analytics-trend-count {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  height: 14px;
+  line-height: 14px;
+}
+
+.analytics-trend-bar-track {
+  position: relative;
+  width: 100%;
+  max-width: 28px;
+  flex: 1;
+  border-radius: 6px 6px 2px 2px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.analytics-trend-bar-total {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: var(--border-strong);
+  border-radius: 4px 4px 0 0;
+  transition: height 0.25s ease;
+}
+
+.analytics-trend-bar-done {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  background: var(--accent);
+  border-radius: 4px 4px 0 0;
+  transition: height 0.25s ease;
+}
+
+.analytics-trend-col.today .analytics-trend-bar-done {
+  background: var(--success);
+}
+
+.analytics-trend-label {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  height: 15px;
+}
+
+.analytics-trend-col.today .analytics-trend-label {
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.analytics-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+@media (max-width: 860px) {
+  .analytics-grid-2 {
+    grid-template-columns: 1fr;
+  }
+}
+
+.analytics-sub-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+  margin-bottom: 8px;
+}
+
+.analytics-stacked-bar {
+  display: flex;
+  height: 10px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-subtle);
+  gap: 2px;
+  margin-bottom: 10px;
+}
+
+.analytics-legend-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+}
+
+.analytics-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.analytics-hbar-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.analytics-hbar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.analytics-hbar-track {
+  height: 8px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.analytics-hbar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 30%, var(--border-strong));
+  overflow: hidden;
+  transition: width 0.25s ease;
+}
+
+.analytics-hbar-done {
+  height: 100%;
+  background: var(--accent);
+}
+
+.analytics-table-wrap {
+  overflow-x: auto;
+}
+
+.analytics-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.analytics-table th {
+  text-align: left;
+  padding: 9px 14px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  white-space: nowrap;
+}
+
+.analytics-table td {
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  color: var(--ink-primary);
+}
+
+.analytics-table tr:last-child td {
+  border-bottom: none;
+}
+
+.analytics-rate-cell {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.analytics-rate-bar {
+  flex: 1;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  overflow: hidden;
+}
+
+.analytics-rate-bar > div {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--accent);
+}

@@ -7,7 +7,7 @@ import {
 import { getDbPool } from "./db.js";
 import { createCommentNotifications, hasNotificationForTask } from "./notification-repository.js";
 import { canViewProject } from "./org-repository.js";
-import { getStateRecord } from "./state-repository.js";
+import { getSingleRelationalTask, hydrateActionRow, hydrateTaskRow } from "./task-repository.js";
 
 function normalizeComment(row, actor = null) {
   if (!row) return null;
@@ -43,14 +43,6 @@ export async function ensureCollabSchema() {
   `);
 }
 
-function findTaskInState(state, taskId) {
-  const active = (state?.tasks || []).find((t) => String(t?.id) === String(taskId));
-  if (active) return { task: active, archived: false };
-  const archived = (state?.archivedTasks || []).find((t) => String(t?.id) === String(taskId));
-  if (archived) return { task: archived, archived: true };
-  return { task: null, archived: false };
-}
-
 export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
   const wsId = Number(workspaceUserId);
   const safeTaskId = String(taskId || "").trim();
@@ -65,25 +57,29 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
 
   const allowedDeptIds = await resolveAllowedDepartmentIds(actor);
   const canEditWorkspace = canAccessUserWorkspace(actor, targetUser, { allowedDeptIds });
-  const record = await getStateRecord(wsId);
-  const { task, archived } = findTaskInState(record.state, safeTaskId);
+  const { task, archived } = await getSingleRelationalTask(wsId, safeTaskId, actor);
 
   if (!task) {
     throw Object.assign(new Error("该任务已被删除或不存在"), { code: "NOT_FOUND" });
   }
 
-  if (!canEditWorkspace) {
-    const viaProject = task.projectId ? await canViewProject(actor, task.projectId) : false;
-    const viaMention = viaProject ? true : await hasNotificationForTask(actor.id, wsId, safeTaskId);
-    if (!viaProject && !viaMention) {
+  const viaProject = task.projectId ? await canViewProject(actor, task.projectId) : false;
+  if (!canEditWorkspace && !viaProject) {
+    const viaMention = await hasNotificationForTask(actor.id, wsId, safeTaskId);
+    if (!viaMention) {
       throw Object.assign(new Error("你没有权限查看该任务"), { code: "FORBIDDEN" });
     }
   }
+
+  // Project members and workspace owners/managers can co-edit shared tasks directly
+  const canCoEdit = Boolean(canEditWorkspace || viaProject);
 
   return {
     task,
     archived,
     canEditWorkspace,
+    canCoEdit,
+    viaProject,
     workspaceUser: {
       id: targetUser.id,
       username: maskUsernameForActor(actor, targetUser.username),
@@ -179,8 +175,8 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
   };
 }
 
-// Aggregates ONLY tasks tagged with projectId across all members of that project.
-// Strictly isolates non-project tasks so cross-department teammates never see private/other-project work.
+// Aggregates ONLY tasks tagged with projectId across all members of that project
+// using direct indexed SQL queries on `tasks` and `task_daily_actions`.
 export async function getProjectBoard(project, { todayKey = "", weekStart = "", weekEnd = "", actor = null } = {}) {
   const memberIds = [...new Set([
     ...(project.members || []).map((m) => Number(m.userId)),
@@ -197,18 +193,51 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
   }
 
   const pool = getDbPool();
-  const [rows] = await pool.query(
-    `SELECT s.user_id, s.data_json, s.updated_at,
-            u.username, u.display_name, u.department_id,
-            d.name AS department_name
-       FROM user_states s
-       JOIN users u ON u.id = s.user_id
+  const projectIdNum = Number(project.id);
+
+  const [taskRows] = await pool.query(
+    `SELECT t.*,
+            u.username AS owner_username,
+            u.display_name AS owner_display_name,
+            u.department_id AS owner_department_id,
+            d.name AS owner_department_name,
+            upd.username AS updated_by_username,
+            upd.display_name AS updated_by_display_name
+       FROM tasks t
+       JOIN users u ON u.id = t.workspace_user_id
        LEFT JOIN departments d ON d.id = u.department_id
-      WHERE s.user_id IN (?)`,
-    [memberIds]
+       LEFT JOIN users upd ON upd.id = t.updated_by_user_id
+      WHERE t.project_id = ?
+        AND t.workspace_user_id IN (?)
+      ORDER BY t.is_archived ASC, t.sort_order ASC, t.created_at ASC`,
+    [projectIdNum, memberIds]
   );
 
-  const projectIdNum = Number(project.id);
+  const [actionRows] = await pool.query(
+    `SELECT tda.workspace_user_id, tda.task_id, tda.day_key, tda.sort_order,
+            tda.title, tda.content, tda.status, tda.done,
+            tda.handled_at, tda.handled_reason, tda.deferred_from
+       FROM task_daily_actions tda
+       JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
+      WHERE t.project_id = ?
+        AND t.workspace_user_id IN (?)
+        AND t.is_archived = 0
+      ORDER BY tda.day_key ASC, tda.sort_order ASC, tda.id ASC`,
+    [projectIdNum, memberIds]
+  );
+
+  const actionsByCompositeKey = new Map();
+  for (const r of actionRows) {
+    const key = `${r.workspace_user_id}:${r.task_id}`;
+    let daily = actionsByCompositeKey.get(key);
+    if (!daily) {
+      daily = {};
+      actionsByCompositeKey.set(key, daily);
+    }
+    if (!daily[r.day_key]) daily[r.day_key] = [];
+    daily[r.day_key].push(hydrateActionRow(r));
+  }
+
   const activeList = [];
   const archivedList = [];
   let blockedTasks = 0;
@@ -217,81 +246,65 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
   let weekPlanDone = 0;
   let completedTasks = 0;
 
-  for (const row of rows) {
-    let state = null;
-    try {
-      state = JSON.parse(row.data_json);
-    } catch {
-      continue;
-    }
+  for (const row of taskRows) {
     const owner = {
-      id: Number(row.user_id),
-      username: maskUsernameForActor(actor, row.username),
-      displayName: row.display_name,
-      departmentId: row.department_id ? Number(row.department_id) : null,
-      departmentName: row.department_name || ""
+      id: Number(row.workspace_user_id),
+      username: maskUsernameForActor(actor, row.owner_username),
+      displayName: row.owner_display_name,
+      departmentId: row.owner_department_id ? Number(row.owner_department_id) : null,
+      departmentName: row.owner_department_name || ""
     };
 
-    for (const task of Array.isArray(state?.tasks) ? state.tasks : []) {
-      if (Number(task?.projectId) !== projectIdNum) continue;
-      const isDone = task.status === "已完成";
-      if (isDone) completedTasks += 1;
-      if (task.blocked && !isDone) blockedTasks += 1;
-      const isOverdue = !isDone && task.deadlineMode === "date" && task.deadlineDate && todayKey && task.deadlineDate < todayKey;
-      if (isOverdue) overdueTasks += 1;
+    const dailyActions = actionsByCompositeKey.get(`${row.workspace_user_id}:${row.id}`) || {};
+    const task = hydrateTaskRow(row, dailyActions, actor);
 
-      let taskWeekTotal = 0;
-      let taskWeekDone = 0;
-      let todayItems = [];
-      for (const [day, rawItems] of Object.entries(task.dailyActions || {})) {
-        const items = Array.isArray(rawItems) ? rawItems : [rawItems];
-        for (const item of items) {
-          if (!item) continue;
-          const status = typeof item === "object" ? (item.status || (item.done ? "done" : "pending")) : "pending";
-          if (status === "canceled") continue;
-          const itemDone = status === "done" || Boolean(item.done);
-          if (weekStart && weekEnd && day >= weekStart && day <= weekEnd) {
-            weekPlanTotal += 1;
-            taskWeekTotal += 1;
-            if (itemDone) {
-              weekPlanDone += 1;
-              taskWeekDone += 1;
-            }
-          }
-          if (todayKey && day === todayKey) {
-            todayItems.push({
-              title: typeof item === "string" ? item : (item.title || item.content || ""),
-              done: itemDone,
-              status
-            });
+    if (row.is_archived) {
+      completedTasks += 1;
+      archivedList.push({ ...task, workspaceUser: owner });
+      continue;
+    }
+
+    const isDone = task.status === "已完成";
+    if (isDone) completedTasks += 1;
+    if (task.blocked && !isDone) blockedTasks += 1;
+    const isOverdue = !isDone && task.deadlineMode === "date" && task.deadlineDate && todayKey && task.deadlineDate < todayKey;
+    if (isOverdue) overdueTasks += 1;
+
+    let taskWeekTotal = 0;
+    let taskWeekDone = 0;
+    const todayItems = [];
+    for (const [day, items] of Object.entries(dailyActions)) {
+      for (const item of items) {
+        if (!item || item.status === "canceled") continue;
+        const itemDone = item.status === "done" || Boolean(item.done);
+        if (weekStart && weekEnd && day >= weekStart && day <= weekEnd) {
+          weekPlanTotal += 1;
+          taskWeekTotal += 1;
+          if (itemDone) {
+            weekPlanDone += 1;
+            taskWeekDone += 1;
           }
         }
+        if (todayKey && day === todayKey) {
+          todayItems.push({ title: item.title || item.content || "", done: itemDone, status: item.status });
+        }
       }
-
-      const checklist = Array.isArray(task.checklist) ? task.checklist : [];
-      activeList.push({
-        ...task,
-        workspaceUser: owner,
-        isOverdue: Boolean(isOverdue),
-        weekPlanTotal: taskWeekTotal,
-        weekPlanDone: taskWeekDone,
-        todayItems,
-        checklistTotal: checklist.length,
-        checklistDone: checklist.filter((c) => c?.done).length
-      });
     }
 
-    for (const task of Array.isArray(state?.archivedTasks) ? state.archivedTasks : []) {
-      if (Number(task?.projectId) !== projectIdNum) continue;
-      completedTasks += 1;
-      archivedList.push({
-        ...task,
-        workspaceUser: owner
-      });
-    }
+    const checklist = Array.isArray(task.checklist) ? task.checklist : [];
+    activeList.push({
+      ...task,
+      workspaceUser: owner,
+      isOverdue: Boolean(isOverdue),
+      weekPlanTotal: taskWeekTotal,
+      weekPlanDone: taskWeekDone,
+      todayItems,
+      checklistTotal: checklist.length,
+      checklistDone: checklist.filter((c) => c?.done).length
+    });
   }
 
-  // Sort: blocked first, then overdue, then high priority, then deadline
+  // Sort: blocked first, then overdue, then high priority, then name
   const pRank = { 高: 0, 中: 1, 低: 2 };
   activeList.sort((a, b) => {
     if (Boolean(b.blocked) !== Boolean(a.blocked)) return b.blocked ? 1 : -1;
