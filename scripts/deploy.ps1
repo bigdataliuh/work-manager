@@ -11,7 +11,7 @@
 param(
   [switch]$Rollback,
   [string]$Server = "deploy@47.96.74.166",
-  [string]$PublicUrl = "http://47.96.74.166",
+  [string]$PublicUrl = "https://jswc.ai-nanjing.cn",
   [string]$KeyFile = (Join-Path $env:USERPROFILE ".ssh\work-manager-ecs")
 )
 
@@ -51,6 +51,13 @@ else {
 
 Write-Host "`n--- public verification"
 $failed = $false
+if ($PublicUrl -match '^https://(.+)$') {
+  $httpUrl = "http://$($Matches[1])/"
+  $httpCode = (curl.exe -s -o NUL -w "%{http_code}" --max-time 15 $httpUrl)
+  $httpOk = @("301", "308") -contains $httpCode
+  if (-not $httpOk) { $failed = $true }
+  Write-Host ("{0,-16} {1}  {2}" -f "http->https", $httpCode, $(if ($httpOk) { "ok" } else { "UNEXPECTED" }))
+}
 $checks = [ordered]@{ "/" = @("200"); "/api/health" = @("200"); "/api/health/ready" = @("200"); "/.env" = @("403", "404"); "/.git/config" = @("403", "404"); "/server/db.js" = @("403", "404"); "/package.json" = @("403", "404") }
 foreach ($path in $checks.Keys) {
   $code = (curl.exe -s -o NUL -w "%{http_code}" --max-time 15 "$PublicUrl$path")

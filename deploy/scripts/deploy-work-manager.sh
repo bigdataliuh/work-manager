@@ -15,14 +15,15 @@ RELEASE_TGZ=/home/deploy/work-manager-release.tgz
 BACKUP_DIR=/var/backups/work-manager
 NGINX_CONF=/etc/nginx/conf.d/work-manager.conf
 DOMAIN=jswc.ai-nanjing.cn
-PUBLIC_HOST=47.96.74.166
+PUBLIC_HOST=jswc.ai-nanjing.cn
 PM2_APP=work-manager-api
 KEEP_BACKUPS=5
 
 log() { printf '[deploy] %s\n' "$*"; }
 fail() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
 
-http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Host: $PUBLIC_HOST" "$1" || true; }
+http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Host: $PUBLIC_HOST" "http://127.0.0.1$1" || true; }
+https_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$PUBLIC_HOST:443:127.0.0.1" "https://$PUBLIC_HOST$1" || true; }
 
 wait_for_api() {
   for _ in $(seq 1 30); do
@@ -116,11 +117,12 @@ retire_legacy_static_server() {
 verify() {
   local ok=0
   wait_for_api || { log "direct api readiness failed"; ok=1; }
-  [ "$(http_code http://127.0.0.1/api/health)" = "200" ] || { log "nginx /api/health failed"; ok=1; }
-  [ "$(http_code http://127.0.0.1/api/health/ready)" = "200" ] || { log "nginx /api/health/ready failed"; ok=1; }
-  [ "$(http_code http://127.0.0.1/)" = "200" ] || { log "nginx / failed"; ok=1; }
+  [ "$(http_code /)" = "301" ] || { log "nginx http->https redirect failed"; ok=1; }
+  [ "$(https_code /api/health)" = "200" ] || { log "nginx https /api/health failed"; ok=1; }
+  [ "$(https_code /api/health/ready)" = "200" ] || { log "nginx https /api/health/ready failed"; ok=1; }
+  [ "$(https_code /)" = "200" ] || { log "nginx https / failed"; ok=1; }
   for p in /.env /.git/config /server/db.js /package.json; do
-    local c; c=$(http_code "http://127.0.0.1$p")
+    local c; c=$(https_code "$p")
     case "$c" in 403|404) ;; *) log "sensitive path $p returned $c"; ok=1 ;; esac
   done
   return $ok
@@ -250,11 +252,13 @@ EOF
 
   systemctl daemon-reload
   systemctl enable --now certbot-renew.timer
-  log "validating automatic renewal (dry-run)"
-  /usr/local/bin/certbot renew --dry-run
+  if [ "${2:-}" != "--skip-dry-run" ]; then
+    log "validating automatic renewal (dry-run)"
+    /usr/local/bin/certbot renew --dry-run
+  fi
 
   if [ -f "$APP_DIR/.env" ]; then
-    log "updating COOKIE_SECURE and PUBLIC_APP_URL in $APP_DIR/.env"
+    log "updating COOKIE_SECURE, PUBLIC_APP_URL, and CORS_ORIGIN in $APP_DIR/.env"
     python3 - "$APP_DIR/.env" "https://$domain" <<'PY'
 import sys
 from pathlib import Path
@@ -263,6 +267,7 @@ env_path = Path(sys.argv[1])
 public_url = sys.argv[2]
 lines = env_path.read_text(encoding="utf-8").splitlines()
 updates = {
+    "CORS_ORIGIN": "",
     "COOKIE_SECURE": "true",
     "PUBLIC_APP_URL": public_url,
 }
@@ -294,6 +299,6 @@ case "${1:-deploy}" in
   deploy) deploy ;;
   rollback) rollback ;;
   seed-org) seed_org ;;
-  setup-https) setup_https "${2:-$DOMAIN}" ;;
+  setup-https) setup_https "${2:-$DOMAIN}" "${3:-}" ;;
   *) fail "unknown command: $1 (expected: deploy | rollback | seed-org | setup-https)" ;;
 esac
