@@ -276,27 +276,63 @@ async function loadProjectMembersMap(projectIds, actor = null) {
   return map;
 }
 
-export async function listVisibleProjects(actor) {
+export async function listVisibleProjects(actor, { targetUser = null } = {}) {
   if (!actor) return [];
   const pool = getDbPool();
+  const viewingOther = Boolean(targetUser && Number(targetUser.id) !== Number(actor.id));
+  const subject = viewingOther ? targetUser : actor;
   let rows;
-  if (isSuperAdmin(actor)) {
-    [rows] = await pool.query(
-      `SELECT p.*, pm.member_role
-         FROM projects p
-         LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
-        ORDER BY p.status = 'active' DESC, p.updated_at DESC, p.id DESC`,
-      [actor.id]
-    );
+
+  if (!viewingOther) {
+    if (isSuperAdmin(actor)) {
+      [rows] = await pool.query(
+        `SELECT p.*, pm.member_role
+           FROM projects p
+           LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
+          ORDER BY p.status = 'active' DESC, p.updated_at DESC, p.id DESC`,
+        [actor.id]
+      );
+    } else {
+      [rows] = await pool.query(
+        `SELECT p.*, pm.member_role
+           FROM projects p
+           JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
+          ORDER BY p.status = 'active' DESC, p.updated_at DESC, p.id DESC`,
+        [actor.id]
+      );
+    }
+  } else if (isSuperAdmin(actor)) {
+    // Super admin previewing another user sees that user's exact project visibility.
+    if (isSuperAdmin(subject)) {
+      [rows] = await pool.query(
+        `SELECT p.*, pm.member_role
+           FROM projects p
+           LEFT JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
+          ORDER BY p.status = 'active' DESC, p.updated_at DESC, p.id DESC`,
+        [subject.id]
+      );
+    } else {
+      [rows] = await pool.query(
+        `SELECT p.*, pm.member_role
+           FROM projects p
+           JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
+          ORDER BY p.status = 'active' DESC, p.updated_at DESC, p.id DESC`,
+        [subject.id]
+      );
+    }
   } else {
+    // Non-super-admin manager previewing a subordinate: preserve strict project isolation
+    // by only returning projects where BOTH the subordinate and the manager are members.
     [rows] = await pool.query(
-      `SELECT p.*, pm.member_role
+      `SELECT p.*, pm_actor.member_role
          FROM projects p
-         JOIN project_members pm ON pm.project_id = p.id AND pm.user_id = ?
+         JOIN project_members pm_target ON pm_target.project_id = p.id AND pm_target.user_id = ?
+         JOIN project_members pm_actor ON pm_actor.project_id = p.id AND pm_actor.user_id = ?
         ORDER BY p.status = 'active' DESC, p.updated_at DESC, p.id DESC`,
-      [actor.id]
+      [subject.id, actor.id]
     );
   }
+
   if (!rows.length) return [];
   const membersMap = await loadProjectMembersMap(rows.map((r) => Number(r.id)), actor);
   return rows.map((row) => normalizeProject(row, membersMap.get(Number(row.id)) || []));

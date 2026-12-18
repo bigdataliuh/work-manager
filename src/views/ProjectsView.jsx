@@ -26,6 +26,9 @@ const KANBAN_MOVE_OPTIONS = [
 
 export function ProjectsView({
   currentUser,
+  workspaceUser = null,
+  isImpersonating = false,
+  readOnly = false,
   isSuperAdmin,
   canCreateProject,
   projects,
@@ -103,8 +106,10 @@ export function ProjectsView({
   const isArchivedProject = activeProject?.status === "archived";
 
   const canManageActive = Boolean(
-    activeProject && (isSuperAdmin || activeProject.memberRole === "lead")
+    !readOnly && activeProject && (isSuperAdmin || activeProject.memberRole === "lead")
   );
+  const viewerOwnerId = workspaceUser?.id || currentUser?.id;
+  const viewerOwnerName = workspaceUser?.displayName || workspaceUser?.username || "";
 
   const refreshBoard = useCallback(async () => {
     if (!effectiveProjectId) {
@@ -400,9 +405,13 @@ export function ProjectsView({
           <div className="card">
             <EmptyState
               icon={<Icon.Briefcase size={24} />}
-              title="你还没有加入任何跨部门项目组"
-              description="项目组用于将跨部门成员的专项任务聚合到一个隔离空间中：成员只能看到该项目下的任务，互不暴露其他部门或私人工作内容。"
-              actions={canCreateProject ? (
+              title={isImpersonating ? `${viewerOwnerName} 暂未加入任何项目组` : "你还没有加入任何项目组"}
+              description={
+                isImpersonating
+                  ? `当前正在预览 ${viewerOwnerName} 的项目视角。该成员未加入任何跨部门项目组，因此看不到其他项目看板。`
+                  : "项目组用于将跨部门成员的专项任务聚合到协作看板中：成员只能看到自己加入的项目任务，互不暴露其他部门工作内容。"
+              }
+              actions={!isImpersonating && canCreateProject ? (
                 <button type="button" className="btn btn-primary" onClick={openCreateModal}>
                   <Icon.Plus size={15} /> 创建第一个项目组
                 </button>
@@ -414,8 +423,10 @@ export function ProjectsView({
             {/* Project Switcher Rail */}
             <div className="card project-list-card">
               <div className="card-header">
-                <div className="card-title"><Icon.Briefcase size={15} /> 我的项目组 ({projects.length})</div>
-                {canCreateProject ? (
+                <div className="card-title">
+                  <Icon.Briefcase size={15} /> {isImpersonating ? `${viewerOwnerName} 的项目组` : "我的项目组"} ({projects.length})
+                </div>
+                {!isImpersonating && canCreateProject ? (
                   <button type="button" className="btn btn-primary btn-sm" onClick={openCreateModal}>
                     <Icon.Plus size={13} /> 新建
                   </button>
@@ -494,17 +505,17 @@ export function ProjectsView({
                       </div>
 
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {!isArchivedProject ? (
+                        {!isArchivedProject && !readOnly ? (
                           <button
                             type="button"
                             className="btn btn-primary btn-sm"
                             onClick={() => {
                               setNewTaskForm({
                                 name: "",
-                                category: categories[0] || "日常任务",
-                                priority: "高",
+                                category: categories[0] || "日常事务",
+                                priority: "中",
                                 status: "进行中",
-                                assigneeUserId: currentUser?.id ? String(currentUser.id) : "",
+                                assigneeUserId: viewerOwnerId ? String(viewerOwnerId) : "",
                                 deadlineDate: "",
                                 participants: "",
                                 description: ""
@@ -677,7 +688,7 @@ export function ProjectsView({
                             key={col.key}
                             className={`kanban-col ${dragOverCol === col.key ? "drag-over" : ""}`}
                             onDragOver={(e) => {
-                              if (isArchivedProject) return;
+                              if (isArchivedProject || readOnly) return;
                               e.preventDefault();
                               if (dragOverCol !== col.key) setDragOverCol(col.key);
                             }}
@@ -686,7 +697,7 @@ export function ProjectsView({
                               if (dragOverCol === col.key) setDragOverCol(null);
                             }}
                             onDrop={(e) => {
-                              if (isArchivedProject) return;
+                              if (isArchivedProject || readOnly) return;
                               e.preventDefault();
                               setDragOverCol(null);
                               if (dragTask) {
@@ -701,10 +712,11 @@ export function ProjectsView({
                             </div>
                             <div className="kanban-col-body">
                               {!col.tasks.length ? (
-                                <div className="kanban-empty">{isArchivedProject ? "暂无任务" : "拖拽任务至此列"}</div>
+                                <div className="kanban-empty">{isArchivedProject || readOnly ? "暂无任务" : "拖拽任务至此列"}</div>
                               ) : col.tasks.map((task) => {
-                                const isMine = task.workspaceUser?.id === currentUser?.id;
-                                const canDrag = !task.archived && !isArchivedProject;
+                                const isOwnerTask = task.workspaceUser?.id === viewerOwnerId;
+                                const canDrag = !task.archived && !isArchivedProject && !readOnly;
+                                const roleLabel = isImpersonating ? (isOwnerTask ? "其主责" : "协作成员") : (isOwnerTask ? "我的" : "共编");
                                 const currentColKey = task.blocked && task.status !== "已完成"
                                   ? "blocked"
                                   : (task.status === "已搁置" ? "进行中" : task.status);
@@ -751,7 +763,7 @@ export function ProjectsView({
                                         </span>
                                       </span>
                                       <span style={{ fontSize: 11, color: "var(--ink-faint)", flexShrink: 0 }} className="tabular">
-                                        {task.archived ? "只读归档" : `${isMine ? "我的" : "共编"}${task.version ? ` · v${task.version}` : ""}`}
+                                        {task.archived ? "只读归档" : `${roleLabel}${task.version ? ` · v${task.version}` : ""}`}
                                       </span>
                                     </div>
                                     {canDrag ? (
@@ -779,14 +791,14 @@ export function ProjectsView({
                         description="成员可点击右上角「新建项目任务」，或在个人工作台为任务选择所属项目组，任务会自动同步到此协同空间。"
                       />
                     ) : filteredTasks.map((task) => {
-                      const isMine = task.workspaceUser?.id === currentUser?.id;
+                      const isOwnerTask = task.workspaceUser?.id === viewerOwnerId;
                       return (
                         <div
                           key={`${task.workspaceUser?.id}-${task.id}-${task.archived ? "arch" : "live"}`}
                           className="project-task-card"
                           style={task.archived ? { opacity: 0.85 } : undefined}
                           onClick={() => {
-                            if (isMine && !task.archived) onOpenOwnTask?.(task.id);
+                            if (isOwnerTask && !task.archived) onOpenOwnTask?.(task.id);
                             else onOpenCollabTask?.({ workspaceUserId: task.workspaceUser?.id, taskId: task.id });
                           }}
                         >
@@ -821,7 +833,7 @@ export function ProjectsView({
                             </div>
                           </div>
                           <span className="btn btn-ghost btn-sm" style={{ flexShrink: 0 }}>
-                            {task.archived ? "查看快照" : (isMine ? "编辑" : "协作共编")} <Icon.ArrowRight size={13} />
+                            {task.archived ? "查看快照" : (readOnly ? "查看详情" : (isOwnerTask ? "编辑" : "协作共编"))} <Icon.ArrowRight size={13} />
                           </span>
                         </div>
                       );

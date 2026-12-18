@@ -65,6 +65,8 @@ import { TodayView } from "./views/TodayView.jsx";
 import { WeekView } from "./views/WeekView.jsx";
 
 const VALID_VIEWS = new Set(["today", "week", "tasks", "projects", "report", "team", "archive", "settings"]);
+// Self-perspective pages: navigating here while previewing/impersonating another colleague automatically exits preview.
+const SELF_ONLY_VIEWS = new Set(["team", "settings"]);
 
 function parseRouteHash(fallbackView = "today") {
   try {
@@ -586,6 +588,7 @@ function App() {
   const [mentionUsers, setMentionUsers] = useState([]);
   const [departments, setDepartments] = useState([]);
   const [projects, setProjects] = useState([]);
+  const projectsReqIdRef = useRef(0);
   const [aiStatus, setAiStatus] = useState(null);
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
@@ -803,23 +806,7 @@ function App() {
     return () => setUnauthorizedHandler(null);
   }, [resetAllUiState]);
 
-  // URL Hash sync (refresh & back/forward friendly)
-  useEffect(() => {
-    if (!currentUser || mustChangePassword) return undefined;
-    const onHashChange = () => {
-      const parsed = parseRouteHash(preferences.homeView || "today");
-      setView((prev) => (prev === parsed.view ? prev : parsed.view));
-      if (parsed.view === "projects" && parsed.param) {
-        const pid = Number(parsed.param);
-        if (pid) setSelectedProjectId(pid);
-      } else if (parsed.view === "settings" && parsed.param) {
-        setSettingsTab(parsed.param);
-      }
-    };
-    window.addEventListener("hashchange", onHashChange);
-    return () => window.removeEventListener("hashchange", onHashChange);
-  }, [currentUser, mustChangePassword, preferences.homeView]);
-
+  // URL Hash write sync (refresh & back/forward friendly)
   useEffect(() => {
     if (!currentUser || mustChangePassword) return;
     let nextHash = `#${view}`;
@@ -874,11 +861,17 @@ function App() {
     return list;
   }, []);
 
-  const refreshProjects = useCallback(async () => {
-    const list = await listProjects();
+  const refreshProjects = useCallback(async (overrideWorkspaceUserId = undefined) => {
+    const reqId = ++projectsReqIdRef.current;
+    const effectiveTargetId = overrideWorkspaceUserId !== undefined
+      ? overrideWorkspaceUserId
+      : (workspaceUser && currentUser && workspaceUser.id !== currentUser.id ? workspaceUser.id : null);
+    const list = await listProjects(effectiveTargetId);
+    if (reqId !== projectsReqIdRef.current) return list;
     setProjects(list);
+    setSelectedProjectId((prev) => (prev && list.some((p) => p.id === prev) ? prev : null));
     return list;
-  }, []);
+  }, [workspaceUser, currentUser]);
 
   const refreshAiStatus = useCallback(async () => {
     const status = await getAiStatus();
@@ -892,12 +885,11 @@ function App() {
       listMentionUsers(),
       listNotifications({ limit: 50, offset: 0 }),
       listDepartments(),
-      listProjects(),
       getAiStatus(),
       userCanAccessTeam ? listAdminUsers() : Promise.resolve(null)
     ]);
     if (!isActive()) return;
-    const [mentions, notifRes, deptRes, projRes, aiRes, admins] = results;
+    const [mentions, notifRes, deptRes, aiRes, admins] = results;
     if (mentions.status === "fulfilled") setMentionUsers(mentions.value);
     if (notifRes.status === "fulfilled") {
       setNotifications(notifRes.value.notifications);
@@ -905,7 +897,6 @@ function App() {
       setNotifHasMore(Boolean(notifRes.value.hasMore));
     }
     if (deptRes.status === "fulfilled") setDepartments(deptRes.value);
-    if (projRes.status === "fulfilled") setProjects(projRes.value);
     if (aiRes.status === "fulfilled") setAiStatus(aiRes.value);
     if (admins.status === "fulfilled" && admins.value) setAdminUsers(admins.value);
     if (results.some((r) => r.status === "rejected")) {
@@ -935,6 +926,15 @@ function App() {
     undoStackRef.current = [];
     redoStackRef.current = [];
   }, [backupOwner]);
+
+  // Keep visible projects synced to the active workspaceUser (own projects normally; target's projects when previewing)
+  const activeWorkspaceUserId = workspaceUser?.id || null;
+  useEffect(() => {
+    if (!currentUser?.id || !activeWorkspaceUserId || mustChangePassword) return undefined;
+    const targetId = activeWorkspaceUserId !== currentUser.id ? activeWorkspaceUserId : null;
+    refreshProjects(targetId).catch(() => {});
+    return undefined;
+  }, [currentUser?.id, activeWorkspaceUserId, mustChangePassword, refreshProjects]);
 
   // Polling notifications while tab is visible
   const currentUserId = currentUser?.id || null;
@@ -1109,13 +1109,15 @@ function App() {
     rawDispatch({ type: "loadRemote", data: defaultData() });
   }
 
-  const switchWorkspaceUser = useCallback(async (user, { targetView = "week", fromTeam = false } = {}) => {
+  const switchWorkspaceUser = useCallback(async (user, { targetView = "week", fromTeam = false, silent = false } = {}) => {
     if (!user) return;
     if (user.id !== workspaceUser?.id) {
       if (!mustChangePassword) {
         await sync.flushNow();
       }
       setWorkspaceUser(user);
+      setProjects([]);
+      setSelectedProjectId(null);
       setImpersonateEditMode(false);
       setEnteredFromTeam(Boolean(fromTeam && currentUser && user.id !== currentUser.id));
       setFilterCat("全部");
@@ -1123,15 +1125,43 @@ function App() {
       setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
       setPlanDrawer({ open: false, taskId: null, day: null });
       const returningOwn = currentUser && user.id === currentUser.id;
-      pushToast(
-        returningOwn
-          ? "已返回我的工作台"
-          : `已切换到 ${user.displayName || user.username} 的工作台（默认只读预览）`,
-        returningOwn ? "success" : "warning"
-      );
+      if (!silent) {
+        pushToast(
+          returningOwn
+            ? "已返回我的工作台"
+            : `已切换到 ${user.displayName || user.username} 的工作台（默认只读预览）`,
+          returningOwn ? "success" : "warning"
+        );
+      }
     }
     if (targetView) setView(targetView);
   }, [workspaceUser?.id, mustChangePassword, sync, currentUser, pushToast]);
+
+  // Central view navigator: entering self-only pages (team / settings) automatically exits impersonation preview.
+  const navigateToView = useCallback((nextView) => {
+    if (SELF_ONLY_VIEWS.has(nextView) && currentUser && workspaceUser && workspaceUser.id !== currentUser.id) {
+      switchWorkspaceUser(currentUser, { targetView: nextView, silent: true });
+      return;
+    }
+    setView(nextView);
+  }, [currentUser, workspaceUser, switchWorkspaceUser]);
+
+  // URL Hash read sync (browser Back / Forward also respects auto-exiting impersonation on self-only views)
+  useEffect(() => {
+    if (!currentUser || mustChangePassword) return undefined;
+    const onHashChange = () => {
+      const parsed = parseRouteHash(preferences.homeView || "today");
+      navigateToView(parsed.view);
+      if (parsed.view === "projects" && parsed.param) {
+        const pid = Number(parsed.param);
+        if (pid) setSelectedProjectId(pid);
+      } else if (parsed.view === "settings" && parsed.param) {
+        setSettingsTab(parsed.param);
+      }
+    };
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, [currentUser, mustChangePassword, preferences.homeView, navigateToView]);
 
   const handleOpenTask = useCallback((task) => {
     setTaskDrawer({ open: true, mode: "edit", taskId: task?.id || null, task });
@@ -1463,9 +1493,9 @@ function App() {
       { id: "act-week", group: "导航视图", label: "前往：周历排期", sub: "2", icon: <Icon.Calendar size={15} />, action: () => setView("week") },
       { id: "act-tasks", group: "导航视图", label: "前往：全部任务", sub: "3", icon: <Icon.ListTodo size={15} />, action: () => setView("tasks") },
       { id: "act-projects", group: "导航视图", label: "前往：项目空间（跨部门协作）", sub: "4", icon: <Icon.Briefcase size={15} />, action: () => setView("projects") },
-      ...(canAccessTeam ? [{ id: "act-team", group: "导航视图", label: "前往：团队总览", icon: <Icon.Users size={15} />, action: () => setView("team") }] : []),
-      { id: "act-archive", group: "导航视图", label: "前往：已完结归档", icon: <Icon.Archive size={15} />, action: () => setView("archive") },
-      { id: "act-settings", group: "导航视图", label: "打开：设置中心（钉钉 / AI / 历史恢复）", icon: <Icon.Settings size={15} />, action: () => setView("settings") },
+      ...(canAccessTeam ? [{ id: "act-team", group: "导航视图", label: "前往：团队总览", icon: <Icon.Users size={15} />, action: () => navigateToView("team") }] : []),
+      { id: "act-archive", group: "导航视图", label: "前往：已完结归档", icon: <Icon.Archive size={15} />, action: () => navigateToView("archive") },
+      { id: "act-settings", group: "导航视图", label: "打开：设置中心（钉钉 / AI / 历史恢复）", icon: <Icon.Settings size={15} />, action: () => navigateToView("settings") },
       { id: "act-theme-dark", group: "外观偏好", label: "切换深色模式", icon: <Icon.Moon size={15} />, action: () => preferences.setThemeMode("dark") },
       { id: "act-theme-light", group: "外观偏好", label: "切换浅色模式", icon: <Icon.Sun size={15} />, action: () => preferences.setThemeMode("light") }
     ];
@@ -1530,7 +1560,7 @@ function App() {
       });
     }
     return list;
-  }, [currentUser, isReadOnlyWorkspace, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser]);
+  }, [currentUser, isReadOnlyWorkspace, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser, navigateToView]);
 
   // ---- Settings Handlers ----
 
@@ -1921,6 +1951,9 @@ function App() {
   const renderProjects = () => (
     <ProjectsView
       currentUser={currentUser}
+      workspaceUser={workspaceUser}
+      isImpersonating={isImpersonating}
+      readOnly={isReadOnlyWorkspace}
       isSuperAdmin={isSuperAdmin}
       canCreateProject={canAccessTeam}
       projects={projects}
@@ -2106,7 +2139,12 @@ function App() {
     today: { title: "今日聚焦", sub: `${todayKey} · 临时待办、今日推进与协同提醒` },
     week: { title: "周历排期", sub: `${fmtDate(days[0])} - ${fmtDate(days[6])}` },
     tasks: { title: "全部任务", sub: `共 ${data.tasks.length} 项活跃任务` },
-    projects: { title: "项目空间", sub: `已加入 ${projects.length} 个跨部门隔离项目组` },
+    projects: {
+      title: "项目空间",
+      sub: isImpersonating
+        ? `${workspaceUser.displayName || workspaceUser.username} 已加入 ${projects.length} 个项目组`
+        : `已加入 ${projects.length} 个项目组`
+    },
     report: { title: "工作汇报", sub: "日报 / 周报 / 月报 · 个人、部门与项目汇总 · AI 润色与钉钉直推" },
     team: { title: "团队总览", sub: isSuperAdmin ? "全公司成员负荷、阻塞与风险穿透" : `${currentUser.departmentName || "本部门"}成员负荷与进展` },
     archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
@@ -2134,7 +2172,7 @@ function App() {
           adminUsers={adminUsers}
           projects={projects}
           view={view}
-          setView={setView}
+          setView={navigateToView}
           data={data}
           filteredTasks={filteredTasks}
           todayKey={todayKey}
@@ -2268,7 +2306,7 @@ function App() {
               </button>
 
               {canAccessTeam ? (
-                <button type="button" className={`nav-item ${view === "team" ? "active" : ""}`} title="团队总览" onClick={() => setView("team")}>
+                <button type="button" className={`nav-item ${view === "team" ? "active" : ""}`} title="团队总览" onClick={() => navigateToView("team")}>
                   <Icon.Users size={16} />
                   {!sidebarCollapsed ? <span className="nav-item-label">团队总览</span> : null}
                 </button>
@@ -2298,7 +2336,7 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "settings" ? "active" : ""}`} title="设置中心" onClick={() => setView("settings")}>
+              <button type="button" className={`nav-item ${view === "settings" ? "active" : ""}`} title="设置中心" onClick={() => navigateToView("settings")}>
                 <Icon.Settings size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">设置中心</span> : null}
               </button>

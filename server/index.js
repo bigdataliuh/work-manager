@@ -931,7 +931,14 @@ app.delete("/api/departments/:id", requireAuth, requireSuperAdmin, async (reques
 
 app.get("/api/projects", requireAuth, async (request, response, next) => {
   try {
-    response.json({ projects: await listVisibleProjects(request.user) });
+    const targetUserId = await resolveStateUserId(request, response);
+    if (!targetUserId) return;
+    if (targetUserId === request.user.id) {
+      response.json({ projects: await listVisibleProjects(request.user) });
+      return;
+    }
+    const targetUser = await getUserById(targetUserId);
+    response.json({ projects: await listVisibleProjects(request.user, { targetUser }) });
   } catch (error) {
     next(error);
   }

@@ -182,8 +182,9 @@ export async function deleteDepartment(id) {
   return request(`/departments/${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
-export async function listProjects() {
-  const json = await request("/projects");
+export async function listProjects(workspaceUserId = null) {
+  const query = workspaceUserId ? `?userId=${encodeURIComponent(workspaceUserId)}` : "";
+  const json = await request(`/projects${query}`);
   return json.projects || [];
 }
 
