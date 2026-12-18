@@ -1,10 +1,14 @@
 import React, { useMemo, useRef, useState } from "react";
 import { catColor, dateKey, dayLabel, getCellItems } from "../data.js";
 import { Icon } from "../components/Icons.jsx";
+import { MentionInput } from "../components/MentionInput.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
 
 const WeekTaskRow = React.memo(function WeekTaskRow({
   task,
+  categoryColors,
+  projectById,
+  mentionUsers,
   days,
   todayKey,
   muted,
@@ -23,7 +27,8 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
   onDropOnCell
 }) {
   const [inlineText, setInlineText] = useState("");
-  const accent = catColor(task.category);
+  const accent = catColor(task.category, categoryColors);
+  const project = task.projectId ? projectById?.get(Number(task.projectId)) : null;
   const inputRef = useRef(null);
 
   function submitInline(day) {
@@ -55,6 +60,13 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
         <div className="week-task-meta">
           <PriorityBadge priority={task.priority} />
           <StatusBadge status={task.status} />
+          {task.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
+          {project ? (
+            <span className="badge-project">
+              <span className="pill-dot" style={{ background: project.color }} />
+              {project.name}
+            </span>
+          ) : null}
           <DeadlineChip task={task} todayKey={todayKey} />
         </div>
         {task.responsible || task.participants ? (
@@ -135,13 +147,14 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
 
             {isAdding ? (
               <div className="inline-add-box" onClick={(event) => event.stopPropagation()}>
-                <input
-                  ref={inputRef}
+                <MentionInput
+                  inputRef={inputRef}
                   className="inline-add-input"
+                  users={mentionUsers}
                   value={inlineText}
                   autoFocus
-                  placeholder="输入计划，回车保存…"
-                  onChange={(event) => setInlineText(event.target.value)}
+                  placeholder="输入计划，打 @ 选同事，回车保存…"
+                  onChange={setInlineText}
                   onKeyDown={(event) => {
                     if (event.key === "Enter") {
                       event.preventDefault();
@@ -152,23 +165,35 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
                       onCancelInlineAdd();
                     }
                   }}
-                  onBlur={() => submitInline(day)}
                 />
                 <div className="inline-add-hint">
                   <span>Enter 保存 · Esc 取消</span>
-                  <button
-                    type="button"
-                    className="btn btn-ghost btn-sm"
-                    style={{ height: 20, padding: "0 4px", fontSize: 11 }}
-                    onMouseDown={(event) => {
-                      event.preventDefault();
-                      setInlineText("");
-                      onCancelInlineAdd();
-                      onOpenPlanDrawer(task.id, day);
-                    }}
-                  >
-                    详细
-                  </button>
+                  <div style={{ display: "flex", gap: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ height: 20, padding: "0 4px", fontSize: 11 }}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        submitInline(day);
+                      }}
+                    >
+                      保存
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ height: 20, padding: "0 4px", fontSize: 11 }}
+                      onMouseDown={(event) => {
+                        event.preventDefault();
+                        setInlineText("");
+                        onCancelInlineAdd();
+                        onOpenPlanDrawer(task.id, day);
+                      }}
+                    >
+                      详细
+                    </button>
+                  </div>
                 </div>
               </div>
             ) : items?.length ? (
@@ -212,6 +237,9 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
 
 export function WeekView({
   categories,
+  categoryColors,
+  projects = [],
+  mentionUsers = [],
   filteredTasks,
   allTasksCount,
   days,
@@ -236,6 +264,11 @@ export function WeekView({
   const [inlineCell, setInlineCell] = useState(null);
   const [dragSource, setDragSource] = useState(null);
   const [dragTarget, setDragTarget] = useState(null);
+
+  const projectById = useMemo(
+    () => new Map(projects.map((p) => [Number(p.id), p])),
+    [projects]
+  );
 
   const weekStart = dateKey(days[0]);
   const weekEnd = dateKey(days[6]);
@@ -318,7 +351,7 @@ export function WeekView({
         <div className="pill-strip">
           {["全部", ...categories].map((category) => {
             const active = filterCat === category;
-            const color = category === "全部" ? null : catColor(category);
+            const color = category === "全部" ? null : catColor(category, categoryColors);
             return (
               <button
                 key={category}
@@ -412,7 +445,7 @@ export function WeekView({
               <div className="week-grid-row">
                 <div className="week-cat-bar">
                   <div className="week-cat-left">
-                    <span className="pill-dot" style={{ background: catColor(category) }} />
+                    <span className="pill-dot" style={{ background: catColor(category, categoryColors) }} />
                     <span>{category}</span>
                     <span className="badge badge-neutral tabular">{total}</span>
                   </div>
@@ -432,6 +465,9 @@ export function WeekView({
                 <WeekTaskRow
                   key={task.id}
                   task={task}
+                  categoryColors={categoryColors}
+                  projectById={projectById}
+                  mentionUsers={mentionUsers}
                   days={days}
                   todayKey={todayKey}
                   muted={false}
@@ -455,6 +491,9 @@ export function WeekView({
                 <WeekTaskRow
                   key={task.id}
                   task={task}
+                  categoryColors={categoryColors}
+                  projectById={projectById}
+                  mentionUsers={mentionUsers}
                   days={days}
                   todayKey={todayKey}
                   muted

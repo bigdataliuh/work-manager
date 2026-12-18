@@ -1,15 +1,61 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { buildWorkReport, dateKey, getMonday, shiftDayKey } from "../data.js";
+import { aiPolishReport, getTeamReport, listDingTalkWebhooks, pushReportToDingTalk } from "../sync.js";
 import { Icon } from "../components/Icons.jsx";
 
-export function ReportView({ data, todayKey, authorName, onToast }) {
-  const [mode, setMode] = useState("daily"); // daily | weekly
+export function ReportView({
+  data,
+  todayKey,
+  authorName,
+  canAccessTeam,
+  isSuperAdmin,
+  departments = [],
+  projects = [],
+  initialScope = "personal", // "personal" | "department" | "project"
+  initialProjectId = null,
+  onToast
+}) {
+  const [scope, setScope] = useState(initialScope);
+  const [departmentId, setDepartmentId] = useState("");
+  const [projectId, setProjectId] = useState(() => (initialProjectId ? String(initialProjectId) : (projects[0] ? String(projects[0].id) : "")));
+  const [groupBy, setGroupBy] = useState("member"); // member | category
+
+  const [mode, setMode] = useState("weekly"); // daily | weekly
   const [dayKey, setDayKey] = useState(todayKey);
   const [weekOffset, setWeekOffset] = useState(0);
   const [format, setFormat] = useState("chat"); // chat | markdown | compact
   const [includeUpcoming, setIncludeUpcoming] = useState(true);
   const [includeRisks, setIncludeRisks] = useState(true);
   const [copied, setCopied] = useState(false);
+
+  // Remote team/project report
+  const [remoteReport, setRemoteReport] = useState(null);
+  const [remoteLoading, setRemoteLoading] = useState(false);
+
+  // AI Polish state
+  const [aiStyle, setAiStyle] = useState("executive"); // executive | team | dingtalk
+  const [aiBusy, setAiBusy] = useState(false);
+  const [aiInsights, setAiInsights] = useState(null);
+
+  // DingTalk Push state
+  const [webhooks, setWebhooks] = useState([]);
+  const [selectedWebhookId, setSelectedWebhookId] = useState("");
+  const [pushBusy, setPushBusy] = useState(false);
+
+  useEffect(() => {
+    if (initialScope) setScope(initialScope);
+    if (initialProjectId) setProjectId(String(initialProjectId));
+  }, [initialScope, initialProjectId]);
+
+  useEffect(() => {
+    listDingTalkWebhooks()
+      .then((res) => {
+        const list = (res?.webhooks || []).filter((w) => w.isEnabled);
+        setWebhooks(list);
+        if (list.length && !selectedWebhookId) setSelectedWebhookId(String(list[0].id));
+      })
+      .catch(() => {});
+  }, [selectedWebhookId]);
 
   const { weekStart, weekEnd } = useMemo(() => {
     const mon = getMonday(new Date(`${todayKey}T00:00:00`));
@@ -18,7 +64,7 @@ export function ReportView({ data, todayKey, authorName, onToast }) {
     return { weekStart: start, weekEnd: shiftDayKey(start, 6) };
   }, [todayKey, weekOffset]);
 
-  const generated = useMemo(() => buildWorkReport(data, {
+  const personalGenerated = useMemo(() => buildWorkReport(data, {
     mode,
     dayKey,
     weekStart,
@@ -29,10 +75,47 @@ export function ReportView({ data, todayKey, authorName, onToast }) {
     authorName
   }), [data, mode, dayKey, weekStart, weekEnd, format, includeUpcoming, includeRisks, authorName]);
 
-  const [draft, setDraft] = useState(generated.text);
+  const effectiveProjectId = projectId || (projects[0] ? String(projects[0].id) : "");
+
+  const loadRemoteReport = useCallback(async () => {
+    if (scope === "personal") return;
+    if (scope === "project" && !effectiveProjectId) return;
+    setRemoteLoading(true);
+    try {
+      const res = await getTeamReport({
+        scope,
+        departmentId: scope === "department" && departmentId ? Number(departmentId) : undefined,
+        projectId: scope === "project" ? Number(effectiveProjectId) : undefined,
+        mode,
+        dayKey,
+        weekStart,
+        weekEnd,
+        groupBy,
+        format,
+        includeUpcoming,
+        includeRisks
+      });
+      setRemoteReport(res);
+    } catch (err) {
+      onToast?.(err?.message || "汇总汇报生成失败", "error");
+    } finally {
+      setRemoteLoading(false);
+    }
+  }, [scope, departmentId, effectiveProjectId, mode, dayKey, weekStart, weekEnd, groupBy, format, includeUpcoming, includeRisks, onToast]);
+
   useEffect(() => {
-    setDraft(generated.text);
-  }, [generated.text]);
+    loadRemoteReport();
+  }, [loadRemoteReport]);
+
+  const activeGenerated = scope === "personal"
+    ? personalGenerated
+    : (remoteReport || { text: remoteLoading ? "正在汇总团队进展…" : "", stats: { doneCount: 0, inProgressCount: 0, nextPlanCount: 0, riskCount: 0 } });
+
+  const [draft, setDraft] = useState(activeGenerated.text);
+  useEffect(() => {
+    setDraft(activeGenerated.text || "");
+    setAiInsights(null);
+  }, [activeGenerated.text]);
 
   async function copyReport() {
     try {
@@ -42,6 +125,49 @@ export function ReportView({ data, todayKey, authorName, onToast }) {
       window.setTimeout(() => setCopied(false), 2000);
     } catch {
       onToast?.("复制失败，请手动全选复制", "warning");
+    }
+  }
+
+  async function handleAiPolish() {
+    if (!draft.trim() || aiBusy) return;
+    setAiBusy(true);
+    try {
+      const scopeLabel = scope === "personal" ? "个人" : scope === "project" ? "项目组" : "部门/团队";
+      const res = await aiPolishReport({
+        rawReport: draft,
+        mode,
+        style: aiStyle,
+        scopeLabel
+      });
+      setDraft(res.polishedText);
+      setAiInsights({
+        model: res.model,
+        highlights: res.highlights || [],
+        risks: res.risks || [],
+        nextSuggestions: res.nextSuggestions || []
+      });
+      onToast?.("AI 已完成汇报润色与复盘提炼");
+    } catch (err) {
+      onToast?.(err?.message || "AI 润色失败", "error");
+    } finally {
+      setAiBusy(false);
+    }
+  }
+
+  async function handlePushDingTalk() {
+    if (!selectedWebhookId || !draft.trim() || pushBusy) return;
+    setPushBusy(true);
+    try {
+      const firstLine = draft.split("\n").find((l) => l.trim()) || "工作汇报";
+      const res = await pushReportToDingTalk(Number(selectedWebhookId), {
+        title: firstLine.replace(/^#+\s*/, ""),
+        text: draft
+      });
+      onToast?.(`已推送到钉钉群「${res.webhookName}」`);
+    } catch (err) {
+      onToast?.(err?.message || "钉钉推送失败", "error");
+    } finally {
+      setPushBusy(false);
     }
   }
 
@@ -58,21 +184,64 @@ export function ReportView({ data, todayKey, authorName, onToast }) {
               </div>
             </div>
             <div className="card-body">
+              {/* Scope Switcher */}
+              {(canAccessTeam || projects.length > 0) ? (
+                <div className="field">
+                  <span className="field-label">汇总范围</span>
+                  <div className="segmented full">
+                    <button type="button" className={`segmented-item ${scope === "personal" ? "active" : ""}`} onClick={() => setScope("personal")}>
+                      个人
+                    </button>
+                    {canAccessTeam ? (
+                      <button type="button" className={`segmented-item ${scope === "department" ? "active" : ""}`} onClick={() => setScope("department")}>
+                        部门汇总
+                      </button>
+                    ) : null}
+                    {projects.length > 0 ? (
+                      <button type="button" className={`segmented-item ${scope === "project" ? "active" : ""}`} onClick={() => setScope("project")}>
+                        项目汇总
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+              ) : null}
+
+              {scope === "department" && isSuperAdmin && departments.length > 0 ? (
+                <div className="field">
+                  <label className="field-label" htmlFor="report-dept">选择部门</label>
+                  <select id="report-dept" className="field-select" value={departmentId} onChange={(e) => setDepartmentId(e.target.value)}>
+                    <option value="">全公司汇总</option>
+                    {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
+                  </select>
+                </div>
+              ) : null}
+
+              {scope === "project" ? (
+                <div className="field">
+                  <label className="field-label" htmlFor="report-proj">选择项目组</label>
+                  <select id="report-proj" className="field-select" value={effectiveProjectId} onChange={(e) => setProjectId(e.target.value)}>
+                    {projects.map((p) => <option key={p.id} value={String(p.id)}>{p.name}</option>)}
+                  </select>
+                </div>
+              ) : null}
+
+              {scope !== "personal" ? (
+                <div className="field">
+                  <span className="field-label">聚合维度</span>
+                  <div className="segmented full">
+                    <button type="button" className={`segmented-item ${groupBy === "member" ? "active" : ""}`} onClick={() => setGroupBy("member")}>按成员</button>
+                    <button type="button" className={`segmented-item ${groupBy === "category" ? "active" : ""}`} onClick={() => setGroupBy("category")}>按分类</button>
+                  </div>
+                </div>
+              ) : null}
+
               <div className="field">
                 <span className="field-label">汇报周期</span>
                 <div className="segmented full">
-                  <button
-                    type="button"
-                    className={`segmented-item ${mode === "daily" ? "active" : ""}`}
-                    onClick={() => setMode("daily")}
-                  >
+                  <button type="button" className={`segmented-item ${mode === "daily" ? "active" : ""}`} onClick={() => setMode("daily")}>
                     工作日报
                   </button>
-                  <button
-                    type="button"
-                    className={`segmented-item ${mode === "weekly" ? "active" : ""}`}
-                    onClick={() => setMode("weekly")}
-                  >
+                  <button type="button" className={`segmented-item ${mode === "weekly" ? "active" : ""}`} onClick={() => setMode("weekly")}>
                     工作周报
                   </button>
                 </div>
@@ -82,13 +251,7 @@ export function ReportView({ data, todayKey, authorName, onToast }) {
                 <div className="field">
                   <label className="field-label" htmlFor="report-date">统计日期</label>
                   <div style={{ display: "flex", gap: 6 }}>
-                    <input
-                      id="report-date"
-                      type="date"
-                      className="field-input"
-                      value={dayKey}
-                      onChange={(event) => setDayKey(event.target.value)}
-                    />
+                    <input id="report-date" type="date" className="field-input" value={dayKey} onChange={(event) => setDayKey(event.target.value)} />
                     <button type="button" className="btn btn-secondary" onClick={() => setDayKey(todayKey)}>今日</button>
                   </div>
                 </div>
@@ -117,12 +280,7 @@ export function ReportView({ data, todayKey, authorName, onToast }) {
                     { key: "markdown", label: "Markdown" },
                     { key: "compact", label: "精简版" }
                   ].map((item) => (
-                    <button
-                      key={item.key}
-                      type="button"
-                      className={`segmented-item ${format === item.key ? "active" : ""}`}
-                      onClick={() => setFormat(item.key)}
-                    >
+                    <button key={item.key} type="button" className={`segmented-item ${format === item.key ? "active" : ""}`} onClick={() => setFormat(item.key)}>
                       {item.label}
                     </button>
                   ))}
@@ -134,56 +292,120 @@ export function ReportView({ data, todayKey, authorName, onToast }) {
                 <input type="checkbox" checked={includeUpcoming} onChange={(e) => setIncludeUpcoming(e.target.checked)} />
               </label>
               <label className="toggle-row">
-                <span>包含风险与临期提醒</span>
+                <span>包含阻塞与临期预警</span>
                 <input type="checkbox" checked={includeRisks} onChange={(e) => setIncludeRisks(e.target.checked)} />
               </label>
 
               <div style={{ marginTop: 14, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <div className="stat-pill">
-                  <span className="stat-pill-val tabular success">{generated.stats.doneCount}</span>
+                  <span className="stat-pill-val tabular success">{activeGenerated.stats.doneCount}</span>
                   <span className="stat-pill-label">已完成项</span>
                 </div>
                 <div className="stat-pill">
-                  <span className="stat-pill-val tabular accent">{generated.stats.inProgressCount}</span>
+                  <span className="stat-pill-val tabular accent">{activeGenerated.stats.inProgressCount}</span>
                   <span className="stat-pill-label">推进中项</span>
                 </div>
                 <div className="stat-pill">
-                  <span className="stat-pill-val tabular">{generated.stats.nextPlanCount}</span>
+                  <span className="stat-pill-val tabular">{activeGenerated.stats.nextPlanCount}</span>
                   <span className="stat-pill-label">下阶段计划</span>
                 </div>
                 <div className="stat-pill">
-                  <span className={`stat-pill-val tabular ${generated.stats.riskCount ? "danger" : ""}`}>{generated.stats.riskCount}</span>
-                  <span className="stat-pill-label">临期预警</span>
+                  <span className={`stat-pill-val tabular ${activeGenerated.stats.riskCount ? "danger" : ""}`}>{activeGenerated.stats.riskCount}</span>
+                  <span className="stat-pill-label">风险 / 阻塞</span>
                 </div>
+              </div>
+
+              {/* AI Polish Control */}
+              <div style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--border)" }}>
+                <span className="field-label">AI 智能润色风格（滴答清单同款复盘）</span>
+                <div className="segmented full" style={{ marginBottom: 8 }}>
+                  {[
+                    { key: "executive", label: "管理层版" },
+                    { key: "team", label: "团队同步" },
+                    { key: "dingtalk", label: "钉钉简版" }
+                  ].map((s) => (
+                    <button key={s.key} type="button" className={`segmented-item ${aiStyle === s.key ? "active" : ""}`} onClick={() => setAiStyle(s.key)}>
+                      {s.label}
+                    </button>
+                  ))}
+                </div>
+                <button type="button" className="btn btn-ai btn-block" disabled={aiBusy || remoteLoading || !draft.trim()} onClick={handleAiPolish}>
+                  <Icon.Sparkles size={14} /> {aiBusy ? "AI 正在提炼与润色…" : "AI 一键润色与复盘"}
+                </button>
               </div>
             </div>
           </div>
 
-          {/* Live Editable Preview */}
-          <div className="card">
-            <div className="card-header">
-              <div className="card-title">
-                <Icon.FileText size={15} />
-                <span>汇报预览（可直接微调后复制）</span>
-              </div>
-              <div style={{ display: "flex", gap: 8 }}>
-                {draft !== generated.text ? (
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => setDraft(generated.text)}>
-                    <Icon.RotateCcw size={13} /> 重置生成内容
+          {/* Live Editable Preview + DingTalk Push */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div className="card">
+              <div className="card-header" style={{ flexWrap: "wrap" }}>
+                <div className="card-title">
+                  <Icon.FileText size={15} />
+                  <span>汇报预览（支持微调、AI 润色、一键发钉钉）</span>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+                  {draft !== activeGenerated.text ? (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setDraft(activeGenerated.text || ""); setAiInsights(null); }}>
+                      <Icon.RotateCcw size={13} /> 还原原文
+                    </button>
+                  ) : null}
+                  {webhooks.length > 0 ? (
+                    <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                      <select
+                        className="workspace-switcher"
+                        aria-label="选择钉钉群机器人"
+                        value={selectedWebhookId}
+                        onChange={(e) => setSelectedWebhookId(e.target.value)}
+                      >
+                        {webhooks.map((w) => <option key={w.id} value={String(w.id)}>{w.name}</option>)}
+                      </select>
+                      <button type="button" className="btn btn-secondary btn-sm" disabled={pushBusy || !draft.trim()} onClick={handlePushDingTalk}>
+                        <Icon.Send size={13} /> {pushBusy ? "推送中…" : "推钉钉群"}
+                      </button>
+                    </div>
+                  ) : null}
+                  <button type="button" className="btn btn-primary" onClick={copyReport}>
+                    {copied ? <Icon.Check size={15} /> : <Icon.Copy size={15} />}
+                    {copied ? "已复制" : "一键复制"}
                   </button>
-                ) : null}
-                <button type="button" className="btn btn-primary" onClick={copyReport}>
-                  {copied ? <Icon.Check size={15} /> : <Icon.Copy size={15} />}
-                  {copied ? "已复制" : "一键复制"}
-                </button>
+                </div>
               </div>
+              <textarea
+                className="report-textarea"
+                aria-label="汇报内容"
+                value={draft}
+                onChange={(event) => setDraft(event.target.value)}
+              />
             </div>
-            <textarea
-              className="report-textarea"
-              aria-label="汇报内容"
-              value={draft}
-              onChange={(event) => setDraft(event.target.value)}
-            />
+
+            {aiInsights ? (
+              <div className="card" style={{ padding: "14px 18px" }}>
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 10 }}>
+                  <span className="ai-badge"><Icon.Sparkles size={12} /> AI 复盘洞察（{aiInsights.model}）</span>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12, fontSize: 12.5 }}>
+                  {aiInsights.highlights?.length ? (
+                    <div>
+                      <div style={{ fontWeight: 700, color: "var(--success-text)", marginBottom: 4 }}>✨ 核心亮点</div>
+                      {aiInsights.highlights.map((h, i) => <div key={i} style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>· {h}</div>)}
+                    </div>
+                  ) : null}
+                  {aiInsights.risks?.length ? (
+                    <div>
+                      <div style={{ fontWeight: 700, color: "var(--danger-text)", marginBottom: 4 }}>⚠️ 需关注风险</div>
+                      {aiInsights.risks.map((r, i) => <div key={i} style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>· {r}</div>)}
+                    </div>
+                  ) : null}
+                  {aiInsights.nextSuggestions?.length ? (
+                    <div>
+                      <div style={{ fontWeight: 700, color: "var(--accent)", marginBottom: 4 }}>🎯 下阶段建议</div>
+                      {aiInsights.nextSuggestions.map((s, i) => <div key={i} style={{ color: "var(--ink-secondary)", lineHeight: 1.55 }}>· {s}</div>)}
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
           </div>
         </div>
       </div>

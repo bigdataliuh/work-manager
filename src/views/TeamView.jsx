@@ -3,16 +3,32 @@ import { getTeamOverview } from "../sync.js";
 import { Icon } from "../components/Icons.jsx";
 import { Avatar, EmptyState, PriorityBadge } from "../components/UI.jsx";
 
-export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelectWorkspace, onToast }) {
+export function TeamView({
+  todayKey,
+  weekStart,
+  weekEnd,
+  currentUser,
+  isSuperAdmin,
+  departments = [],
+  onSelectWorkspace,
+  onGoToDepartmentReport,
+  onToast
+}) {
   const [members, setMembers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
-  const [sortBy, setSortBy] = useState("load"); // load | overdue | name
+  const [departmentId, setDepartmentId] = useState("");
+  const [sortBy, setSortBy] = useState("load"); // load | blocked | overdue | name
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await getTeamOverview({ today: todayKey, weekStart, weekEnd });
+      const list = await getTeamOverview({
+        today: todayKey,
+        weekStart,
+        weekEnd,
+        departmentId: departmentId ? Number(departmentId) : undefined
+      });
       setMembers(list);
     } catch (error) {
       console.error(error);
@@ -20,7 +36,7 @@ export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelect
     } finally {
       setLoading(false);
     }
-  }, [todayKey, weekStart, weekEnd, onToast]);
+  }, [todayKey, weekStart, weekEnd, departmentId, onToast]);
 
   useEffect(() => {
     refresh();
@@ -31,18 +47,21 @@ export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelect
     let todayTotal = 0;
     let todayDone = 0;
     let overdue = 0;
+    let blocked = 0;
     for (const m of members) {
       activeTasks += m.activeTaskCount;
       todayTotal += m.todayPlanTotal;
       todayDone += m.todayPlanDone;
       overdue += m.overdueCount;
+      blocked += m.blockedCount || 0;
     }
     return {
       memberCount: members.length,
       activeTasks,
       todayRate: todayTotal > 0 ? Math.round((todayDone / todayTotal) * 100) : null,
       todaySummary: `${todayDone}/${todayTotal}`,
-      overdue
+      overdue,
+      blocked
     };
   }, [members]);
 
@@ -53,10 +72,12 @@ export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelect
       return (
         String(m.user.displayName || "").toLowerCase().includes(q) ||
         String(m.user.username || "").toLowerCase().includes(q) ||
+        String(m.user.departmentName || "").toLowerCase().includes(q) ||
         m.topTasks.some((t) => String(t.name || "").toLowerCase().includes(q))
       );
     });
     return [...list].sort((a, b) => {
+      if (sortBy === "blocked") return ((b.blockedCount || 0) - (a.blockedCount || 0)) || (b.overdueCount - a.overdueCount);
       if (sortBy === "overdue") return (b.overdueCount - a.overdueCount) || (b.highPriorityCount - a.highPriorityCount);
       if (sortBy === "name") return (a.user.displayName || a.user.username).localeCompare(b.user.displayName || b.user.username, "zh-CN");
       return (b.todayPlanTotal - a.todayPlanTotal) || (b.activeTaskCount - a.activeTaskCount);
@@ -68,7 +89,7 @@ export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelect
       <div className="stage-container">
         <div className="kpi-grid">
           <div className="card kpi-card">
-            <span className="kpi-label"><Icon.Users size={14} /> 团队成员</span>
+            <span className="kpi-label"><Icon.Users size={14} /> {isSuperAdmin ? "可见成员" : `${currentUser?.departmentName || "本部门"}成员`}</span>
             <span className="kpi-value tabular">{kpis.memberCount}</span>
           </div>
           <div className="card kpi-card">
@@ -83,26 +104,48 @@ export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelect
             </span>
           </div>
           <div className="card kpi-card">
-            <span className="kpi-label"><Icon.Alert size={14} /> 逾期任务数</span>
-            <span className="kpi-value tabular" style={{ color: kpis.overdue > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
-              {kpis.overdue}
+            <span className="kpi-label"><Icon.AlertOctagon size={14} /> 阻塞 / 逾期</span>
+            <span className="kpi-value tabular" style={{ color: (kpis.blocked + kpis.overdue) > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
+              {kpis.blocked} / {kpis.overdue}
             </span>
           </div>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
-          <div className="search-box">
-            <Icon.Search size={14} className="search-box-icon" />
-            <input
-              value={query}
-              onChange={(event) => setQuery(event.target.value)}
-              placeholder="搜索成员姓名或任务…"
-              aria-label="搜索团队成员"
-            />
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <div className="search-box">
+              <Icon.Search size={14} className="search-box-icon" />
+              <input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="搜索成员、部门或任务…"
+                aria-label="搜索团队成员"
+              />
+            </div>
+            {isSuperAdmin && departments.length > 0 ? (
+              <select
+                className="workspace-switcher"
+                aria-label="按部门隔离筛选"
+                value={departmentId}
+                onChange={(e) => setDepartmentId(e.target.value)}
+              >
+                <option value="">全公司部门</option>
+                {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
+              </select>
+            ) : currentUser?.departmentName ? (
+              <span className="badge badge-active">
+                <Icon.Building size={12} /> 部门隔离视角：{currentUser.departmentName}
+              </span>
+            ) : null}
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="button" className="btn btn-primary" onClick={onGoToDepartmentReport}>
+              <Icon.FileText size={14} /> 一键生成汇总周报
+            </button>
             <select className="workspace-switcher" value={sortBy} onChange={(e) => setSortBy(e.target.value)} aria-label="排序方式">
               <option value="load">按今日负荷排序</option>
+              <option value="blocked">按阻塞告警排序</option>
               <option value="overdue">按逾期风险排序</option>
               <option value="name">按姓名排序</option>
             </select>
@@ -120,23 +163,25 @@ export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelect
           <EmptyState
             icon={<Icon.Users size={22} />}
             title="没有匹配的团队成员"
-            description="试试清空搜索词，或在设置中心创建团队账号。"
+            description="试试清空搜索词，或在设置中心配置部门与成员账号。"
           />
         ) : (
           <div className="member-grid">
             {filtered.map((item) => {
               const weekPct = item.weekPlanTotal ? Math.round((item.weekPlanDone / item.weekPlanTotal) * 100) : 0;
-              const isSelf = item.user.id === currentUserId;
+              const isSelf = item.user.id === currentUser?.id;
               return (
                 <div key={item.user.id} className="card member-card">
                   <div className="member-head">
                     <Avatar name={item.user.displayName || item.user.username} seed={item.user.username} size={38} />
                     <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                         <span style={{ fontWeight: 700, fontSize: 14.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {item.user.displayName || item.user.username}
                         </span>
                         {isSelf ? <span className="badge badge-active">本人</span> : null}
+                        {item.user.departmentName ? <span className="badge badge-neutral">{item.user.departmentName}</span> : null}
+                        {item.blockedCount > 0 ? <span className="badge badge-blocked tabular">阻塞 {item.blockedCount}</span> : null}
                         {item.overdueCount > 0 ? <span className="badge badge-high tabular">逾期 {item.overdueCount}</span> : null}
                       </div>
                       <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
@@ -176,6 +221,7 @@ export function TeamView({ todayKey, weekStart, weekEnd, currentUserId, onSelect
                     ) : item.topTasks.map((task) => (
                       <div key={task.id} className="member-task-line">
                         <PriorityBadge priority={task.priority} />
+                        {task.blocked ? <span className="badge badge-blocked" style={{ padding: "0 4px", fontSize: 10 }}>阻塞</span> : null}
                         <span>{task.name}</span>
                       </div>
                     ))}

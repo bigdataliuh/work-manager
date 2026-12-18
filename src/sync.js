@@ -72,14 +72,211 @@ export async function listAdminUsers() {
   return json.users || [];
 }
 
-export async function getTeamOverview({ today, weekStart, weekEnd } = {}) {
+export async function getTeamOverview({ today, weekStart, weekEnd, departmentId } = {}) {
+  const params = new URLSearchParams();
+  if (today) params.set("today", today);
+  if (weekStart) params.set("weekStart", weekStart);
+  if (weekEnd) params.set("weekEnd", weekEnd);
+  if (departmentId) params.set("departmentId", String(departmentId));
+  const query = params.toString();
+  const json = await request(`/team/overview${query ? `?${query}` : ""}`);
+  return json.members || [];
+}
+
+export async function getTeamReport({
+  scope = "department",
+  departmentId,
+  projectId,
+  mode = "weekly",
+  dayKey,
+  weekStart,
+  weekEnd,
+  groupBy = "member",
+  format = "chat",
+  includeUpcoming = true,
+  includeRisks = true
+} = {}) {
+  const params = new URLSearchParams({
+    scope,
+    mode,
+    groupBy,
+    format,
+    includeUpcoming: String(includeUpcoming),
+    includeRisks: String(includeRisks)
+  });
+  if (departmentId) params.set("departmentId", String(departmentId));
+  if (projectId) params.set("projectId", String(projectId));
+  if (dayKey) params.set("dayKey", dayKey);
+  if (weekStart) params.set("weekStart", weekStart);
+  if (weekEnd) params.set("weekEnd", weekEnd);
+  return request(`/team/report?${params.toString()}`);
+}
+
+// ---- Departments & Cross-department Projects ----
+
+export async function listDepartments() {
+  const json = await request("/departments");
+  return json.departments || [];
+}
+
+export async function createDepartment(data) {
+  const json = await request("/departments", { method: "POST", body: JSON.stringify(data) });
+  return json.department;
+}
+
+export async function updateDepartment(id, data) {
+  const json = await request(`/departments/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(data) });
+  return json.department;
+}
+
+export async function deleteDepartment(id) {
+  return request(`/departments/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function listProjects() {
+  const json = await request("/projects");
+  return json.projects || [];
+}
+
+export async function createProject(data) {
+  const json = await request("/projects", { method: "POST", body: JSON.stringify(data) });
+  return json.project;
+}
+
+export async function updateProject(id, data) {
+  const json = await request(`/projects/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(data) });
+  return json.project;
+}
+
+export async function setProjectMembers(id, members) {
+  const json = await request(`/projects/${encodeURIComponent(id)}/members`, {
+    method: "PUT",
+    body: JSON.stringify({ members })
+  });
+  return json.project;
+}
+
+export async function deleteProject(id) {
+  return request(`/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function getProjectBoard(projectId, { today, weekStart, weekEnd } = {}) {
   const params = new URLSearchParams();
   if (today) params.set("today", today);
   if (weekStart) params.set("weekStart", weekStart);
   if (weekEnd) params.set("weekEnd", weekEnd);
   const query = params.toString();
-  const json = await request(`/team/overview${query ? `?${query}` : ""}`);
-  return json.members || [];
+  return request(`/projects/${encodeURIComponent(projectId)}/board${query ? `?${query}` : ""}`);
+}
+
+// ---- Cross-workspace Collaboration & Task Comments ----
+
+export async function getCollabItem({ workspaceUserId, taskId, day } = {}) {
+  const params = new URLSearchParams({
+    workspaceUserId: String(workspaceUserId),
+    taskId: String(taskId)
+  });
+  if (day) params.set("day", day);
+  return request(`/collab/item?${params.toString()}`);
+}
+
+export async function listTaskComments(workspaceUserId, taskId) {
+  const json = await request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/comments`);
+  return json.comments || [];
+}
+
+export async function addTaskComment(workspaceUserId, taskId, content) {
+  const json = await request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/comments`, {
+    method: "POST",
+    body: JSON.stringify({ content })
+  });
+  return json.comment;
+}
+
+// ---- Cloud Version History ("时光机") ----
+
+export async function listStateHistory(workspaceId) {
+  const json = await request(statePath(workspaceId, "/history"));
+  return json.history || [];
+}
+
+export async function getStateHistorySnapshot(workspaceId, revision) {
+  return request(statePath(workspaceId, `/history/${encodeURIComponent(revision)}`));
+}
+
+export async function restoreStateHistory(workspaceId, revision) {
+  return request(statePath(workspaceId, `/history/${encodeURIComponent(revision)}/restore`), {
+    method: "POST"
+  });
+}
+
+// ---- DingTalk Webhooks ----
+
+export async function listDingTalkWebhooks() {
+  return request("/dingtalk/webhooks");
+}
+
+export async function createDingTalkWebhook(data) {
+  const json = await request("/dingtalk/webhooks", { method: "POST", body: JSON.stringify(data) });
+  return json.webhook;
+}
+
+export async function updateDingTalkWebhook(id, data) {
+  const json = await request(`/dingtalk/webhooks/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(data) });
+  return json.webhook;
+}
+
+export async function deleteDingTalkWebhook(id) {
+  return request(`/dingtalk/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function testDingTalkWebhook(id) {
+  return request(`/dingtalk/webhooks/${encodeURIComponent(id)}/test`, { method: "POST" });
+}
+
+export async function pushReportToDingTalk(webhookId, { title, text }) {
+  return request("/dingtalk/push-report", {
+    method: "POST",
+    body: JSON.stringify({ webhookId, title, text })
+  });
+}
+
+// ---- Platform AI Copilot (Alibaba Cloud Bailian) ----
+
+export async function getAiStatus() {
+  return request("/ai/status");
+}
+
+export async function getAdminAiConfig() {
+  return request("/admin/ai-config");
+}
+
+export async function saveAdminAiConfig(data) {
+  return request("/admin/ai-config", { method: "PUT", body: JSON.stringify(data) });
+}
+
+export async function testAdminAiConfig() {
+  return request("/admin/ai-config/test", { method: "POST" });
+}
+
+export async function aiParseInput(payload) {
+  return request("/ai/parse-input", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function aiBreakdownTask(payload) {
+  return request("/ai/breakdown", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function aiExtractMeeting(payload) {
+  return request("/ai/extract-meeting", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function aiPolishReport(payload) {
+  return request("/ai/polish-report", { method: "POST", body: JSON.stringify(payload) });
+}
+
+export async function aiPlanToday(payload) {
+  return request("/ai/plan-today", { method: "POST", body: JSON.stringify(payload) });
 }
 
 export async function listMentionUsers() {

@@ -24,7 +24,7 @@ export function NotificationsDrawer({
       open={open}
       onClose={onClose}
       title="通知中心"
-      subtitle="点击任意 @ 提及可直接定位到对应工作台与任务"
+      subtitle="点击任意 @ 提及、评论或回执可直接打开任务详情与评论区"
       headerExtra={unreadCount > 0 ? (
         <button type="button" className="btn btn-ghost btn-sm" onClick={onMarkAllRead}>
           全部已读
@@ -58,11 +58,26 @@ export function NotificationsDrawer({
         const actor = item.actorUser?.displayName || item.actorUser?.username || "成员";
         const completer = item.completedByUser?.displayName || item.completedByUser?.username || "成员";
         const workspace = item.workspaceUser?.displayName || item.workspaceUser?.username || "";
+        const sourceLabel = item.sourceType === "plan"
+          ? "每日计划"
+          : item.sourceType === "comment"
+            ? "任务评论"
+            : item.sourceType === "mention_done"
+              ? "完成回执"
+              : "任务";
         const meta = [
-          item.sourceType === "plan" ? "每日计划" : "任务",
+          sourceLabel,
           item.sourceMeta,
           workspace ? `${workspace} 的工作台` : ""
         ].filter(Boolean).join(" · ");
+
+        const headline = item.sourceType === "mention_done"
+          ? `${actor} 完成了你 @ 的事项`
+          : item.completedAt
+            ? `${completer} 标记已完成`
+            : item.sourceType === "comment"
+              ? `${actor} 评论并提及了你`
+              : `${actor} 提到了你`;
 
         return (
           <div
@@ -80,7 +95,7 @@ export function NotificationsDrawer({
           >
             <div style={{ display: "flex", justifyContent: "space-between", gap: 8, fontSize: 12 }}>
               <span style={{ fontWeight: 600, color: "var(--ink-primary)" }}>
-                {item.completedAt ? `${completer} 标记已完成` : `${actor} 提到了你`}
+                {headline}
               </span>
               <time className="tabular" style={{ color: "var(--ink-muted)", flexShrink: 0 }}>
                 {item.createdAt ? new Date(item.createdAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""}
@@ -97,7 +112,7 @@ export function NotificationsDrawer({
             <div style={{ marginTop: 8, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>{meta}</span>
               <div style={{ display: "flex", gap: 6 }} onClick={(event) => event.stopPropagation()}>
-                {!item.completedAt ? (
+                {!item.completedAt && item.sourceType !== "mention_done" ? (
                   <button type="button" className="btn btn-secondary btn-sm" onClick={() => onCompleteNotification?.(item)}>
                     <Icon.Check size={13} /> 标记完成
                   </button>

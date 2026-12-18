@@ -21,13 +21,21 @@ function normalizeAdminLevel(value) {
   return [1, 2, 3].includes(level) ? level : 3;
 }
 
+function normalizeDeptRole(value) {
+  return value === "manager" ? "manager" : "member";
+}
+
 function normalizeUser(row) {
   if (!row) return null;
+  const rawDeptId = row.department_id !== undefined ? row.department_id : row.departmentId;
   const user = {
     id: Number(row.id),
     username: row.username,
     displayName: row.display_name ?? row.displayName,
     role: row.role,
+    departmentId: rawDeptId ? Number(rawDeptId) : null,
+    departmentName: row.department_name ?? row.departmentName ?? "",
+    deptRole: normalizeDeptRole(row.dept_role ?? row.deptRole),
     isActive: row.is_active === undefined ? Boolean(row.isActive) : Boolean(row.is_active),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : row.createdAt || null,
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : row.updatedAt || null,
@@ -88,21 +96,49 @@ export function isSuperAdmin(user) {
   return user?.role === "admin" && normalizeUsername(user.username) === SUPER_ADMIN_USERNAME;
 }
 
-export function canAccessUserWorkspace(actor, target) {
+export function isDepartmentManager(user) {
+  return Boolean(user && normalizeDeptRole(user.deptRole) === "manager" && user.departmentId);
+}
+
+export function canAccessTeamOverview(user) {
+  return Boolean(user && (user.role === "admin" || isDepartmentManager(user)));
+}
+
+function isInAllowedDepartment(actor, target, allowedDeptIds) {
+  if (!actor?.departmentId) return true;
+  if (!target?.departmentId) return false;
+  if (allowedDeptIds instanceof Set) return allowedDeptIds.has(Number(target.departmentId));
+  return Number(target.departmentId) === Number(actor.departmentId);
+}
+
+export function canAccessUserWorkspace(actor, target, { allowedDeptIds } = {}) {
   if (!actor || !target) return false;
   if (actor.id === target.id) return true;
-  if (actor.role !== "admin") return false;
   if (isSuperAdmin(actor)) return true;
   if (isSuperAdmin(target)) return false;
+
+  // Department managers (whether role='user' or role='admin') are strictly scoped to their department subtree.
+  if (isDepartmentManager(actor)) {
+    if (!isInAllowedDepartment(actor, target, allowedDeptIds)) return false;
+    if (target.role === "admin") {
+      return actor.role === "admin" && canViewAdminTargetByLevel(actor, target);
+    }
+    return true;
+  }
+
+  if (actor.role !== "admin") return false;
+  // Non-super admin assigned to a department is strictly isolated to that department subtree.
+  if (actor.departmentId && !isInAllowedDepartment(actor, target, allowedDeptIds)) return false;
   return canViewAdminTargetByLevel(actor, target);
 }
 
-export function canManageUserAccount(actor, target) {
+export function canManageUserAccount(actor, target, { allowedDeptIds } = {}) {
   if (!actor || !target) return false;
   if (actor.id === target.id) return false;
+  if (actor.role !== "admin") return false;
   if (isSuperAdmin(actor)) return true;
   if (target.role === "admin") return false;
-  return canAccessUserWorkspace(actor, target);
+  return canAccessUserWorkspace(actor, target, { allowedDeptIds });
 }
 
 export function presentUserForActor(actor, user) {
@@ -289,7 +325,14 @@ export async function authenticateUser(usernameInput, password) {
 
   const username = normalizeUsername(usernameInput);
   const pool = getDbPool();
-  const [rows] = await pool.query("SELECT * FROM users WHERE username = ? LIMIT 1", [username]);
+  const [rows] = await pool.query(
+    `SELECT users.*, d.name AS department_name
+       FROM users
+       LEFT JOIN departments d ON d.id = users.department_id
+      WHERE users.username = ?
+      LIMIT 1`,
+    [username]
+  );
   const row = rows[0];
 
   if (!row || !row.is_active) {
@@ -335,9 +378,10 @@ export async function getUserBySessionToken(token) {
   if (!token) return null;
   const pool = getDbPool();
   const [rows] = await pool.query(
-    `SELECT users.*, sessions.last_seen_at AS session_last_seen_at
+    `SELECT users.*, d.name AS department_name, sessions.last_seen_at AS session_last_seen_at
        FROM sessions
        JOIN users ON users.id = sessions.user_id
+       LEFT JOIN departments d ON d.id = users.department_id
       WHERE sessions.token_hash = ?
         AND sessions.expires_at > CURRENT_TIMESTAMP
         AND users.is_active = 1
@@ -367,49 +411,111 @@ export function readSessionCookie(request) {
   return "";
 }
 
+export async function resolveAllowedDepartmentIds(actor) {
+  if (!actor || isSuperAdmin(actor) || !actor.departmentId) return null;
+  const pool = getDbPool();
+  const [rows] = await pool.query("SELECT id, parent_id FROM departments");
+  const childrenMap = new Map();
+  for (const row of rows) {
+    if (!row.parent_id) continue;
+    const pid = Number(row.parent_id);
+    if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+    childrenMap.get(pid).push(Number(row.id));
+  }
+  const visited = new Set([Number(actor.departmentId)]);
+  const queue = [Number(actor.departmentId)];
+  while (queue.length) {
+    const cur = queue.shift();
+    for (const childId of childrenMap.get(cur) || []) {
+      if (!visited.has(childId)) {
+        visited.add(childId);
+        queue.push(childId);
+      }
+    }
+  }
+  return visited;
+}
+
 export async function listUsers() {
   const pool = getDbPool();
   const [rows] = await pool.query(
-    "SELECT * FROM users ORDER BY role = 'admin' DESC, admin_level ASC, is_active DESC, username ASC"
+    `SELECT users.*, d.name AS department_name
+       FROM users
+       LEFT JOIN departments d ON d.id = users.department_id
+      ORDER BY users.role = 'admin' DESC, users.admin_level ASC, users.is_active DESC, users.username ASC`
   );
   return rows.map(publicUser);
 }
 
 export async function listVisibleUsers(actor) {
-  const users = await listUsers();
-  return users.filter((user) => canAccessUserWorkspace(actor, user));
+  const [users, allowedDeptIds] = await Promise.all([listUsers(), resolveAllowedDepartmentIds(actor)]);
+  return users.filter((user) => canAccessUserWorkspace(actor, user, { allowedDeptIds }));
 }
 
 export async function listActiveUsers() {
   const pool = getDbPool();
   const [rows] = await pool.query(
-    "SELECT id, username, display_name FROM users WHERE is_active = 1 ORDER BY display_name ASC, username ASC"
+    `SELECT u.id, u.username, u.display_name, u.department_id, u.dept_role, d.name AS department_name
+       FROM users u
+       LEFT JOIN departments d ON d.id = u.department_id
+      WHERE u.is_active = 1
+      ORDER BY u.display_name ASC, u.username ASC`
   );
-  // Minimal projection: used for @mentions by every signed-in user.
-  return rows.map((row) => ({ id: Number(row.id), username: row.username, displayName: row.display_name }));
+  // Minimal projection: used for @mentions and project member pickers by signed-in users.
+  return rows.map((row) => ({
+    id: Number(row.id),
+    username: row.username,
+    displayName: row.display_name,
+    departmentId: row.department_id ? Number(row.department_id) : null,
+    departmentName: row.department_name || "",
+    deptRole: normalizeDeptRole(row.dept_role)
+  }));
 }
 
 export async function getUserById(userId) {
   const pool = getDbPool();
-  const [rows] = await pool.query("SELECT * FROM users WHERE id = ? LIMIT 1", [userId]);
+  const [rows] = await pool.query(
+    `SELECT users.*, d.name AS department_name
+       FROM users
+       LEFT JOIN departments d ON d.id = users.department_id
+      WHERE users.id = ?
+      LIMIT 1`,
+    [userId]
+  );
   return publicUser(rows[0]);
 }
 
-export async function createUser({ username: usernameInput, displayName: displayNameInput, password, role = "user", adminLevel } = {}) {
+function parseDepartmentId(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const num = Number(value);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+export async function createUser({
+  username: usernameInput,
+  displayName: displayNameInput,
+  password,
+  role = "user",
+  adminLevel,
+  departmentId = null,
+  deptRole = "member"
+} = {}) {
   const username = normalizeUsername(usernameInput);
   validateUsername(username);
   validatePassword(password);
 
   const normalizedRole = role === "admin" ? "admin" : "user";
   const normalizedAdminLevel = normalizedRole === "admin" ? normalizeAdminLevel(adminLevel) : 3;
+  const normalizedDeptId = parseDepartmentId(departmentId);
+  const normalizedDeptRole = normalizedDeptId ? normalizeDeptRole(deptRole) : "member";
   const displayName = normalizeDisplayName(displayNameInput, username);
   const passwordHash = await hashPassword(password);
   const pool = getDbPool();
 
   try {
     const [result] = await pool.query(
-      "INSERT INTO users (username, display_name, role, admin_level, password_hash, is_active) VALUES (?, ?, ?, ?, ?, 1)",
-      [username, displayName, normalizedRole, normalizedAdminLevel, passwordHash]
+      "INSERT INTO users (username, display_name, role, admin_level, department_id, dept_role, password_hash, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+      [username, displayName, normalizedRole, normalizedAdminLevel, normalizedDeptId, normalizedDeptRole, passwordHash]
     );
     return getUserById(result.insertId);
   } catch (error) {
@@ -420,7 +526,7 @@ export async function createUser({ username: usernameInput, displayName: display
   }
 }
 
-export async function updateUser(userId, { displayName, role, adminLevel, isActive }) {
+export async function updateUser(userId, { displayName, role, adminLevel, departmentId, deptRole, isActive }) {
   const target = await getUserById(userId);
   if (!target) {
     throw Object.assign(new Error("User not found."), { code: "USER_NOT_FOUND" });
@@ -429,14 +535,16 @@ export async function updateUser(userId, { displayName, role, adminLevel, isActi
   const nextDisplayName = displayName === undefined ? target.displayName : normalizeDisplayName(displayName, target.username);
   const nextRole = role === undefined ? target.role : (role === "admin" ? "admin" : "user");
   const nextAdminLevel = nextRole === "admin" ? normalizeAdminLevel(adminLevel === undefined ? target.adminLevel : adminLevel) : 3;
+  const nextDeptId = departmentId === undefined ? target.departmentId : parseDepartmentId(departmentId);
+  const nextDeptRole = nextDeptId ? normalizeDeptRole(deptRole === undefined ? target.deptRole : deptRole) : "member";
   const nextActive = isActive === undefined ? target.isActive : Boolean(isActive);
   const connection = await getDbPool().getConnection();
 
   try {
     await connection.beginTransaction();
     await connection.query(
-      "UPDATE users SET display_name = ?, role = ?, admin_level = ?, is_active = ? WHERE id = ?",
-      [nextDisplayName, nextRole, nextAdminLevel, nextActive ? 1 : 0, userId]
+      "UPDATE users SET display_name = ?, role = ?, admin_level = ?, department_id = ?, dept_role = ?, is_active = ? WHERE id = ?",
+      [nextDisplayName, nextRole, nextAdminLevel, nextDeptId, nextDeptRole, nextActive ? 1 : 0, userId]
     );
     if (!nextActive) {
       await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);

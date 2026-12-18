@@ -44,20 +44,28 @@ function normalizeStateShape(state) {
       schemaVersion: 4,
       _lastModified: 0,
       categories: [...DEFAULT_CATEGORIES],
+      categoryColors: {},
       tasks: [],
-      archivedTasks: []
+      archivedTasks: [],
+      inbox: []
     };
   }
 
   const rawTasks = Array.isArray(state.tasks) ? state.tasks : [];
   const rawArchivedTasks = Array.isArray(state.archivedTasks) ? state.archivedTasks : [];
+  const rawInbox = Array.isArray(state.inbox) ? state.inbox : [];
+  const rawCategoryColors = state.categoryColors && typeof state.categoryColors === "object" && !Array.isArray(state.categoryColors)
+    ? state.categoryColors
+    : {};
 
   return {
     schemaVersion: typeof state.schemaVersion === "number" ? state.schemaVersion : 4,
     _lastModified: typeof state._lastModified === "number" ? state._lastModified : Date.now(),
     categories: normalizeCategories(state.categories, [rawTasks, rawArchivedTasks]),
+    categoryColors: rawCategoryColors,
     tasks: rawTasks,
-    archivedTasks: rawArchivedTasks
+    archivedTasks: rawArchivedTasks,
+    inbox: rawInbox
   };
 }
 
@@ -166,6 +174,14 @@ export function validateStatePayload(state) {
       throw invalidState("categories must be an array of short strings.");
     }
   }
+  if (state.inbox !== undefined) {
+    if (!Array.isArray(state.inbox) || state.inbox.length > 1000) {
+      throw invalidState("inbox must be an array of at most 1000 items.");
+    }
+  }
+  if (state.categoryColors !== undefined && (typeof state.categoryColors !== "object" || state.categoryColors === null || Array.isArray(state.categoryColors))) {
+    throw invalidState("categoryColors must be an object.");
+  }
 }
 
 export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
@@ -194,6 +210,7 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
     const tasks = state.tasks || [];
     const archivedTasks = state.archivedTasks || [];
     let highPriorityCount = 0;
+    let blockedCount = 0;
     let overdueCount = 0;
     let dueSoonCount = 0;
     let todayPlanTotal = 0;
@@ -203,6 +220,7 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
 
     for (const task of tasks) {
       if (task?.priority === "高" && task?.status !== "已完成") highPriorityCount += 1;
+      if (task?.blocked && task?.status !== "已完成") blockedCount += 1;
       if (task?.deadlineMode === "date" && task?.deadlineDate && task?.status !== "已完成") {
         if (todayKey && task.deadlineDate < todayKey) overdueCount += 1;
         else if (todayKey && weekEnd && task.deadlineDate <= weekEnd) dueSoonCount += 1;
@@ -235,7 +253,9 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
         name: task.name,
         category: task.category || "",
         priority: task.priority || "中",
-        status: task.status || "进行中"
+        status: task.status || "进行中",
+        blocked: Boolean(task.blocked),
+        blockerReason: task.blockerReason || ""
       }));
 
     return {
@@ -245,6 +265,7 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
       activeTaskCount: tasks.length,
       archivedTaskCount: archivedTasks.length,
       highPriorityCount,
+      blockedCount,
       overdueCount,
       dueSoonCount,
       todayPlanTotal,
@@ -254,6 +275,289 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
       topTasks
     };
   });
+}
+
+function shiftIsoDay(day, delta) {
+  const dt = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(dt.getTime())) return day;
+  dt.setDate(dt.getDate() + delta);
+  return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+}
+
+function diffIsoDays(fromDay, toDay) {
+  const a = new Date(`${fromDay}T00:00:00`).getTime();
+  const b = new Date(`${toDay}T00:00:00`).getTime();
+  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+  return Math.round((b - a) / 86400000);
+}
+
+function formatPlanItemText(item) {
+  if (!item) return "";
+  if (typeof item === "string") return item.trim();
+  const title = typeof item.title === "string" ? item.title.trim() : "";
+  const content = typeof item.content === "string" ? item.content.trim().replace(/\s+/g, " ") : "";
+  if (title && content) return `${title}（${content}）`;
+  return title || content;
+}
+
+export async function buildTeamReport({
+  users = [],
+  scopeLabel = "团队",
+  projectId = null,
+  mode = "weekly",
+  dayKey = "",
+  weekStart = "",
+  weekEnd = "",
+  groupBy = "member", // "member" | "category"
+  format = "chat", // "chat" | "markdown" | "compact"
+  includeUpcoming = true,
+  includeRisks = true
+}) {
+  const isWeekly = mode === "weekly";
+  const rangeStart = isWeekly ? weekStart : dayKey;
+  const rangeEnd = isWeekly ? weekEnd : dayKey;
+  const nextStart = isWeekly ? shiftIsoDay(weekEnd, 1) : shiftIsoDay(dayKey, 1);
+  const nextEnd = isWeekly ? shiftIsoDay(weekEnd, 7) : shiftIsoDay(dayKey, 1);
+  const projectFilter = projectId ? Number(projectId) : null;
+
+  const ids = users.map((u) => Number(u.id)).filter((id) => Number.isInteger(id) && id > 0);
+  const byUserId = new Map();
+  if (ids.length) {
+    const pool = getDbPool();
+    const [rows] = await pool.query(
+      "SELECT user_id, data_json FROM user_states WHERE user_id IN (?)",
+      [ids]
+    );
+    for (const row of rows) byUserId.set(Number(row.user_id), row.data_json);
+  }
+
+  const doneEntries = [];
+  const inProgressEntries = [];
+  const nextEntries = [];
+  const riskEntries = [];
+  const blockerEntries = [];
+  const activeMembers = new Set();
+
+  for (const user of users) {
+    const raw = byUserId.get(Number(user.id));
+    if (!raw) continue;
+    let state;
+    try {
+      state = normalizeStateShape(JSON.parse(raw));
+    } catch {
+      continue;
+    }
+    const memberLabel = user.displayName || user.username;
+    const deptSuffix = user.departmentName ? `/${user.departmentName}` : "";
+    const tasks = (state.tasks || []).filter((t) => !projectFilter || Number(t?.projectId) === projectFilter);
+    const archivedTasks = (state.archivedTasks || []).filter((t) => !projectFilter || Number(t?.projectId) === projectFilter);
+
+    for (const task of [...tasks, ...archivedTasks]) {
+      const isArchived = !tasks.includes(task);
+      const taskName = task.name || "未命名任务";
+      const category = task.category || "未分类";
+
+      for (const [day, rawItems] of Object.entries(task.dailyActions || {})) {
+        const list = Array.isArray(rawItems) ? rawItems : [rawItems];
+        for (const item of list) {
+          if (!item) continue;
+          const status = typeof item === "object" ? (item.status || (item.done ? "done" : "pending")) : "pending";
+          if (status === "canceled") continue;
+          const text = formatPlanItemText(item);
+          if (!text) continue;
+          const isDone = status === "done" || (typeof item === "object" && Boolean(item.done));
+
+          if (rangeStart && rangeEnd && day >= rangeStart && day <= rangeEnd) {
+            activeMembers.add(user.id);
+            const entry = { member: memberLabel, deptSuffix, task: taskName, category, day, text, waiting: status === "waiting" };
+            if (isDone) doneEntries.push(entry);
+            else inProgressEntries.push(entry);
+          }
+
+          if (!isArchived && includeUpcoming && nextStart && nextEnd && day >= nextStart && day <= nextEnd && !isDone) {
+            nextEntries.push({ member: memberLabel, deptSuffix, task: taskName, category, day, text });
+          }
+        }
+      }
+
+      if (isArchived && task.archivedAt && rangeStart && rangeEnd) {
+        const d = new Date(task.archivedAt);
+        if (!Number.isNaN(d.getTime())) {
+          const archDay = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+          if (archDay >= rangeStart && archDay <= rangeEnd) {
+            activeMembers.add(user.id);
+            doneEntries.push({ member: memberLabel, deptSuffix, task: taskName, category, day: archDay, text: "任务已完结归档" });
+          }
+        }
+      }
+
+      if (!isArchived && includeRisks && task.status !== "已完成") {
+        if (task.blocked) {
+          blockerEntries.push(`[${memberLabel}] ${taskName}${task.blockerReason ? `（阻塞：${task.blockerReason}）` : "（已标记阻塞）"}`);
+        }
+        if (task.deadlineMode === "date" && task.deadlineDate && rangeEnd) {
+          const delta = diffIsoDays(rangeEnd, task.deadlineDate);
+          if (delta < 0) riskEntries.push(`[${memberLabel}] ${taskName}（已逾期 ${Math.abs(delta)} 天，截止 ${task.deadlineDate}）`);
+          else if (delta <= 3) riskEntries.push(`[${memberLabel}] ${taskName}（${delta === 0 ? "今日截止" : `${delta} 天后截止`}，${task.deadlineDate}）`);
+        }
+      }
+    }
+  }
+
+  const md = format === "markdown";
+  const compact = format === "compact";
+  const periodLabel = isWeekly ? `${rangeStart} ~ ${rangeEnd}` : rangeStart;
+  const title = `${scopeLabel}${isWeekly ? "工作周报汇总" : "工作日报汇总"}（${periodLabel}）`;
+  const lines = [md ? `# ${title}` : title, ""];
+
+  const groupKeyOf = (entry) => (groupBy === "category" ? entry.category : `${entry.member}${entry.deptSuffix}`);
+
+  const renderSection = (sectionTitle, list, emptyText) => {
+    lines.push(md ? `## ${sectionTitle}` : `【${sectionTitle}】`);
+    if (!list.length) {
+      lines.push(md ? `- ${emptyText}` : `  ${emptyText}`);
+      lines.push("");
+      return;
+    }
+    if (compact) {
+      list.forEach((e, idx) => {
+        const suffix = e.waiting ? " [待跟进]" : "";
+        lines.push(`${idx + 1}. [${e.member}] ${e.task}：${e.text}${suffix}`);
+      });
+    } else {
+      const grouped = new Map();
+      for (const entry of list) {
+        const key = groupKeyOf(entry);
+        if (!grouped.has(key)) grouped.set(key, []);
+        grouped.get(key).push(entry);
+      }
+      let gIdx = 0;
+      for (const [key, items] of grouped.entries()) {
+        gIdx += 1;
+        lines.push(md ? `### ${key}` : `${gIdx}. ${key}`);
+        items.forEach((entry) => {
+          const who = groupBy === "category" ? `[${entry.member}] ` : "";
+          const suffix = entry.waiting ? "（待跟进）" : "";
+          lines.push(md ? `- ${who}**${entry.task}**：${entry.text}${suffix}` : `   · ${who}${entry.task}：${entry.text}${suffix}`);
+        });
+      }
+    }
+    lines.push("");
+  };
+
+  renderSection(isWeekly ? "本周核心完成" : "今日已完成", doneEntries, "暂无已完成记录");
+  renderSection(isWeekly ? "推进中与待跟进" : "推进中 / 待跟进", inProgressEntries, "暂无进行中事项");
+  if (includeUpcoming) {
+    renderSection(isWeekly ? "下周重点计划" : "明日计划", nextEntries, "暂未排期");
+  }
+  if (includeRisks && (blockerEntries.length || riskEntries.length)) {
+    lines.push(md ? "## 阻塞与临期风险" : "【阻塞与临期风险】");
+    [...blockerEntries, ...riskEntries].forEach((risk, idx) => {
+      lines.push(md ? `- ${risk}` : `${idx + 1}. ${risk}`);
+    });
+    lines.push("");
+  }
+
+  return {
+    title,
+    text: lines.join("\n").trim(),
+    stats: {
+      memberCount: users.length,
+      activeMemberCount: activeMembers.size,
+      doneCount: doneEntries.length,
+      inProgressCount: inProgressEntries.length,
+      nextPlanCount: nextEntries.length,
+      riskCount: blockerEntries.length + riskEntries.length,
+      blockerCount: blockerEntries.length
+    }
+  };
+}
+
+// ---- Cloud Version History ("时光机") ----
+
+export async function listStateHistory(userId, limit = 50) {
+  const pool = getDbPool();
+  const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 50));
+  const [rows] = await pool.query(
+    `SELECT h.id, h.revision, h.data_json, h.actor_user_id, h.created_at,
+            u.username AS actor_username, u.display_name AS actor_display_name
+       FROM user_state_history h
+       LEFT JOIN users u ON u.id = h.actor_user_id
+      WHERE h.user_id = ?
+      ORDER BY h.revision DESC
+      LIMIT ?`,
+    [userId, safeLimit]
+  );
+
+  return rows.map((row) => {
+    let taskCount = 0;
+    let archivedCount = 0;
+    let planCount = 0;
+    try {
+      const parsed = JSON.parse(row.data_json);
+      const tasks = Array.isArray(parsed?.tasks) ? parsed.tasks : [];
+      const archived = Array.isArray(parsed?.archivedTasks) ? parsed.archivedTasks : [];
+      taskCount = tasks.length;
+      archivedCount = archived.length;
+      for (const t of tasks) {
+        for (const list of Object.values(t?.dailyActions || {})) {
+          planCount += Array.isArray(list) ? list.length : (list ? 1 : 0);
+        }
+      }
+    } catch {
+      // ignore malformed historical row
+    }
+    return {
+      id: Number(row.id),
+      revision: Number(row.revision),
+      taskCount,
+      archivedCount,
+      planCount,
+      actorUser: row.actor_user_id
+        ? { id: Number(row.actor_user_id), username: row.actor_username || "", displayName: row.actor_display_name || "" }
+        : null,
+      createdAt: row.created_at ? new Date(row.created_at).toISOString() : null
+    };
+  });
+}
+
+export async function getStateHistorySnapshot(userId, revision) {
+  const rev = Number(revision);
+  if (!Number.isInteger(rev) || rev <= 0) {
+    throw Object.assign(new Error("无效的历史版本号"), { code: "INVALID_REVISION" });
+  }
+  const pool = getDbPool();
+  const [rows] = await pool.query(
+    `SELECT h.revision, h.data_json, h.created_at,
+            u.username AS actor_username, u.display_name AS actor_display_name
+       FROM user_state_history h
+       LEFT JOIN users u ON u.id = h.actor_user_id
+      WHERE h.user_id = ? AND h.revision = ?
+      ORDER BY h.id DESC
+      LIMIT 1`,
+    [userId, rev]
+  );
+  if (!rows.length) {
+    throw Object.assign(new Error("未找到对应的历史版本"), { code: "HISTORY_NOT_FOUND" });
+  }
+  const row = rows[0];
+  return {
+    revision: Number(row.revision),
+    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
+    actorDisplayName: row.actor_display_name || row.actor_username || "",
+    state: parseStoredState(row.data_json, userId)
+  };
+}
+
+export async function restoreStateFromHistory(userId, revision, { actorUserId = userId } = {}) {
+  const snapshot = await getStateHistorySnapshot(userId, revision);
+  const current = await getStateMeta(userId);
+  const saved = await saveStateRecord(userId, snapshot.state, current.revision, { actorUserId });
+  return {
+    ...saved,
+    state: snapshot.state,
+    restoredFromRevision: snapshot.revision
+  };
 }
 
 export async function getStateMeta(userId) {
@@ -345,18 +649,30 @@ export async function saveStateRecord(userId, state, baseRevision, { actorUserId
       "UPDATE user_states SET data_json = ?, revision = ? WHERE user_id = ?",
       [JSON.stringify(normalizedState), nextRevision, userId]
     );
-    await createMentionNotifications(connection, {
+    const createdMentions = await createMentionNotifications(connection, {
       actorUserId,
       workspaceUserId: userId,
       beforeState: previousState,
       afterState: normalizedState
     });
 
+    // Detect newly flagged blockers for real-time DingTalk alerts
+    const prevTaskMap = new Map((previousState.tasks || []).map((t) => [String(t?.id), t]));
+    const newlyBlocked = (normalizedState.tasks || []).filter((t) => {
+      if (!t?.blocked || t.status === "已完成") return false;
+      const prev = prevTaskMap.get(String(t.id));
+      return !prev?.blocked || prev.blockerReason !== t.blockerReason;
+    });
+
     await connection.commit();
     return {
       revision: nextRevision,
       lastModified: normalizedState._lastModified,
-      updatedAt: new Date().toISOString()
+      updatedAt: new Date().toISOString(),
+      events: {
+        createdMentions,
+        newlyBlocked
+      }
     };
   } catch (error) {
     await connection.rollback();

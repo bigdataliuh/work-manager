@@ -1,0 +1,249 @@
+import React, { useCallback, useEffect, useState } from "react";
+import { getAdminAiConfig, saveAdminAiConfig, testAdminAiConfig } from "../sync.js";
+import { Icon } from "./Icons.jsx";
+
+export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
+  const [config, setConfig] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState(null);
+
+  const [form, setForm] = useState({
+    provider: "dashscope",
+    baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+    model: "qwen-plus",
+    apiKey: "",
+    enabled: true,
+    hourlyLimit: 30
+  });
+
+  const loadConfig = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await getAdminAiConfig();
+      setConfig(res);
+      setForm({
+        provider: res.provider || "dashscope",
+        baseUrl: res.baseUrl || "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        model: res.model || "qwen-plus",
+        apiKey: "",
+        enabled: res.enabled !== false,
+        hourlyLimit: res.hourlyLimit || 30
+      });
+    } catch (err) {
+      onToast?.(err?.message || "加载 AI 配置失败", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [onToast]);
+
+  useEffect(() => {
+    loadConfig();
+  }, [loadConfig]);
+
+  function handleProviderChange(provider) {
+    const preset = config?.presets?.[provider];
+    setForm((prev) => ({
+      ...prev,
+      provider,
+      baseUrl: preset?.baseUrl || prev.baseUrl,
+      model: preset?.defaultModel || prev.model
+    }));
+  }
+
+  async function handleSave(event) {
+    event.preventDefault();
+    setSaving(true);
+    setTestResult(null);
+    try {
+      const updated = await saveAdminAiConfig({
+        provider: form.provider,
+        baseUrl: form.baseUrl.trim(),
+        model: form.model.trim(),
+        apiKey: form.apiKey.trim() || undefined,
+        enabled: form.enabled,
+        hourlyLimit: Number(form.hourlyLimit || 30)
+      });
+      setConfig(updated);
+      setForm((prev) => ({ ...prev, apiKey: "" }));
+      await onRefreshAiStatus?.();
+      onToast?.("平台 AI 配置已保存（密钥已加密落库，全公司成员开箱即用）");
+    } catch (err) {
+      onToast?.(err?.message || "保存 AI 配置失败", "error");
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  async function handleTest() {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      const res = await testAdminAiConfig();
+      setTestResult({ ok: true, message: `模型 ${res.model} 连通成功（响应耗时 ${res.durationMs} ms）` });
+      onToast?.("阿里云百炼 / AI 接口连通测试通过！");
+    } catch (err) {
+      setTestResult({ ok: false, message: err?.message || "连通测试失败" });
+      onToast?.(err?.message || "连通测试失败", "error");
+    } finally {
+      setTesting(false);
+    }
+  }
+
+  if (loading && !config) {
+    return <div className="card" style={{ padding: 32, textAlign: "center", color: "var(--ink-muted)" }}>正在加载 AI 配置…</div>;
+  }
+
+  const presetModels = config?.presets?.[form.provider]?.models || [];
+
+  return (
+    <>
+      <div className="card">
+        <div className="card-header">
+          <div className="card-title"><Icon.Sparkles size={15} /> 平台级 AI 大模型配置（全公司共用一个 Key）</div>
+          {config?.configured && config?.enabled ? (
+            <span className="badge badge-done">已启用 · {config.model}</span>
+          ) : (
+            <span className="badge badge-hold">未配置 / 已停用</span>
+          )}
+        </div>
+        <form className="card-body" onSubmit={handleSave}>
+          <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--surface-subtle)", border: "1px solid var(--border)", fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 14, lineHeight: 1.6 }}>
+            由超级管理员统一配置一份 <strong>阿里云百炼（通义千问）API Key</strong>，全公司 50 名成员即可免配置直接使用「一句话/语音建任务」「任务智能拆解」「会议纪要提取」「AI 润色周报」「AI 帮我排今天」五大功能。API Key 在数据库使用 AES-256-GCM 加密存储，绝不下发给前端浏览器。
+          </div>
+
+          <label className="toggle-row" style={{ marginBottom: 12 }}>
+            <span style={{ fontWeight: 600 }}>开启全员 AI 助手服务</span>
+            <input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} />
+          </label>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field-label" htmlFor="ai-provider">模型服务商</label>
+              <select id="ai-provider" className="field-select" value={form.provider} onChange={(e) => handleProviderChange(e.target.value)}>
+                {Object.entries(config?.presets || {}).map(([key, info]) => (
+                  <option key={key} value={key}>{info.label}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="ai-model">默认模型（推荐 qwen-plus 性价比最高）</label>
+              <input
+                id="ai-model"
+                className="field-input"
+                value={form.model}
+                onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
+                placeholder="qwen-plus"
+              />
+              {presetModels.length > 0 ? (
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                  {presetModels.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`mention-chip ${form.model === m ? "active" : ""}`}
+                      style={form.model === m ? { borderColor: "var(--accent)", color: "var(--accent)" } : undefined}
+                      onClick={() => setForm((f) => ({ ...f, model: m }))}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="field">
+            <label className="field-label" htmlFor="ai-baseurl">API Base URL（OpenAI 兼容接口地址）</label>
+            <input
+              id="ai-baseurl"
+              className="field-input"
+              value={form.baseUrl}
+              onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))}
+              placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+            />
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field-label" htmlFor="ai-apikey">
+                API Key {config?.apiKeyMasked ? `（当前已保存：${config.apiKeyMasked}，留空则保持不变）` : "（必填）"}
+              </label>
+              <input
+                id="ai-apikey"
+                type="password"
+                className="field-input"
+                autoComplete="new-password"
+                value={form.apiKey}
+                onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))}
+                placeholder={config?.apiKeyMasked ? "输入新 Key 以覆盖，留空保持当前 Key" : "sk-xxxxxxxxxxxxxxxx"}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="ai-limit">每人每小时调用上限（防刷限流）</label>
+              <input
+                id="ai-limit"
+                type="number"
+                min={1}
+                max={500}
+                className="field-input"
+                value={form.hourlyLimit}
+                onChange={(e) => setForm((f) => ({ ...f, hourlyLimit: Number(e.target.value) }))}
+              />
+            </div>
+          </div>
+
+          {testResult ? (
+            <div
+              style={{
+                padding: "9px 12px",
+                borderRadius: 8,
+                marginBottom: 12,
+                fontSize: 12.5,
+                background: testResult.ok ? "var(--success-soft)" : "var(--danger-soft)",
+                color: testResult.ok ? "var(--success-text)" : "var(--danger-text)"
+              }}
+            >
+              {testResult.ok ? "✅ " : "❌ "}{testResult.message}
+            </div>
+          ) : null}
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              <Icon.Check size={14} /> {saving ? "保存中…" : "保存配置"}
+            </button>
+            <button type="button" className="btn btn-ai" disabled={testing || !config?.configured} onClick={handleTest}>
+              <Icon.Sparkles size={14} /> {testing ? "测试中…" : "测试模型连通性"}
+            </button>
+          </div>
+        </form>
+      </div>
+
+      {/* 7-day Team Usage Dashboard */}
+      {config?.usage7d ? (
+        <div className="card">
+          <div className="card-header">
+            <div className="card-title"><Icon.Sliders size={15} /> 近 7 天全员 AI 使用统计</div>
+          </div>
+          <div className="card-body">
+            <div className="kpi-grid" style={{ marginBottom: 0 }}>
+              <div className="stat-pill">
+                <span className="stat-pill-val tabular accent">{config.usage7d.totalCalls}</span>
+                <span className="stat-pill-label">总调用次数</span>
+              </div>
+              <div className="stat-pill">
+                <span className="stat-pill-val tabular">{config.usage7d.activeUsers}</span>
+                <span className="stat-pill-label">活跃使用人数</span>
+              </div>
+              <div className="stat-pill">
+                <span className="stat-pill-val tabular">{config.usage7d.totalTokens.toLocaleString("zh-CN")}</span>
+                <span className="stat-pill-label">累计消耗 Tokens</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+}

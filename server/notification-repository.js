@@ -6,7 +6,9 @@ function parseSourceLocation(sourceType, sourceKey) {
   const parts = String(sourceKey || "").split(":");
   // task format: `${workspaceUserId}:task:${taskId}:${signature}`
   // plan format: `${workspaceUserId}:plan:${taskId}:${day}:${index}:${signature}`
-  if (sourceType === "task" && parts.length >= 4) {
+  // comment format: `${workspaceUserId}:comment:${taskId}:${commentId}`
+  // receipt format: `${workspaceUserId}:receipt:${taskId}:${originId}`
+  if ((sourceType === "task" || sourceType === "comment" || sourceType === "mention_done") && parts.length >= 4) {
     return { sourceTaskId: parts[2] || null, sourceDay: null };
   }
   if (sourceType === "plan" && parts.length >= 6) {
@@ -293,6 +295,57 @@ export async function createMentionNotifications(connection, { actorUserId, work
   }
 
   await insertNotifications(connection, pending);
+  return pending;
+}
+
+export async function createCommentNotifications(connection, { commentId, actorUserId, workspaceUserId, taskId, taskName, content }) {
+  const [users] = await connection.query("SELECT id, username, display_name FROM users WHERE is_active = 1");
+  if (!users.length) return [];
+
+  const mentionMap = buildUserMentionMap(users);
+  const recipients = resolveMentionedUsers(content, mentionMap);
+  // Also notify the workspace owner when someone else comments on their task
+  if (Number(workspaceUserId) !== Number(actorUserId)) {
+    const owner = users.find((u) => Number(u.id) === Number(workspaceUserId));
+    if (owner) recipients.set(Number(owner.id), owner);
+  }
+
+  const pending = [];
+  collectMentionNotifications(pending, recipients, {
+    actorUserId,
+    workspaceUserId,
+    sourceType: "comment",
+    sourceKey: `${workspaceUserId}:comment:${taskId}:${commentId}`,
+    sourceTitle: taskName || "未命名任务",
+    sourceContent: content,
+    sourceMeta: "任务评论"
+  });
+
+  await insertNotifications(connection, pending);
+  return pending;
+}
+
+export async function hasNotificationForTask(userId, workspaceUserId, taskId) {
+  const pool = getDbPool();
+  const safeTaskId = String(taskId || "").trim();
+  if (!safeTaskId) return false;
+  const [rows] = await pool.query(
+    `SELECT id
+       FROM notifications
+      WHERE recipient_user_id = ?
+        AND workspace_user_id = ?
+        AND (source_key LIKE ? OR source_key LIKE ? OR source_key LIKE ? OR source_key LIKE ?)
+      LIMIT 1`,
+    [
+      userId,
+      workspaceUserId,
+      escapeLike(`${workspaceUserId}:task:${safeTaskId}:`) + "%",
+      escapeLike(`${workspaceUserId}:plan:${safeTaskId}:`) + "%",
+      escapeLike(`${workspaceUserId}:comment:${safeTaskId}:`) + "%",
+      escapeLike(`${workspaceUserId}:receipt:${safeTaskId}:`) + "%"
+    ]
+  );
+  return rows.length > 0;
 }
 
 export async function listNotifications(userId, { limit = 50 } = {}) {
@@ -335,21 +388,41 @@ export async function completeNotificationSourceById(userId, notificationId) {
 
   const pool = getDbPool();
   const [rows] = await pool.query(
-    "SELECT source_key FROM notifications WHERE id = ? AND recipient_user_id = ? LIMIT 1",
+    `SELECT id, source_key, source_type, source_title, source_content, source_meta, actor_user_id, workspace_user_id, completed_at
+       FROM notifications
+      WHERE id = ? AND recipient_user_id = ?
+      LIMIT 1`,
     [id, userId]
   );
   if (!rows.length) {
     throw Object.assign(new Error("Notification not found."), { code: "NOTIFICATION_NOT_FOUND" });
   }
 
+  const origin = rows[0];
   await pool.query(
     `UPDATE notifications
         SET completed_at = COALESCE(completed_at, CURRENT_TIMESTAMP),
             completed_by_user_id = COALESCE(completed_by_user_id, ?),
             read_at = COALESCE(read_at, CURRENT_TIMESTAMP)
       WHERE source_key = ?`,
-    [userId, rows[0].source_key]
+    [userId, origin.source_key]
   );
+
+  // Send a completion receipt back to the original sender so collaboration closes the loop
+  if (!origin.completed_at && origin.source_type !== "mention_done" && Number(origin.actor_user_id) !== Number(userId)) {
+    const location = parseSourceLocation(origin.source_type, origin.source_key);
+    const taskId = location.sourceTaskId || "item";
+    await insertNotifications(pool, [{
+      recipientUserId: Number(origin.actor_user_id),
+      actorUserId: Number(userId),
+      workspaceUserId: Number(origin.workspace_user_id),
+      sourceType: "mention_done",
+      sourceKey: `${origin.workspace_user_id}:receipt:${taskId}:${origin.id}`,
+      sourceTitle: origin.source_title,
+      sourceContent: origin.source_content ? `已完成协作事项：${origin.source_content}` : "已完成你提及的协作事项",
+      sourceMeta: origin.source_meta || "完成回执"
+    }]);
+  }
 }
 
 export async function completeNotificationSourceByTask({ actorUserId, workspaceUserId, taskId }) {

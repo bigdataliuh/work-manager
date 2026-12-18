@@ -6,6 +6,7 @@ import {
   SESSION_COOKIE,
   authenticateUser,
   bootstrapAdminUser,
+  canAccessTeamOverview,
   canAccessUserWorkspace,
   canManageUserAccount,
   changeOwnPassword,
@@ -20,13 +21,49 @@ import {
   getUserBySessionToken,
   isSuperAdmin,
   listActiveUsers,
+  listUsers,
   listVisibleUsers,
   presentUserForActor,
   readSessionCookie,
   resetUserPassword,
+  resolveAllowedDepartmentIds,
   updateUser
 } from "./auth-repository.js";
+import {
+  aiBreakdownTask,
+  aiExtractMeetingNotes,
+  aiParseNaturalInput,
+  aiPlanToday,
+  aiPolishReport,
+  ensureAiSchema,
+  getAdminAiConfigView,
+  getUserAiStatus,
+  saveAiConfig,
+  testAiConnection
+} from "./ai-service.js";
+import {
+  addTaskComment,
+  ensureCollabSchema,
+  getCollabTaskDetail,
+  getProjectBoard,
+  listTaskComments,
+  verifyCollabTaskAccess
+} from "./collab-repository.js";
 import { getDbPool } from "./db.js";
+import {
+  createWebhook,
+  deleteWebhook,
+  dispatchBlockerDingTalk,
+  dispatchMentionDingTalk,
+  ensureDingTalkSchema,
+  listDingTalkScopeOptions,
+  listManageableWebhooks,
+  pushReportToWebhook,
+  startDingTalkScheduler,
+  stopDingTalkScheduler,
+  testWebhook,
+  updateWebhook
+} from "./dingtalk-service.js";
 import {
   completeNotificationSourceById,
   completeNotificationSourceByPlan,
@@ -35,7 +72,35 @@ import {
   listNotifications,
   markNotificationsRead
 } from "./notification-repository.js";
-import { ensureSchema, getStateMeta, getStateRecord, getTeamOverview, migrateLegacyStateToAdmin, saveStateRecord, validateStatePayload } from "./state-repository.js";
+import {
+  canManageProject,
+  canViewProject,
+  createDepartment,
+  createProject,
+  deleteDepartment,
+  deleteProject,
+  ensureOrgSchema,
+  getDepartmentSubtreeIds,
+  getProjectById,
+  listDepartments,
+  listVisibleProjects,
+  setProjectMembers,
+  updateDepartment,
+  updateProject
+} from "./org-repository.js";
+import {
+  buildTeamReport,
+  ensureSchema,
+  getStateHistorySnapshot,
+  getStateMeta,
+  getStateRecord,
+  getTeamOverview,
+  listStateHistory,
+  migrateLegacyStateToAdmin,
+  restoreStateFromHistory,
+  saveStateRecord,
+  validateStatePayload
+} from "./state-repository.js";
 
 const app = express();
 const port = Number(process.env.PORT || 8787);
@@ -116,6 +181,22 @@ function requireAdmin(request, response, next) {
   next();
 }
 
+function requireSuperAdmin(request, response, next) {
+  if (!isSuperAdmin(request.user)) {
+    response.status(403).json({ message: "Super admin permission required." });
+    return;
+  }
+  next();
+}
+
+function requireTeamManager(request, response, next) {
+  if (!canAccessTeamOverview(request.user)) {
+    response.status(403).json({ message: "Manager permission required." });
+    return;
+  }
+  next();
+}
+
 async function resolveStateUserId(request, response) {
   const requestedUserId = Number(request.query.userId || request.body?.userId || request.user.id);
   if (!Number.isInteger(requestedUserId) || requestedUserId <= 0) {
@@ -132,7 +213,8 @@ async function resolveStateUserId(request, response) {
     return null;
   }
 
-  if (!canAccessUserWorkspace(request.user, target)) {
+  const allowedDeptIds = await resolveAllowedDepartmentIds(request.user);
+  if (!canAccessUserWorkspace(request.user, target, { allowedDeptIds })) {
     response.status(403).json({ message: "Cannot access this workspace." });
     return null;
   }
@@ -153,7 +235,8 @@ async function resolveManageableUser(request, response) {
     return null;
   }
 
-  if (!canManageUserAccount(request.user, target)) {
+  const allowedDeptIds = await resolveAllowedDepartmentIds(request.user);
+  if (!canManageUserAccount(request.user, target, { allowedDeptIds })) {
     response.status(403).json({ message: "Cannot manage this user." });
     return null;
   }
@@ -161,27 +244,51 @@ async function resolveManageableUser(request, response) {
   return target;
 }
 
-function normalizeCreateUserBody(actor, body = {}) {
+async function normalizeCreateUserBody(actor, body = {}) {
   const normalizedRole = body.role === "admin" ? "admin" : "user";
   if (normalizedRole === "admin" && !isSuperAdmin(actor)) {
     throw Object.assign(new Error("Only admin can create administrator accounts."), { code: "ADMIN_LEVEL_REQUIRED" });
   }
 
-  return {
-    ...body,
-    role: normalizedRole,
-    adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined
-  };
-}
-
-function normalizeUpdateUserBody(actor, body = {}) {
-  if (!isSuperAdmin(actor) && (body.role === "admin" || body.adminLevel !== undefined)) {
-    throw Object.assign(new Error("Only admin can change administrator permissions."), { code: "ADMIN_LEVEL_REQUIRED" });
+  let departmentId = body.departmentId;
+  if (!isSuperAdmin(actor) && actor.departmentId) {
+    const allowed = await resolveAllowedDepartmentIds(actor);
+    const requested = departmentId ? Number(departmentId) : Number(actor.departmentId);
+    if (!allowed || !allowed.has(requested)) {
+      throw Object.assign(new Error("只能在所负责部门范围内创建账号"), { code: "ADMIN_LEVEL_REQUIRED" });
+    }
+    departmentId = requested;
   }
 
   return {
     ...body,
-    adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined
+    role: normalizedRole,
+    adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined,
+    departmentId,
+    deptRole: isSuperAdmin(actor) ? body.deptRole : "member"
+  };
+}
+
+async function normalizeUpdateUserBody(actor, body = {}) {
+  if (!isSuperAdmin(actor) && (body.role === "admin" || body.adminLevel !== undefined || body.deptRole === "manager")) {
+    throw Object.assign(new Error("Only super admin can change administrator or manager permissions."), { code: "ADMIN_LEVEL_REQUIRED" });
+  }
+
+  let departmentId = body.departmentId;
+  if (!isSuperAdmin(actor) && actor.departmentId && departmentId !== undefined) {
+    const allowed = await resolveAllowedDepartmentIds(actor);
+    const requested = departmentId ? Number(departmentId) : null;
+    if (!requested || !allowed || !allowed.has(requested)) {
+      throw Object.assign(new Error("不能将成员调出你负责的部门范围"), { code: "ADMIN_LEVEL_REQUIRED" });
+    }
+    departmentId = requested;
+  }
+
+  return {
+    ...body,
+    adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined,
+    departmentId,
+    deptRole: isSuperAdmin(actor) ? body.deptRole : undefined
   };
 }
 
@@ -291,7 +398,18 @@ app.put("/api/state", requireAuth, async (request, response, next) => {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
     const saved = await saveStateRecord(userId, state, baseRevision, { actorUserId: request.user.id });
-    response.json(saved);
+
+    // Fire-and-forget real-time DingTalk notifications (never blocks save response)
+    const { events, ...publicSaved } = saved;
+    if (events?.createdMentions?.length) {
+      dispatchMentionDingTalk({ actorUser: request.user, mentions: events.createdMentions }).catch(() => {});
+    }
+    if (events?.newlyBlocked?.length) {
+      const workspaceOwner = userId === request.user.id ? request.user : await getUserById(userId).catch(() => null);
+      dispatchBlockerDingTalk({ actorUser: request.user, workspaceUser: workspaceOwner, tasks: events.newlyBlocked }).catch(() => {});
+    }
+
+    response.json(publicSaved);
   } catch (error) {
     if (error?.code === "INVALID_STATE") {
       response.status(400).json({ message: error.message, code: error.code });
@@ -305,6 +423,51 @@ app.put("/api/state", requireAuth, async (request, response, next) => {
       return;
     }
 
+    next(error);
+  }
+});
+
+// ---- Cloud Version History ("时光机") ----
+
+app.get("/api/state/history", requireAuth, async (request, response, next) => {
+  try {
+    const userId = await resolveStateUserId(request, response);
+    if (!userId) return;
+    const history = await listStateHistory(userId, request.query.limit);
+    response.json({ history });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/state/history/:revision", requireAuth, async (request, response, next) => {
+  try {
+    const userId = await resolveStateUserId(request, response);
+    if (!userId) return;
+    const snapshot = await getStateHistorySnapshot(userId, request.params.revision);
+    response.json(snapshot);
+  } catch (error) {
+    if (["INVALID_REVISION", "HISTORY_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "HISTORY_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.post("/api/state/history/:revision/restore", requireAuth, async (request, response, next) => {
+  try {
+    const userId = await resolveStateUserId(request, response);
+    if (!userId) return;
+    const restored = await restoreStateFromHistory(userId, request.params.revision, { actorUserId: request.user.id });
+    const { events: _events, ...publicRestored } = restored;
+    console.warn(`[audit] user=${request.user.id} restored workspace=${userId} from revision=${request.params.revision}`);
+    response.json(publicRestored);
+  } catch (error) {
+    if (["INVALID_REVISION", "HISTORY_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "HISTORY_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
     next(error);
   }
 });
@@ -389,7 +552,7 @@ app.post("/api/mentions/plan-complete", requireAuth, async (request, response, n
   }
 });
 
-app.get("/api/admin/users", requireAuth, requireAdmin, async (request, response, next) => {
+app.get("/api/admin/users", requireAuth, requireTeamManager, async (request, response, next) => {
   try {
     const users = await listVisibleUsers(request.user);
     response.json({ users: users.map((user) => presentUserForActor(request.user, user)) });
@@ -398,9 +561,14 @@ app.get("/api/admin/users", requireAuth, requireAdmin, async (request, response,
   }
 });
 
-app.get("/api/team/overview", requireAuth, requireAdmin, async (request, response, next) => {
+app.get("/api/team/overview", requireAuth, requireTeamManager, async (request, response, next) => {
   try {
-    const visible = await listVisibleUsers(request.user);
+    let visible = await listVisibleUsers(request.user);
+    const deptFilter = Number(request.query.departmentId || 0);
+    if (Number.isInteger(deptFilter) && deptFilter > 0) {
+      const subtree = await getDepartmentSubtreeIds(deptFilter);
+      visible = visible.filter((user) => user.departmentId && subtree.has(Number(user.departmentId)));
+    }
     const activeUsers = visible
       .filter((user) => user.isActive)
       .map((user) => presentUserForActor(request.user, user));
@@ -415,10 +583,493 @@ app.get("/api/team/overview", requireAuth, requireAdmin, async (request, respons
   }
 });
 
+// ---- Department / Company / Cross-department Project Summary Reports ----
+
+app.get("/api/team/report", requireAuth, async (request, response, next) => {
+  try {
+    const scope = String(request.query.scope || "department");
+    const mode = request.query.mode === "daily" ? "daily" : "weekly";
+    const groupBy = request.query.groupBy === "category" ? "category" : "member";
+    const format = ["chat", "markdown", "compact"].includes(request.query.format) ? request.query.format : "chat";
+    const includeUpcoming = request.query.includeUpcoming !== "false";
+    const includeRisks = request.query.includeRisks !== "false";
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const dayKey = datePattern.test(String(request.query.dayKey || "")) ? String(request.query.dayKey) : "";
+    const weekStart = datePattern.test(String(request.query.weekStart || "")) ? String(request.query.weekStart) : "";
+    const weekEnd = datePattern.test(String(request.query.weekEnd || "")) ? String(request.query.weekEnd) : "";
+
+    if (scope === "project") {
+      const projectId = Number(request.query.projectId || 0);
+      if (!(await canViewProject(request.user, projectId))) {
+        response.status(403).json({ message: "你不是该项目组成员，无权生成项目汇总" });
+        return;
+      }
+      const project = await getProjectById(projectId);
+      if (!project) {
+        response.status(404).json({ message: "项目组不存在" });
+        return;
+      }
+      const memberSet = new Set((project.members || []).map((m) => Number(m.userId)));
+      const allUsers = (await listUsers()).filter((u) => u.isActive && memberSet.has(u.id));
+      const report = await buildTeamReport({
+        users: allUsers,
+        scopeLabel: `项目组「${project.name}」`,
+        projectId: project.id,
+        mode,
+        dayKey,
+        weekStart,
+        weekEnd,
+        groupBy,
+        format,
+        includeUpcoming,
+        includeRisks
+      });
+      response.json(report);
+      return;
+    }
+
+    if (!canAccessTeamOverview(request.user)) {
+      response.status(403).json({ message: "仅部门负责人或管理员可生成部门/团队汇总" });
+      return;
+    }
+
+    let visible = (await listVisibleUsers(request.user)).filter((u) => u.isActive);
+    let scopeLabel = isSuperAdmin(request.user) ? "全公司" : (request.user.departmentName || "本部门");
+    const deptId = Number(request.query.departmentId || 0);
+    if (Number.isInteger(deptId) && deptId > 0) {
+      const subtree = await getDepartmentSubtreeIds(deptId);
+      visible = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
+      const depts = await listDepartments();
+      const matched = depts.find((d) => d.id === deptId);
+      if (matched) scopeLabel = matched.name;
+    }
+
+    const report = await buildTeamReport({
+      users: visible,
+      scopeLabel,
+      projectId: null,
+      mode,
+      dayKey,
+      weekStart,
+      weekEnd,
+      groupBy,
+      format,
+      includeUpcoming,
+      includeRisks
+    });
+    response.json(report);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---- Departments ----
+
+app.get("/api/departments", requireAuth, async (_request, response, next) => {
+  try {
+    response.json({ departments: await listDepartments() });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/departments", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const department = await createDepartment(request.body || {});
+    console.warn(`[audit] admin=${request.user.id} created department=${department.id} name=${department.name}`);
+    response.status(201).json({ department });
+  } catch (error) {
+    if (["INVALID_DEPARTMENT", "DEPARTMENT_EXISTS"].includes(error?.code)) {
+      response.status(400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.patch("/api/departments/:id", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const department = await updateDepartment(request.params.id, request.body || {});
+    response.json({ department });
+  } catch (error) {
+    if (["INVALID_DEPARTMENT", "DEPARTMENT_EXISTS", "DEPARTMENT_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "DEPARTMENT_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.delete("/api/departments/:id", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const removed = await deleteDepartment(request.params.id);
+    console.warn(`[audit] admin=${request.user.id} deleted department=${removed.id}`);
+    response.json(removed);
+  } catch (error) {
+    if (["INVALID_DEPARTMENT", "DEPARTMENT_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "DEPARTMENT_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+// ---- Cross-department Projects ----
+
+app.get("/api/projects", requireAuth, async (request, response, next) => {
+  try {
+    response.json({ projects: await listVisibleProjects(request.user) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/projects", requireAuth, requireTeamManager, async (request, response, next) => {
+  try {
+    const project = await createProject(request.user, request.body || {});
+    console.warn(`[audit] user=${request.user.id} created project=${project.id} name=${project.name}`);
+    response.status(201).json({ project });
+  } catch (error) {
+    if (error?.code === "INVALID_PROJECT") {
+      response.status(400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.patch("/api/projects/:id", requireAuth, async (request, response, next) => {
+  try {
+    if (!(await canManageProject(request.user, request.params.id))) {
+      response.status(403).json({ message: "仅项目负责人或超管可编辑项目信息" });
+      return;
+    }
+    const project = await updateProject(request.params.id, request.body || {});
+    response.json({ project });
+  } catch (error) {
+    if (["INVALID_PROJECT", "PROJECT_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "PROJECT_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.put("/api/projects/:id/members", requireAuth, async (request, response, next) => {
+  try {
+    if (!(await canManageProject(request.user, request.params.id))) {
+      response.status(403).json({ message: "仅项目负责人或超管可管理项目成员" });
+      return;
+    }
+    const project = await setProjectMembers(request.params.id, request.body?.members);
+    response.json({ project });
+  } catch (error) {
+    if (["INVALID_PROJECT", "PROJECT_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "PROJECT_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.delete("/api/projects/:id", requireAuth, async (request, response, next) => {
+  try {
+    if (!(await canManageProject(request.user, request.params.id))) {
+      response.status(403).json({ message: "仅项目负责人或超管可删除项目组" });
+      return;
+    }
+    const removed = await deleteProject(request.params.id);
+    console.warn(`[audit] user=${request.user.id} deleted project=${removed.id}`);
+    response.json(removed);
+  } catch (error) {
+    if (["INVALID_PROJECT", "PROJECT_NOT_FOUND"].includes(error?.code)) {
+      response.status(error.code === "PROJECT_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.get("/api/projects/:id/board", requireAuth, async (request, response, next) => {
+  try {
+    const projectId = Number(request.params.id);
+    if (!(await canViewProject(request.user, projectId))) {
+      response.status(403).json({ message: "你不是该项目组成员，无权查看项目看板" });
+      return;
+    }
+    const project = await getProjectById(projectId);
+    if (!project) {
+      response.status(404).json({ message: "项目组不存在" });
+      return;
+    }
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const todayKey = datePattern.test(String(request.query.today || "")) ? String(request.query.today) : "";
+    const weekStart = datePattern.test(String(request.query.weekStart || "")) ? String(request.query.weekStart) : "";
+    const weekEnd = datePattern.test(String(request.query.weekEnd || "")) ? String(request.query.weekEnd) : "";
+    const board = await getProjectBoard(project, { todayKey, weekStart, weekEnd });
+    response.json(board);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---- Cross-workspace Collaboration Detail & Comments ----
+
+app.get("/api/collab/item", requireAuth, async (request, response, next) => {
+  try {
+    const detail = await getCollabTaskDetail(request.user, {
+      workspaceUserId: request.query.workspaceUserId,
+      taskId: request.query.taskId,
+      day: request.query.day || null
+    });
+    response.json(detail);
+  } catch (error) {
+    if (error?.code === "INVALID_TARGET") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.get("/api/tasks/:workspaceUserId/:taskId/comments", requireAuth, async (request, response, next) => {
+  try {
+    await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
+    const comments = await listTaskComments(Number(request.params.workspaceUserId), request.params.taskId);
+    response.json({ comments });
+  } catch (error) {
+    if (error?.code === "INVALID_TARGET") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.post("/api/tasks/:workspaceUserId/:taskId/comments", requireAuth, async (request, response, next) => {
+  try {
+    const result = await addTaskComment(request.user, {
+      workspaceUserId: request.params.workspaceUserId,
+      taskId: request.params.taskId,
+      content: request.body?.content
+    });
+    if (result.createdMentions?.length) {
+      dispatchMentionDingTalk({
+        actorUser: request.user,
+        mentions: result.createdMentions,
+        projectId: result.task?.projectId || null
+      }).catch(() => {});
+    }
+    response.status(201).json({ comment: result.comment });
+  } catch (error) {
+    if (["INVALID_TARGET", "INVALID_COMMENT"].includes(error?.code)) { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+// ---- DingTalk Webhooks ----
+
+app.get("/api/dingtalk/webhooks", requireAuth, async (request, response, next) => {
+  try {
+    const [webhooks, scopes] = await Promise.all([
+      listManageableWebhooks(request.user),
+      listDingTalkScopeOptions(request.user)
+    ]);
+    response.json({ webhooks, scopes });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/dingtalk/webhooks", requireAuth, async (request, response, next) => {
+  try {
+    const webhook = await createWebhook(request.user, request.body || {});
+    response.status(201).json({ webhook });
+  } catch (error) {
+    if (error?.code === "INVALID_WEBHOOK") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.patch("/api/dingtalk/webhooks/:id", requireAuth, async (request, response, next) => {
+  try {
+    const webhook = await updateWebhook(request.user, request.params.id, request.body || {});
+    response.json({ webhook });
+  } catch (error) {
+    if (error?.code === "INVALID_WEBHOOK") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "WEBHOOK_NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.delete("/api/dingtalk/webhooks/:id", requireAuth, async (request, response, next) => {
+  try {
+    const removed = await deleteWebhook(request.user, request.params.id);
+    response.json(removed);
+  } catch (error) {
+    if (error?.code === "INVALID_WEBHOOK") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "WEBHOOK_NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.post("/api/dingtalk/webhooks/:id/test", requireAuth, async (request, response, next) => {
+  try {
+    const result = await testWebhook(request.user, request.params.id);
+    response.json(result);
+  } catch (error) {
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "WEBHOOK_NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    if (error?.code === "DINGTALK_SEND_FAILED") { response.status(502).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.post("/api/dingtalk/push-report", requireAuth, async (request, response, next) => {
+  try {
+    const result = await pushReportToWebhook(request.user, request.body?.webhookId, {
+      title: request.body?.title,
+      text: request.body?.text
+    });
+    response.json(result);
+  } catch (error) {
+    if (error?.code === "INVALID_REPORT") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "WEBHOOK_NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    if (error?.code === "DINGTALK_SEND_FAILED") { response.status(502).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+// ---- Platform AI Copilot (Alibaba Cloud Bailian / OpenAI-compatible) ----
+
+function handleAiError(error, response, next) {
+  if (error?.code === "INVALID_INPUT" || error?.code === "INVALID_AI_CONFIG") {
+    response.status(400).json({ message: error.message, code: error.code });
+    return;
+  }
+  if (error?.code === "AI_NOT_CONFIGURED") {
+    response.status(503).json({ message: error.message, code: error.code });
+    return;
+  }
+  if (error?.code === "AI_RATE_LIMITED") {
+    response.status(429).json({ message: error.message, code: error.code });
+    return;
+  }
+  if (error?.code === "AI_UPSTREAM_ERROR" || error?.code === "AI_PARSE_ERROR") {
+    response.status(502).json({ message: error.message, code: error.code });
+    return;
+  }
+  next(error);
+}
+
+app.get("/api/ai/status", requireAuth, async (request, response, next) => {
+  try {
+    response.json(await getUserAiStatus(request.user.id));
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/admin/ai-config", requireAuth, requireSuperAdmin, async (_request, response, next) => {
+  try {
+    response.json(await getAdminAiConfigView());
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put("/api/admin/ai-config", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const config = await saveAiConfig(request.user.id, request.body || {});
+    console.warn(`[audit] admin=${request.user.id} updated AI config provider=${config.provider} model=${config.model} enabled=${config.enabled}`);
+    response.json(config);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/admin/ai-config/test", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const result = await testAiConnection(request.user.id);
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/parse-input", requireAuth, async (request, response, next) => {
+  try {
+    const [projects, mentionUsers] = await Promise.all([
+      listVisibleProjects(request.user),
+      listActiveUsers()
+    ]);
+    const result = await aiParseNaturalInput(request.user, {
+      text: request.body?.text,
+      todayKey: request.body?.todayKey,
+      categories: Array.isArray(request.body?.categories) ? request.body.categories : [],
+      projects: projects.filter((p) => p.status === "active"),
+      mentionUsers
+    });
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/breakdown", requireAuth, async (request, response, next) => {
+  try {
+    const result = await aiBreakdownTask(request.user, request.body || {});
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/extract-meeting", requireAuth, async (request, response, next) => {
+  try {
+    const [projects, mentionUsers] = await Promise.all([
+      listVisibleProjects(request.user),
+      listActiveUsers()
+    ]);
+    const result = await aiExtractMeetingNotes(request.user, {
+      text: request.body?.text,
+      todayKey: request.body?.todayKey,
+      categories: Array.isArray(request.body?.categories) ? request.body.categories : [],
+      projects: projects.filter((p) => p.status === "active"),
+      mentionUsers
+    });
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/polish-report", requireAuth, async (request, response, next) => {
+  try {
+    const result = await aiPolishReport(request.user, request.body || {});
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/plan-today", requireAuth, async (request, response, next) => {
+  try {
+    const result = await aiPlanToday(request.user, request.body || {});
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
 app.post("/api/admin/users", requireAuth, requireAdmin, async (request, response, next) => {
   try {
-    const user = await createUser(normalizeCreateUserBody(request.user, request.body || {}));
-    console.warn(`[audit] admin=${request.user.id} created user=${user.id} username=${user.username} role=${user.role}`);
+    const user = await createUser(await normalizeCreateUserBody(request.user, request.body || {}));
+    console.warn(`[audit] admin=${request.user.id} created user=${user.id} username=${user.username} role=${user.role} dept=${user.departmentId}`);
     response.status(201).json({ user: presentUserForActor(request.user, user) });
   } catch (error) {
     if (["INVALID_USERNAME", "INVALID_PASSWORD", "USERNAME_EXISTS", "ADMIN_LEVEL_REQUIRED"].includes(error?.code)) {
@@ -434,8 +1085,8 @@ app.patch("/api/admin/users/:id", requireAuth, requireAdmin, async (request, res
     const target = await resolveManageableUser(request, response);
     if (!target) return;
 
-    const user = await updateUser(target.id, normalizeUpdateUserBody(request.user, request.body || {}));
-    console.warn(`[audit] admin=${request.user.id} updated user=${user.id} active=${user.isActive} role=${user.role}`);
+    const user = await updateUser(target.id, await normalizeUpdateUserBody(request.user, request.body || {}));
+    console.warn(`[audit] admin=${request.user.id} updated user=${user.id} active=${user.isActive} role=${user.role} dept=${user.departmentId}`);
     response.json({ user: presentUserForActor(request.user, user) });
   } catch (error) {
     if (["USER_NOT_FOUND", "ADMIN_LEVEL_REQUIRED"].includes(error?.code)) {
@@ -500,9 +1151,13 @@ async function initializeDatabase() {
   for (let attempt = 1; ; attempt += 1) {
     try {
       await ensureAuthSchema();
+      await ensureOrgSchema();
       await bootstrapAdminUser();
       await ensureNotificationSchema();
       await ensureSchema();
+      await ensureCollabSchema();
+      await ensureDingTalkSchema();
+      await ensureAiSchema();
       await migrateLegacyStateToAdmin();
       return;
     } catch (error) {
@@ -522,6 +1177,7 @@ await initializeDatabase();
 
 const server = app.listen(port, host, () => {
   console.log(`work-manager api listening on ${host}:${port}`);
+  startDingTalkScheduler();
 });
 
 let shuttingDown = false;
@@ -529,6 +1185,7 @@ function shutdown(signal) {
   if (shuttingDown) return;
   shuttingDown = true;
   console.log(`[process] ${signal} received, shutting down`);
+  stopDingTalkScheduler();
   const forceExit = setTimeout(() => process.exit(1), 8000);
   forceExit.unref();
   server.close(async () => {

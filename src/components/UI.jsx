@@ -246,10 +246,11 @@ export function DeadlineChip({ task, todayKey }) {
 export function Avatar({ name, seed, size = 28 }) {
   const bg = getAvatarColor(seed || name);
   const initials = getUserInitials(name);
+  const fontSize = size <= 18 ? 9 : Math.max(10, Math.round(size * 0.36));
   return (
     <span
       className="avatar"
-      style={{ width: size, height: size, background: bg, fontSize: Math.max(10, Math.round(size * 0.38)) }}
+      style={{ width: size, height: size, background: bg, fontSize, lineHeight: 1 }}
       aria-hidden="true"
     >
       {initials}

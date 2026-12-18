@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { catColor, dateKey, dayLabel, getCellItems, getMonday } from "../data.js";
+import { catColor, collectUnfinishedPastPlans, dateKey, dayLabel, getCellItems, getMonday } from "../data.js";
 import { Icon } from "../components/Icons.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing, StatusBadge } from "../components/UI.jsx";
 
@@ -8,6 +8,7 @@ export function MobileShell({
   workspaceUser,
   isAdmin,
   adminUsers,
+  projects = [],
   view,
   setView,
   data,
@@ -22,13 +23,16 @@ export function MobileShell({
   sync,
   unreadNotifications,
   onOpenNotifications,
+  onOpenAiAssistant,
   onOpenCreateTask,
   onOpenTask,
   onOpenPlanDrawer,
   onToggleItemDone,
   onQuickAddPlan,
+  onCarryOverAll,
   onSwitchWorkspace,
   onLoadSample,
+  renderProjects,
   renderReport,
   renderTeam,
   renderArchive,
@@ -81,6 +85,10 @@ export function MobileShell({
   }, [days, data.tasks]);
 
   const isSelectedToday = mobileDay === todayKey;
+  const pastUnfinished = useMemo(
+    () => (isSelectedToday ? collectUnfinishedPastPlans(data.tasks, todayKey, 7) : []),
+    [isSelectedToday, data.tasks, todayKey]
+  );
 
   function handleQuickSubmit(event) {
     event.preventDefault();
@@ -126,6 +134,14 @@ export function MobileShell({
           {view === "today" && !isSelectedToday ? (
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setMobileDay(todayKey)}>回今日</button>
           ) : null}
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon btn-sm"
+            aria-label="AI 助手"
+            onClick={onOpenAiAssistant}
+          >
+            <Icon.Sparkles size={17} style={{ color: "#7c3aed" }} />
+          </button>
           <button
             type="button"
             className="btn btn-ghost btn-icon btn-sm notif-btn"
@@ -207,6 +223,15 @@ export function MobileShell({
                 </div>
               </div>
             </div>
+
+            {pastUnfinished.length > 0 ? (
+              <div className="card carryover-card" style={{ padding: "10px 12px", marginBottom: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                <span style={{ fontSize: 12.5, fontWeight: 600 }}>近 7 天有 {pastUnfinished.length} 项未完成</span>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => onCarryOverAll?.(pastUnfinished, todayKey)}>
+                  顺延到今日
+                </button>
+              </div>
+            ) : null}
 
             {data.tasks.length > 0 ? (
               <form className="card" style={{ padding: 10, marginBottom: 12, display: "flex", flexDirection: "column", gap: 8 }} onSubmit={handleQuickSubmit}>
@@ -327,13 +352,14 @@ export function MobileShell({
         </>
       ) : null}
 
+      {view === "projects" ? <div className="mobile-content" style={{ padding: 0 }}>{renderProjects?.()}</div> : null}
       {view === "report" ? <div className="mobile-content" style={{ padding: 0 }}>{renderReport()}</div> : null}
       {view === "team" ? <div className="mobile-content" style={{ padding: 0 }}>{renderTeam()}</div> : null}
       {view === "archive" ? <div className="mobile-content" style={{ padding: 0 }}>{renderArchive()}</div> : null}
       {view === "settings" ? (
         <div className="mobile-content" style={{ padding: 0 }}>
-          {isAdmin && adminUsers.length > 0 ? (
-            <div style={{ padding: "12px 14px 0" }}>
+          <div style={{ padding: "12px 14px 0", display: "flex", flexDirection: "column", gap: 10 }}>
+            {isAdmin && adminUsers.length > 0 ? (
               <div className="card" style={{ padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <span style={{ fontSize: 13, fontWeight: 600 }}>切换工作台</span>
                 <select
@@ -344,22 +370,21 @@ export function MobileShell({
                   {adminUsers.map((u) => <option key={u.id} value={u.id}>{u.displayName || u.username}</option>)}
                 </select>
               </div>
-              <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
-                <button type="button" className="btn btn-secondary" style={{ flex: 1 }} onClick={() => setView("team")}>
+            ) : null}
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setView("projects")}>
+                <Icon.Briefcase size={14} /> 项目空间 ({projects.length})
+              </button>
+              <button type="button" className="btn btn-secondary" onClick={() => setView("archive")}>
+                <Icon.Archive size={14} /> 已完结 ({data.archivedTasks.length})
+              </button>
+              {isAdmin ? (
+                <button type="button" className="btn btn-secondary" style={{ gridColumn: "1 / -1" }} onClick={() => setView("team")}>
                   <Icon.Users size={14} /> 团队总览
                 </button>
-                <button type="button" className="btn btn-secondary" style={{ flex: 1 }} onClick={() => setView("archive")}>
-                  <Icon.Archive size={14} /> 已完结 ({data.archivedTasks.length})
-                </button>
-              </div>
+              ) : null}
             </div>
-          ) : (
-            <div style={{ padding: "12px 14px 0" }}>
-              <button type="button" className="btn btn-secondary btn-block" onClick={() => setView("archive")}>
-                <Icon.Archive size={14} /> 查看已完结归档 ({data.archivedTasks.length})
-              </button>
-            </div>
-          )}
+          </div>
           {renderSettings()}
         </div>
       ) : null}
@@ -380,7 +405,7 @@ export function MobileShell({
           <Icon.FileText size={19} />
           <span>汇报</span>
         </button>
-        <button type="button" className={`mobile-tab ${view === "settings" || view === "team" || view === "archive" ? "active" : ""}`} onClick={() => setView("settings")}>
+        <button type="button" className={`mobile-tab ${view === "settings" || view === "team" || view === "archive" || view === "projects" ? "active" : ""}`} onClick={() => setView("settings")}>
           <Icon.Settings size={19} />
           <span>更多</span>
         </button>

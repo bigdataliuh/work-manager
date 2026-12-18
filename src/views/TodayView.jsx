@@ -9,16 +9,25 @@ import {
   shiftDayKey
 } from "../data.js";
 import { Icon } from "../components/Icons.jsx";
+import { MentionInput } from "../components/MentionInput.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing } from "../components/UI.jsx";
 
 export function TodayView({
   user,
   workspaceUser,
   tasks,
+  inbox = [],
+  categoryColors,
+  projects = [],
+  mentionUsers = [],
   todayKey,
   notifications,
   onToggleItemDone,
   onQuickAddPlan,
+  onAddInboxItem,
+  onToggleInboxItem,
+  onDeleteInboxItem,
+  onConvertInboxToTask,
   onDeferItemToDay,
   onCarryOverAll,
   onOpenTask,
@@ -27,9 +36,10 @@ export function TodayView({
   onLoadSample,
   onJumpToNotification,
   onCompleteNotification,
-  onGoToReport
+  onGoToReport,
+  onOpenAiAssistant
 }) {
-  const [selectedTaskId, setSelectedTaskId] = useState("");
+  const [selectedTaskId, setSelectedTaskId] = useState("__inbox__");
   const [quickTitle, setQuickTitle] = useState("");
   const [showCarryOver, setShowCarryOver] = useState(true);
 
@@ -38,10 +48,16 @@ export function TodayView({
     [tasks]
   );
 
-  const effectiveTaskId = useMemo(() => {
+  const projectById = useMemo(
+    () => new Map(projects.map((p) => [Number(p.id), p])),
+    [projects]
+  );
+
+  const effectiveTargetId = useMemo(() => {
+    if (selectedTaskId === "__inbox__") return "__inbox__";
     if (selectedTaskId && tasks.some((t) => t.id === selectedTaskId)) return selectedTaskId;
-    return activeTasks[0]?.id || tasks[0]?.id || "";
-  }, [selectedTaskId, tasks, activeTasks]);
+    return "__inbox__";
+  }, [selectedTaskId, tasks]);
 
   const todayGroups = useMemo(() => {
     const groups = [];
@@ -52,6 +68,11 @@ export function TodayView({
     return groups;
   }, [tasks, todayKey]);
 
+  const activeInbox = useMemo(
+    () => inbox.filter((item) => !item.done || item.day === todayKey),
+    [inbox, todayKey]
+  );
+
   const stats = useMemo(() => {
     let total = 0;
     let done = 0;
@@ -59,8 +80,17 @@ export function TodayView({
       total += group.items.length;
       done += group.items.filter((item) => item.done).length;
     }
+    for (const item of activeInbox) {
+      total += 1;
+      if (item.done) done += 1;
+    }
     return { total, done, pending: total - done };
-  }, [todayGroups]);
+  }, [todayGroups, activeInbox]);
+
+  const blockedCount = useMemo(
+    () => activeTasks.filter((t) => t.blocked).length,
+    [activeTasks]
+  );
 
   const pastUnfinished = useMemo(
     () => collectUnfinishedPastPlans(tasks, todayKey, 7),
@@ -78,7 +108,7 @@ export function TodayView({
   }, [activeTasks, todayKey]);
 
   const openMentions = useMemo(
-    () => notifications.filter((item) => !item.completedAt).slice(0, 5),
+    () => notifications.filter((item) => !item.completedAt && item.sourceType !== "mention_done").slice(0, 6),
     [notifications]
   );
 
@@ -93,8 +123,12 @@ export function TodayView({
   function handleQuickAdd(event) {
     event.preventDefault();
     const title = quickTitle.trim();
-    if (!title || !effectiveTaskId) return;
-    onQuickAddPlan(effectiveTaskId, todayKey, title);
+    if (!title) return;
+    if (effectiveTargetId === "__inbox__") {
+      onAddInboxItem?.(title, todayKey);
+    } else {
+      onQuickAddPlan(effectiveTargetId, todayKey, title);
+    }
     setQuickTitle("");
   }
 
@@ -113,6 +147,7 @@ export function TodayView({
               <div className="today-greeting">{displayName}</div>
               <div className="today-date-sub">
                 {formattedToday} · {stats.total ? `今日计划已完成 ${stats.done} / ${stats.total}` : "今天还没有排期，先写下最重要的 1-3 件事吧"}
+                {blockedCount > 0 ? ` · ${blockedCount} 项阻塞中` : ""}
               </div>
             </div>
           </div>
@@ -123,17 +158,26 @@ export function TodayView({
               <span className="stat-pill-label">今日待办</span>
             </div>
             <div className="stat-pill">
-              <span className={`stat-pill-val tabular ${deadlineAlerts.some((a) => a.delta < 0) ? "danger" : ""}`}>
-                {deadlineAlerts.length}
+              <span className={`stat-pill-val tabular ${deadlineAlerts.some((a) => a.delta < 0) || blockedCount > 0 ? "danger" : ""}`}>
+                {deadlineAlerts.length + blockedCount}
               </span>
-              <span className="stat-pill-label">7天内到期/逾期</span>
+              <span className="stat-pill-label">临期 / 阻塞</span>
             </div>
-            <div className="stat-pill">
-              <span className="stat-pill-val tabular">{activeTasks.length}</span>
-              <span className="stat-pill-label">推进中任务</span>
-            </div>
-            <button type="button" className="btn btn-secondary" style={{ height: "auto", padding: "10px 14px" }} onClick={onGoToReport}>
-              <Icon.FileText size={15} /> 生成今日日报
+            <button
+              type="button"
+              className="btn btn-ai"
+              style={{ height: "auto", padding: "10px 14px" }}
+              onClick={() => onOpenAiAssistant?.("today")}
+            >
+              <Icon.Sparkles size={15} /> AI 帮我排今天
+            </button>
+            <button
+              type="button"
+              className="btn btn-secondary"
+              style={{ height: "auto", padding: "10px 14px" }}
+              onClick={onGoToReport}
+            >
+              <Icon.FileText size={15} /> 生成日报
             </button>
           </div>
         </div>
@@ -190,49 +234,106 @@ export function TodayView({
               </div>
             ) : null}
 
-            {/* Today's Plan Stream + Quick Add */}
+            {/* Today's Plan Stream + Quick Add (Inbox or Task + @ autocomplete + AI capture) */}
             <div className="card">
-              {tasks.length > 0 ? (
-                <form className="quick-add-bar" onSubmit={handleQuickAdd}>
-                  <select
-                    className="quick-add-select"
-                    aria-label="选择所属任务"
-                    value={effectiveTaskId}
-                    onChange={(event) => setSelectedTaskId(event.target.value)}
-                  >
-                    {tasks.map((task) => (
-                      <option key={task.id} value={task.id}>{task.name}</option>
-                    ))}
-                  </select>
-                  <input
-                    className="quick-add-input"
-                    value={quickTitle}
-                    onChange={(event) => setQuickTitle(event.target.value)}
-                    placeholder="添加一条今日计划，回车立即记录（支持 @同事）…"
-                  />
-                  <button type="submit" className="btn btn-primary" disabled={!quickTitle.trim()}>
-                    <Icon.Plus size={15} /> 添加
-                  </button>
-                </form>
+              <form className="quick-add-bar" onSubmit={handleQuickAdd}>
+                <select
+                  className="quick-add-select"
+                  aria-label="选择归属位置"
+                  value={effectiveTargetId}
+                  onChange={(event) => setSelectedTaskId(event.target.value)}
+                >
+                  <option value="__inbox__">⚡ 随手记（免建任务）</option>
+                  {tasks.map((task) => (
+                    <option key={task.id} value={task.id}>{task.name}</option>
+                  ))}
+                </select>
+                <MentionInput
+                  className="quick-add-input"
+                  users={mentionUsers}
+                  value={quickTitle}
+                  onChange={setQuickTitle}
+                  placeholder={effectiveTargetId === "__inbox__" ? "随手记一件临时小事，回车立即记录…" : "添加一条今日计划，打 @ 弹出同事列表…"}
+                />
+                <button type="submit" className="btn btn-primary" disabled={!quickTitle.trim()}>
+                  <Icon.Plus size={15} /> 添加
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary"
+                  title="用自然语言或语音让 AI 自动拆解并排期"
+                  onClick={() => onOpenAiAssistant?.("capture")}
+                >
+                  <Icon.Sparkles size={14} /> AI 录入
+                </button>
+              </form>
+
+              {/* Quick Inbox Section */}
+              {activeInbox.length > 0 ? (
+                <div style={{ borderBottom: todayGroups.length ? "1px solid var(--border)" : "none" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px 6px", fontSize: 12, fontWeight: 700, color: "var(--ink-muted)" }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                      <Icon.Inbox size={13} /> 随手记收件箱 ({activeInbox.filter((i) => !i.done).length} 待办)
+                    </span>
+                  </div>
+                  {activeInbox.map((item) => (
+                    <div key={item.id} className="inbox-row">
+                      <button
+                        type="button"
+                        className={`check-circle ${item.done ? "done" : ""}`}
+                        aria-label={item.done ? "取消完成" : "标记完成"}
+                        onClick={() => onToggleInboxItem?.(item.id)}
+                      >
+                        {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                      </button>
+                      <div className="plan-row-copy">
+                        <div className={`plan-row-title ${item.done ? "done" : ""}`}>{item.text}</div>
+                      </div>
+                      <div className="inbox-row-actions">
+                        {!item.done ? (
+                          <button
+                            type="button"
+                            className="btn btn-ghost btn-sm"
+                            title="升级为正式任务"
+                            onClick={() => onConvertInboxToTask?.(item)}
+                          >
+                            转任务
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon btn-sm"
+                          aria-label="删除随手记"
+                          onClick={() => onDeleteInboxItem?.(item.id)}
+                        >
+                          <Icon.X size={13} />
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
               ) : null}
 
-              {!todayGroups.length ? (
+              {!todayGroups.length && !activeInbox.length ? (
                 <EmptyState
                   icon={<Icon.Target size={22} />}
                   title={tasks.length ? "今天还没有安排计划" : "欢迎来到你的工作台"}
                   description={
                     tasks.length
-                      ? "在上方输入框里选择任务并敲回车，就能极速记下今天要推进的事情。"
-                      : "先创建第一个任务，或者载入示例任务体验周历排期、今日聚焦与一键日报。"
+                      ? "在上方直接输入随手记，或点击「AI 帮我排今天」自动挑选今日高优重点。"
+                      : "先创建第一个任务，试试「AI 一句话建任务」，或载入示例体验周历与一键周报。"
                   }
                   actions={(
                     <>
                       <button type="button" className="btn btn-primary" onClick={onCreateTask}>
                         <Icon.Plus size={15} /> 新建任务
                       </button>
+                      <button type="button" className="btn btn-ai" onClick={() => onOpenAiAssistant?.("capture")}>
+                        <Icon.Sparkles size={15} /> AI 一句话建任务
+                      </button>
                       {!tasks.length ? (
                         <button type="button" className="btn btn-secondary" onClick={onLoadSample}>
-                          <Icon.Sparkles size={15} /> 载入示例任务
+                          载入示例任务
                         </button>
                       ) : null}
                     </>
@@ -240,62 +341,72 @@ export function TodayView({
                 />
               ) : (
                 <div>
-                  {todayGroups.map(({ task, items }) => (
-                    <div key={task.id} className="today-task-group">
-                      <div className="today-task-head">
-                        <button type="button" className="today-task-title-btn" onClick={() => onOpenTask(task)}>
-                          <span className="pill-dot" style={{ background: catColor(task.category) }} />
-                          <span className="today-task-name">{task.name}</span>
-                          <PriorityBadge priority={task.priority} />
-                          <DeadlineChip task={task} todayKey={todayKey} />
-                        </button>
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          onClick={() => onOpenPlanDrawer(task.id, todayKey)}
-                        >
-                          <Icon.Edit size={13} /> 编辑
-                        </button>
-                      </div>
-
-                      {items.map((item, index) => (
-                        <div key={`${task.id}-${todayKey}-${index}`} className="plan-check-row">
+                  {todayGroups.map(({ task, items }) => {
+                    const project = task.projectId ? projectById.get(Number(task.projectId)) : null;
+                    return (
+                      <div key={task.id} className="today-task-group">
+                        <div className="today-task-head">
+                          <button type="button" className="today-task-title-btn" onClick={() => onOpenTask(task)}>
+                            <span className="pill-dot" style={{ background: catColor(task.category, categoryColors) }} />
+                            <span className="today-task-name">{task.name}</span>
+                            <PriorityBadge priority={task.priority} />
+                            {task.blocked ? <span className="badge badge-blocked"><Icon.AlertOctagon size={11} /> 阻塞</span> : null}
+                            {project ? (
+                              <span className="badge-project">
+                                <span className="pill-dot" style={{ background: project.color }} />
+                                {project.name}
+                              </span>
+                            ) : null}
+                            <DeadlineChip task={task} todayKey={todayKey} />
+                          </button>
                           <button
                             type="button"
-                            className={`check-circle ${item.done ? "done" : ""}`}
-                            aria-label={item.done ? "取消完成" : "标记完成"}
-                            aria-pressed={item.done}
-                            onClick={() => onToggleItemDone(task.id, todayKey, index)}
+                            className="btn btn-ghost btn-sm"
+                            onClick={() => onOpenPlanDrawer(task.id, todayKey)}
                           >
-                            {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                            <Icon.Edit size={13} /> 编辑
                           </button>
-                          <div className="plan-row-copy">
-                            <div className={`plan-row-title ${item.done ? "done" : ""}`}>
-                              {item.title || item.content.split("\n")[0]}
-                              {item.status === "waiting" ? (
-                                <span className="badge badge-hold" style={{ marginLeft: 6 }}>待跟进</span>
+                        </div>
+
+                        {items.map((item, index) => (
+                          <div key={`${task.id}-${todayKey}-${index}`} className="plan-check-row">
+                            <button
+                              type="button"
+                              className={`check-circle ${item.done ? "done" : ""}`}
+                              aria-label={item.done ? "取消完成" : "标记完成"}
+                              aria-pressed={item.done}
+                              onClick={() => onToggleItemDone(task.id, todayKey, index)}
+                            >
+                              {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                            </button>
+                            <div className="plan-row-copy">
+                              <div className={`plan-row-title ${item.done ? "done" : ""}`}>
+                                {item.title || item.content.split("\n")[0]}
+                                {item.status === "waiting" ? (
+                                  <span className="badge badge-hold" style={{ marginLeft: 6 }}>待跟进</span>
+                                ) : null}
+                              </div>
+                              {item.title && item.content ? (
+                                <div className="plan-row-detail">{item.content}</div>
                               ) : null}
                             </div>
-                            {item.title && item.content ? (
-                              <div className="plan-row-detail">{item.content}</div>
-                            ) : null}
+                            <div className="plan-row-actions">
+                              {!item.done ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  title="顺延到明天"
+                                  onClick={() => onDeferItemToDay(task.id, todayKey, index, shiftDayKey(todayKey, 1), "deferred_tomorrow", { visibleIndex: true })}
+                                >
+                                  <Icon.ArrowRight size={13} /> 明天
+                                </button>
+                              ) : null}
+                            </div>
                           </div>
-                          <div className="plan-row-actions">
-                            {!item.done ? (
-                              <button
-                                type="button"
-                                className="btn btn-ghost btn-sm"
-                                title="顺延到明天"
-                                onClick={() => onDeferItemToDay(task.id, todayKey, index, shiftDayKey(todayKey, 1), "deferred_tomorrow", { visibleIndex: true })}
-                              >
-                                <Icon.ArrowRight size={13} /> 明天
-                              </button>
-                            ) : null}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  ))}
+                        ))}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -303,6 +414,44 @@ export function TodayView({
 
           {/* Right rail: Deadline alerts + Open @ Mentions */}
           <div className="today-col">
+            <div className="card">
+              <div className="card-header">
+                <div className="card-title">
+                  <Icon.At size={15} style={{ color: "var(--accent)" }} />
+                  <span>协作待办（同事 @ 我）</span>
+                </div>
+                <span className="badge badge-neutral tabular">{openMentions.length}</span>
+              </div>
+              <div className="card-body" style={{ paddingTop: 6, paddingBottom: 6 }}>
+                {!openMentions.length ? (
+                  <div style={{ padding: "18px 0", textAlign: "center", fontSize: 12.5, color: "var(--ink-muted)" }}>
+                    暂无待处理的协作 @ 提醒
+                  </div>
+                ) : openMentions.map((item) => (
+                  <div key={item.id} className="side-list-item" onClick={() => onJumpToNotification(item)}>
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div className="side-list-title">{item.sourceTitle}</div>
+                      <div className="side-list-sub">
+                        {item.actorUser?.displayName || item.actorUser?.username}
+                        {item.sourceType === "comment" ? " · 评论" : ""}
+                        {item.sourceMeta ? ` · ${item.sourceMeta}` : ""}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onCompleteNotification(item);
+                      }}
+                    >
+                      完成
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
             <div className="card">
               <div className="card-header">
                 <div className="card-title">
@@ -325,43 +474,6 @@ export function TodayView({
                     <span className={`badge tabular ${delta < 0 ? "badge-high" : "badge-mid"}`}>
                       {delta < 0 ? `逾期 ${Math.abs(delta)} 天` : delta === 0 ? "今日截止" : `剩 ${delta} 天`}
                     </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div className="card">
-              <div className="card-header">
-                <div className="card-title">
-                  <Icon.At size={15} style={{ color: "var(--accent)" }} />
-                  <span>待处理的 @ 提及</span>
-                </div>
-                <span className="badge badge-neutral tabular">{openMentions.length}</span>
-              </div>
-              <div className="card-body" style={{ paddingTop: 6, paddingBottom: 6 }}>
-                {!openMentions.length ? (
-                  <div style={{ padding: "18px 0", textAlign: "center", fontSize: 12.5, color: "var(--ink-muted)" }}>
-                    暂无待处理的协作 @ 提醒
-                  </div>
-                ) : openMentions.map((item) => (
-                  <div key={item.id} className="side-list-item" onClick={() => onJumpToNotification(item)}>
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="side-list-title">{item.sourceTitle}</div>
-                      <div className="side-list-sub">
-                        {item.actorUser?.displayName || item.actorUser?.username}
-                        {item.sourceMeta ? ` · ${item.sourceMeta}` : ""}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onCompleteNotification(item);
-                      }}
-                    >
-                      完成
-                    </button>
                   </div>
                 ))}
               </div>

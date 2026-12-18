@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createEmptyPlanItem, genId, isValidDayKey, normalizePlanItems, shiftDayKey } from "../data.js";
 import { Icon } from "./Icons.jsx";
+import { MentionInput } from "./MentionInput.jsx";
 import { Drawer, MentionPicker } from "./UI.jsx";
 
 function makeEditorItem(item = null) {
@@ -165,19 +166,23 @@ export function PlanDrawer({
             </div>
           </div>
 
-          <input
-            className="field-input"
-            style={{ marginBottom: 8 }}
-            placeholder="标题（显示在周历与今日清单中）"
-            value={item.title}
-            onChange={(event) => updateItem(index, { title: event.target.value })}
-          />
-          <textarea
+          <div style={{ marginBottom: 8 }}>
+            <MentionInput
+              className="field-input"
+              users={mentionUsers}
+              placeholder="标题（显示在周历与今日清单中，打 @ 提及同事）"
+              value={item.title}
+              onChange={(val) => updateItem(index, { title: val })}
+            />
+          </div>
+          <MentionInput
+            as="textarea"
             className="field-textarea"
             rows={2}
-            placeholder="详细说明或进展备注（可选，支持 @账号）"
+            users={mentionUsers}
+            placeholder="详细说明或进展备注（可选，打 @ 弹出选人）"
             value={item.content}
-            onChange={(event) => updateItem(index, { content: event.target.value })}
+            onChange={(val) => updateItem(index, { content: val })}
           />
 
           <MentionPicker users={mentionUsers} onMention={(user) => appendMention(index, user)} />

@@ -10,6 +10,8 @@ function nextOption(list, current) {
 
 export function TasksView({
   categories,
+  categoryColors,
+  projects = [],
   filteredTasks,
   todayKey,
   weekStart,
@@ -24,14 +26,22 @@ export function TasksView({
 }) {
   const [statusFilter, setStatusFilter] = useState("全部");
   const [priorityFilter, setPriorityFilter] = useState("全部");
+  const [projectFilter, setProjectFilter] = useState("全部");
+
+  const projectById = useMemo(
+    () => new Map(projects.map((p) => [Number(p.id), p])),
+    [projects]
+  );
 
   const visibleTasks = useMemo(() => {
     return filteredTasks.filter((task) => {
       if (statusFilter !== "全部" && task.status !== statusFilter) return false;
       if (priorityFilter !== "全部" && task.priority !== priorityFilter) return false;
+      if (projectFilter === "blocked" && !task.blocked) return false;
+      if (projectFilter !== "全部" && projectFilter !== "blocked" && String(task.projectId || "") !== projectFilter) return false;
       return true;
     });
-  }, [filteredTasks, statusFilter, priorityFilter]);
+  }, [filteredTasks, statusFilter, priorityFilter, projectFilter]);
 
   function getWeekProgress(task) {
     let total = 0;
@@ -53,7 +63,7 @@ export function TasksView({
         <div className="pill-strip">
           {["全部", ...categories].map((category) => {
             const active = filterCat === category;
-            const color = category === "全部" ? null : catColor(category);
+            const color = category === "全部" ? null : catColor(category, categoryColors);
             return (
               <button
                 key={category}
@@ -88,6 +98,16 @@ export function TasksView({
             <option value="全部">全部优先级</option>
             {PRIORITY_OPTIONS.map((priority) => <option key={priority} value={priority}>优先级：{priority}</option>)}
           </select>
+          <select
+            className="workspace-switcher"
+            aria-label="按项目或阻塞筛选"
+            value={projectFilter}
+            onChange={(event) => setProjectFilter(event.target.value)}
+          >
+            <option value="全部">全部项目/范围</option>
+            <option value="blocked">仅看阻塞任务</option>
+            {projects.map((p) => <option key={p.id} value={String(p.id)}>项目：{p.name}</option>)}
+          </select>
         </div>
       </div>
 
@@ -121,19 +141,29 @@ export function TasksView({
               return (
                 <div key={task.id} className="task-list-row" onClick={() => onOpenTask(task)}>
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {task.name}
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {task.name}
+                      </span>
+                      {task.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
+                      {task.projectId && projectById.get(Number(task.projectId)) ? (
+                        <span className="badge-project">
+                          <span className="pill-dot" style={{ background: projectById.get(Number(task.projectId)).color }} />
+                          {projectById.get(Number(task.projectId)).name}
+                        </span>
+                      ) : null}
                     </div>
-                    {task.responsible || task.participants ? (
+                    {task.responsible || task.participants || task.checklist?.length ? (
                       <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
                         {task.responsible}{task.participants ? ` · ${task.participants}` : ""}
+                        {task.checklist?.length ? ` · 清单 ${task.checklist.filter((c) => c.done).length}/${task.checklist.length}` : ""}
                       </div>
                     ) : null}
                   </div>
 
                   <div>
                     <span className="badge badge-neutral" style={{ maxWidth: "100%", overflow: "hidden", textOverflow: "ellipsis" }}>
-                      <span className="badge-dot" style={{ background: catColor(task.category) }} />
+                      <span className="badge-dot" style={{ background: catColor(task.category, categoryColors) }} />
                       {task.category}
                     </span>
                   </div>

@@ -1,0 +1,177 @@
+import React, { useState } from "react";
+import { createDepartment, deleteDepartment, updateDepartment } from "../sync.js";
+import { Icon } from "./Icons.jsx";
+
+export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRefreshUsers, onAskConfirm, onToast }) {
+  const [name, setName] = useState("");
+  const [parentId, setParentId] = useState("");
+  const [description, setDescription] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [editingId, setEditingId] = useState(null);
+  const [editName, setEditName] = useState("");
+  const [editParentId, setEditParentId] = useState("");
+
+  async function handleCreate(event) {
+    event.preventDefault();
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    try {
+      await createDepartment({
+        name: name.trim(),
+        parentId: parentId ? Number(parentId) : null,
+        description: description.trim()
+      });
+      setName("");
+      setParentId("");
+      setDescription("");
+      await onRefreshDepartments?.();
+      onToast?.("部门已创建");
+    } catch (err) {
+      onToast?.(err?.message || "创建部门失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSaveEdit(event, deptId) {
+    event.preventDefault();
+    if (!editName.trim() || busy) return;
+    setBusy(true);
+    try {
+      await updateDepartment(deptId, {
+        name: editName.trim(),
+        parentId: editParentId ? Number(editParentId) : null
+      });
+      setEditingId(null);
+      await onRefreshDepartments?.();
+      await onRefreshUsers?.();
+      onToast?.("部门已更新");
+    } catch (err) {
+      onToast?.(err?.message || "更新部门失败", "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleDelete(dept) {
+    onAskConfirm?.({
+      title: `删除部门「${dept.name}」`,
+      message: "删除后，该部门下的成员不会被删除，但会变为「未分配部门」状态。确认删除？",
+      confirmLabel: "确认删除",
+      confirmTone: "danger",
+      onConfirm: async () => {
+        try {
+          await deleteDepartment(dept.id);
+          await onRefreshDepartments?.();
+          await onRefreshUsers?.();
+          onToast?.(`已删除部门「${dept.name}」`, "warning");
+        } catch (err) {
+          onToast?.(err?.message || "删除部门失败", "error");
+        }
+      }
+    });
+  }
+
+  const deptNameById = (id) => departments.find((d) => d.id === id)?.name || "";
+
+  return (
+    <>
+      <div className="card">
+        <div className="card-header">
+          <div className="card-title"><Icon.Building size={15} /> 创建公司部门（支持上下级树结构）</div>
+        </div>
+        <form className="card-body" onSubmit={handleCreate}>
+          <div className="field-row">
+            <div className="field">
+              <label className="field-label" htmlFor="dept-new-name">部门名称</label>
+              <input
+                id="dept-new-name"
+                className="field-input"
+                value={name}
+                onChange={(e) => setName(e.target.value)}
+                placeholder="如：研发中心 / 市场商务部 / 文创设计组"
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="dept-new-parent">上级部门（可选）</label>
+              <select id="dept-new-parent" className="field-select" value={parentId} onChange={(e) => setParentId(e.target.value)}>
+                <option value="">一级部门（无上级）</option>
+                {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
+              </select>
+            </div>
+          </div>
+          <div className="field">
+            <label className="field-label" htmlFor="dept-new-desc">部门职责说明（可选）</label>
+            <input
+              id="dept-new-desc"
+              className="field-input"
+              value={description}
+              onChange={(e) => setDescription(e.target.value)}
+              placeholder="简述部门职责范围"
+            />
+          </div>
+          <button type="submit" className="btn btn-primary" disabled={!name.trim() || busy}>
+            <Icon.Plus size={14} /> 新增部门
+          </button>
+          <div className="field-help">
+            严格隔离规则：部门负责人仅可查看本部门及下属子部门成员工作台与汇总周报；跨部门协作请通过左侧「项目空间」建立跨部门项目组。
+          </div>
+        </form>
+      </div>
+
+      <div className="card">
+        <div className="card-header">
+          <div className="card-title"><Icon.Building size={15} /> 部门架构列表 ({departments.length})</div>
+        </div>
+        {!departments.length ? (
+          <div style={{ padding: 28, textAlign: "center", fontSize: 13, color: "var(--ink-muted)" }}>
+            暂未创建部门，请在上方添加公司组织架构（之后在「团队账号」中为成员分配所属部门与部门负责人）。
+          </div>
+        ) : (
+          <div>
+            {departments.map((dept) => (
+              <div key={dept.id} className="admin-table-row">
+                {editingId === dept.id ? (
+                  <form style={{ display: "flex", gap: 6, flex: 1, flexWrap: "wrap" }} onSubmit={(e) => handleSaveEdit(e, dept.id)}>
+                    <input className="field-input" style={{ height: 30, flex: 1, minWidth: 140 }} value={editName} autoFocus onChange={(e) => setEditName(e.target.value)} />
+                    <select className="field-select" style={{ height: 30, width: 160 }} value={editParentId} onChange={(e) => setEditParentId(e.target.value)}>
+                      <option value="">一级部门</option>
+                      {departments.filter((d) => d.id !== dept.id).map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
+                    </select>
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>保存</button>
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingId(null)}>取消</button>
+                  </form>
+                ) : (
+                  <>
+                    <div>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <strong style={{ fontSize: 13.5 }}>{dept.name}</strong>
+                        <span className="badge badge-neutral tabular">{dept.memberCount || 0} 人</span>
+                        {dept.parentId ? <span className="badge badge-neutral">上级：{deptNameById(dept.parentId)}</span> : null}
+                      </div>
+                      {dept.description ? <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>{dept.description}</div> : null}
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => {
+                          setEditingId(dept.id);
+                          setEditName(dept.name);
+                          setEditParentId(dept.parentId ? String(dept.parentId) : "");
+                        }}
+                      >
+                        编辑
+                      </button>
+                      <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(dept)}>删除</button>
+                    </div>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </>
+  );
+}

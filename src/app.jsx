@@ -28,10 +28,13 @@ import {
   completeNotification,
   createAdminUser,
   deleteAdminUser,
+  getAiStatus,
   getCurrentUser,
   listAdminUsers,
+  listDepartments,
   listMentionUsers,
   listNotifications,
+  listProjects,
   login,
   logout,
   markNotificationsRead,
@@ -40,6 +43,8 @@ import {
 } from "./sync.js";
 import { usePreferences } from "./useTheme.js";
 import { useWorkspaceSync } from "./useWorkspaceSync.js";
+import { AiAssistantModal } from "./components/AiAssistantModal.jsx";
+import { CollabDetailDrawer } from "./components/CollabDetailDrawer.jsx";
 import { Icon } from "./components/Icons.jsx";
 import { NotificationsDrawer } from "./components/NotificationsDrawer.jsx";
 import { PlanDrawer } from "./components/PlanDrawer.jsx";
@@ -48,6 +53,7 @@ import { Avatar, CommandPalette, ConfirmDialog, ToastStack } from "./components/
 import { ArchiveView } from "./views/ArchiveView.jsx";
 import { LoadingScreen, LoginView, ServiceUnavailableScreen } from "./views/LoginView.jsx";
 import { MobileShell } from "./views/MobileShell.jsx";
+import { ProjectsView } from "./views/ProjectsView.jsx";
 import { ReportView } from "./views/ReportView.jsx";
 import { SettingsView } from "./views/SettingsView.jsx";
 import { TasksView } from "./views/TasksView.jsx";
@@ -76,7 +82,90 @@ function dataReducer(state, action) {
     case "addTask":
       return updateTimestamp({
         ...state,
-        tasks: [...state.tasks, normalizeTask({ ...action.task, id: genId(), dailyActions: {} }, state.categories)]
+        tasks: [...state.tasks, normalizeTask({ dailyActions: {}, ...action.task, id: genId() }, state.categories)]
+      });
+
+    case "addTasksBatch": {
+      const additions = (action.tasks || []).map((raw) => {
+        const dailyActions = {};
+        for (const p of raw.dailyPlans || []) {
+          if (!p?.day || !(p.title || p.content)) continue;
+          if (!dailyActions[p.day]) dailyActions[p.day] = [];
+          dailyActions[p.day].push({ title: p.title || "", content: p.content || "", done: false, status: "pending" });
+        }
+        return normalizeTask({ ...raw, id: genId(), dailyActions: Object.keys(dailyActions).length ? dailyActions : (raw.dailyActions || {}) }, state.categories);
+      }).filter((t) => t.name);
+      if (!additions.length) return state;
+      return updateTimestamp({ ...state, tasks: [...state.tasks, ...additions] });
+    }
+
+    case "applyDailyPlansBatch": {
+      // entries: [{ taskId, day, title, content }]
+      const byTask = new Map();
+      for (const entry of action.entries || []) {
+        if (!entry?.taskId || !entry?.day || !entry?.title) continue;
+        if (!byTask.has(entry.taskId)) byTask.set(entry.taskId, []);
+        byTask.get(entry.taskId).push(entry);
+      }
+      if (!byTask.size) return state;
+      return updateTimestamp({
+        ...state,
+        tasks: state.tasks.map((task) => {
+          const list = byTask.get(task.id);
+          if (!list) return task;
+          const nextDaily = { ...(task.dailyActions || {}) };
+          for (const entry of list) {
+            const existing = getCellItems(task, entry.day, { includeCanceled: true }) || [];
+            const added = normalizePlanItems([{ title: entry.title, content: entry.content || "", done: false, status: "pending" }]);
+            nextDaily[entry.day] = [...existing, ...added];
+          }
+          return { ...task, dailyActions: nextDaily };
+        })
+      });
+    }
+
+    case "addInboxItem": {
+      const text = String(action.text || "").trim();
+      if (!text) return state;
+      const item = { id: genId(), text, done: false, day: action.day || "", createdAt: new Date().toISOString() };
+      return updateTimestamp({ ...state, inbox: [item, ...(state.inbox || [])] });
+    }
+
+    case "toggleInboxItem":
+      return updateTimestamp({
+        ...state,
+        inbox: (state.inbox || []).map((item) => (item.id === action.id ? { ...item, done: !item.done } : item))
+      });
+
+    case "deleteInboxItem":
+      return updateTimestamp({
+        ...state,
+        inbox: (state.inbox || []).filter((item) => item.id !== action.id)
+      });
+
+    case "convertInboxToTask": {
+      const target = (state.inbox || []).find((i) => i.id === action.id);
+      if (!target) return state;
+      const newTask = normalizeTask({
+        id: genId(),
+        name: target.text,
+        category: state.categories[0] || "日常任务",
+        priority: "中",
+        status: "进行中",
+        responsible: "我",
+        dailyActions: action.day ? { [action.day]: [{ title: target.text, content: "", done: false, status: "pending" }] } : {}
+      }, state.categories);
+      return updateTimestamp({
+        ...state,
+        inbox: (state.inbox || []).filter((i) => i.id !== action.id),
+        tasks: [...state.tasks, newTask]
+      });
+    }
+
+    case "setCategoryColor":
+      return updateTimestamp({
+        ...state,
+        categoryColors: { ...(state.categoryColors || {}), [action.category]: action.color }
       });
 
     case "updateTask":
@@ -298,12 +387,18 @@ function App() {
   const [loginBusy, setLoginBusy] = useState(false);
   const [adminUsers, setAdminUsers] = useState([]);
   const [mentionUsers, setMentionUsers] = useState([]);
+  const [departments, setDepartments] = useState([]);
+  const [projects, setProjects] = useState([]);
+  const [aiStatus, setAiStatus] = useState(null);
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
 
   // Drawers, modals, command palette, toasts
   const [taskDrawer, setTaskDrawer] = useState({ open: false, mode: "create", task: null });
   const [planDrawer, setPlanDrawer] = useState({ open: false, taskId: null, day: null });
+  const [collabDrawer, setCollabDrawer] = useState({ open: false, target: null });
+  const [aiModal, setAiModal] = useState({ open: false, tab: "capture" });
+  const [reportTarget, setReportTarget] = useState({ scope: "personal", projectId: null });
   const [showNotifications, setShowNotifications] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState(null);
@@ -319,6 +414,8 @@ function App() {
 
   const isAdmin = currentUser?.role === "admin";
   const isSuperAdmin = currentUser?.role === "admin" && currentUser?.username === "admin";
+  const isDeptManager = Boolean(currentUser?.deptRole === "manager" && currentUser?.departmentId);
+  const canAccessTeam = isAdmin || isDeptManager;
   const workspaceId = workspaceUser ? String(workspaceUser.id) : null;
   const backupOwner = currentUser && workspaceId ? `${currentUser.id}:${workspaceId}` : null;
   const isImpersonating = Boolean(currentUser && workspaceUser && workspaceUser.id !== currentUser.id);
@@ -419,19 +516,44 @@ function App() {
     return users;
   }, []);
 
+  const refreshDepartments = useCallback(async () => {
+    const list = await listDepartments();
+    setDepartments(list);
+    return list;
+  }, []);
+
+  const refreshProjects = useCallback(async () => {
+    const list = await listProjects();
+    setProjects(list);
+    return list;
+  }, []);
+
+  const refreshAiStatus = useCallback(async () => {
+    const status = await getAiStatus();
+    setAiStatus(status);
+    return status;
+  }, []);
+
   const loadAuxiliaryData = useCallback(async (user, isActive = () => true) => {
+    const userCanAccessTeam = user.role === "admin" || (user.deptRole === "manager" && Boolean(user.departmentId));
     const results = await Promise.allSettled([
       listMentionUsers(),
       listNotifications(),
-      user.role === "admin" ? listAdminUsers() : Promise.resolve(null)
+      listDepartments(),
+      listProjects(),
+      getAiStatus(),
+      userCanAccessTeam ? listAdminUsers() : Promise.resolve(null)
     ]);
     if (!isActive()) return;
-    const [mentions, notifRes, admins] = results;
+    const [mentions, notifRes, deptRes, projRes, aiRes, admins] = results;
     if (mentions.status === "fulfilled") setMentionUsers(mentions.value);
     if (notifRes.status === "fulfilled") {
       setNotifications(notifRes.value.notifications);
       setUnreadNotifications(notifRes.value.unreadCount);
     }
+    if (deptRes.status === "fulfilled") setDepartments(deptRes.value);
+    if (projRes.status === "fulfilled") setProjects(projRes.value);
+    if (aiRes.status === "fulfilled") setAiStatus(aiRes.value);
     if (admins.status === "fulfilled" && admins.value) setAdminUsers(admins.value);
     if (results.some((r) => r.status === "rejected")) {
       pushToast("部分协作数据加载失败，可稍后刷新重试", "warning");
@@ -586,11 +708,16 @@ function App() {
     setWorkspaceUser(null);
     setAdminUsers([]);
     setMentionUsers([]);
+    setDepartments([]);
+    setProjects([]);
+    setAiStatus(null);
     setNotifications([]);
     setUnreadNotifications(0);
     setShowNotifications(false);
     setTaskDrawer({ open: false, mode: "create", task: null });
     setPlanDrawer({ open: false, taskId: null, day: null });
+    setCollabDrawer({ open: false, target: null });
+    setAiModal({ open: false, tab: "capture" });
     setBackupInfo(null);
     setAuthStatus("anonymous");
     rawDispatch({ type: "loadRemote", data: defaultData() });
@@ -666,45 +793,80 @@ function App() {
     pushToast("已载入示例任务，试试在周历里拖拽或生成日报吧！");
   }, [todayKey, dispatch, pushToast]);
 
-  // Deep-link from a notification directly to workspace + week + task + day!
+  // Deep-link from a notification: works seamlessly for BOTH admins AND regular members via CollabDetailDrawer!
   const handleJumpToNotification = useCallback((notification) => {
     setShowNotifications(false);
     const targetWorkspaceId = notification.workspaceUser?.id;
     const taskId = notification.sourceTaskId;
     const day = notification.sourceDay;
 
-    if (day) {
-      const currentMon = getMonday(new Date(`${todayKey}T00:00:00`));
-      const targetMon = getMonday(new Date(`${day}T00:00:00`));
-      const deltaWeeks = Math.round(diffDays(dateKey(currentMon), dateKey(targetMon)) / 7);
-      if (Number.isFinite(deltaWeeks)) setWeekOffset(deltaWeeks);
-      setMobileDay(day);
-    }
-
-    setView("week");
-
-    if (targetWorkspaceId && targetWorkspaceId !== workspaceUser?.id) {
-      const targetUser = adminUsers.find((u) => u.id === targetWorkspaceId);
-      if (targetUser) {
-        if (taskId) pendingJumpRef.current = { taskId, day };
-        setWorkspaceUser(targetUser);
-        pushToast(`已定位到 ${targetUser.displayName || targetUser.username} 的工作台`);
+    // Own currently-open workspace -> open directly in local editor
+    if (targetWorkspaceId && targetWorkspaceId === workspaceUser?.id && taskId) {
+      const found = dataRef.current.tasks.find((t) => t.id === taskId);
+      if (found) {
+        if (day) {
+          const currentMon = getMonday(new Date(`${todayKey}T00:00:00`));
+          const targetMon = getMonday(new Date(`${day}T00:00:00`));
+          const deltaWeeks = Math.round(diffDays(dateKey(currentMon), dateKey(targetMon)) / 7);
+          if (Number.isFinite(deltaWeeks)) setWeekOffset(deltaWeeks);
+          setMobileDay(day);
+          setView("week");
+          setHighlightedTaskId(taskId);
+          window.setTimeout(() => setHighlightedTaskId(null), 2200);
+          setPlanDrawer({ open: true, taskId, day });
+        } else {
+          setTaskDrawer({ open: true, mode: "edit", task: found });
+        }
         return;
       }
     }
 
-    if (taskId) {
-      const found = dataRef.current.tasks.find((t) => t.id === taskId);
-      setHighlightedTaskId(taskId);
-      window.setTimeout(() => setHighlightedTaskId(null), 2200);
-      if (found) {
-        if (day) setPlanDrawer({ open: true, taskId, day });
-        else setTaskDrawer({ open: true, mode: "edit", task: found });
-      } else {
-        pushToast("该任务可能已被归档或删除", "warning");
-      }
+    // Any other colleague's workspace (including regular non-admin members!) -> open CollabDetailDrawer safely!
+    if (targetWorkspaceId && taskId) {
+      setCollabDrawer({
+        open: true,
+        target: { workspaceUserId: targetWorkspaceId, taskId, day, notification }
+      });
+      return;
     }
-  }, [todayKey, workspaceUser?.id, adminUsers, pushToast]);
+
+    pushToast("该通知缺少任务定位信息", "warning");
+  }, [todayKey, workspaceUser?.id, pushToast]);
+
+  const handleClaimCollabToToday = useCallback(({ task, owner, day }) => {
+    const ownerName = owner?.displayName || owner?.username || "同事";
+    const taskTitle = `[协作·${ownerName}] ${task.name}`;
+    const existing = dataRef.current.tasks.find((t) => t.name === taskTitle);
+    const planTitle = day
+      ? `跟进 ${ownerName} 在 ${day} 提及的协作事项`
+      : `协同处理：${task.name}`;
+    if (existing) {
+      dispatch({ type: "quickAddPlan", taskId: existing.id, day: todayKey, title: planTitle });
+    } else {
+      dispatch({
+        type: "addTask",
+        task: {
+          name: taskTitle,
+          category: dataRef.current.categories.includes(task.category) ? task.category : (dataRef.current.categories[0] || "日常任务"),
+          projectId: task.projectId || null,
+          priority: task.priority || "高",
+          status: "进行中",
+          responsible: "我",
+          participants: owner?.username ? `@${owner.username}` : "",
+          description: task.description || "",
+          deadlineMode: task.deadlineMode || "none",
+          deadlineDate: task.deadlineDate || "",
+          deadlineText: task.deadlineText || "",
+          dailyActions: {
+            [todayKey]: [{ title: planTitle, content: "", done: false, status: "pending" }]
+          }
+        }
+      });
+    }
+    setCollabDrawer({ open: false, target: null });
+    setView("today");
+    pushToast("已认领并加入你的今日排期", "success", { onUndo: handleUndo });
+  }, [dispatch, todayKey, pushToast, handleUndo]);
 
   async function handleOpenNotifications() {
     setShowNotifications(true);
@@ -759,6 +921,11 @@ function App() {
         setShowCommandPalette((prev) => !prev);
         return;
       }
+      if (mod && event.key.toLowerCase() === "j") {
+        event.preventDefault();
+        setAiModal((prev) => ({ open: !prev.open, tab: "capture" }));
+        return;
+      }
       const tag = document.activeElement?.tagName;
       const editing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable;
       if (mod && event.key.toLowerCase() === "z" && !event.shiftKey && !editing) {
@@ -767,7 +934,7 @@ function App() {
         return;
       }
       if (editing || mod || event.altKey) return;
-      if (taskDrawer.open || planDrawer.open || showNotifications || showCommandPalette || confirmState) return;
+      if (taskDrawer.open || planDrawer.open || collabDrawer.open || aiModal.open || showNotifications || showCommandPalette || confirmState) return;
 
       const key = event.key.toLowerCase();
       if (key === "n") {
@@ -783,6 +950,8 @@ function App() {
       } else if (key === "3") {
         setView("tasks");
       } else if (key === "4") {
+        setView("projects");
+      } else if (key === "5") {
         setView("report");
       } else if (key === "t") {
         setWeekOffset(0);
@@ -795,50 +964,83 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentUser, view, todayKey, taskDrawer.open, planDrawer.open, showNotifications, showCommandPalette, confirmState, handleUndo]);
+  }, [currentUser, view, todayKey, taskDrawer.open, planDrawer.open, collabDrawer.open, aiModal.open, showNotifications, showCommandPalette, confirmState, handleUndo]);
 
-  // ---- Command Palette Items ----
+  // ---- Command Palette Items (Full Search: Active Tasks, Daily Plans, Archived Tasks, Projects, AI) ----
   const commandItems = useMemo(() => {
     if (!currentUser) return [];
     const list = [
+      { id: "act-ai-capture", group: "AI 助手", label: "AI 一句话 / 语音智能建任务", sub: "⌘J", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "capture" }) },
+      { id: "act-ai-meeting", group: "AI 助手", label: "AI 会议纪要 / 聊天提取行动项", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "meeting" }) },
+      { id: "act-ai-today", group: "AI 助手", label: "AI 帮我排今天（今日聚焦建议）", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "today" }) },
       { id: "act-new", group: "快捷操作", label: "新建任务", sub: "N", icon: <Icon.Plus size={15} />, action: () => setTaskDrawer({ open: true, mode: "create", task: null }) },
-      { id: "act-report", group: "快捷操作", label: "生成今日日报 / 本周周报", icon: <Icon.FileText size={15} />, action: () => setView("report") },
+      { id: "act-report", group: "快捷操作", label: "生成个人 / 部门 / 项目汇报", icon: <Icon.FileText size={15} />, action: () => setView("report") },
       { id: "act-today", group: "导航视图", label: "前往：今日聚焦", sub: "1", icon: <Icon.Target size={15} />, action: () => setView("today") },
       { id: "act-week", group: "导航视图", label: "前往：周历排期", sub: "2", icon: <Icon.Calendar size={15} />, action: () => setView("week") },
       { id: "act-tasks", group: "导航视图", label: "前往：全部任务", sub: "3", icon: <Icon.ListTodo size={15} />, action: () => setView("tasks") },
-      ...(isAdmin ? [{ id: "act-team", group: "导航视图", label: "前往：团队总览", icon: <Icon.Users size={15} />, action: () => setView("team") }] : []),
+      { id: "act-projects", group: "导航视图", label: "前往：项目空间（跨部门协作）", sub: "4", icon: <Icon.Briefcase size={15} />, action: () => setView("projects") },
+      ...(canAccessTeam ? [{ id: "act-team", group: "导航视图", label: "前往：团队总览", icon: <Icon.Users size={15} />, action: () => setView("team") }] : []),
       { id: "act-archive", group: "导航视图", label: "前往：已完结归档", icon: <Icon.Archive size={15} />, action: () => setView("archive") },
-      { id: "act-settings", group: "导航视图", label: "打开：设置中心", icon: <Icon.Settings size={15} />, action: () => setView("settings") },
+      { id: "act-settings", group: "导航视图", label: "打开：设置中心（钉钉 / AI / 时光机）", icon: <Icon.Settings size={15} />, action: () => setView("settings") },
       { id: "act-theme-dark", group: "外观偏好", label: "切换深色模式", icon: <Icon.Moon size={15} />, action: () => preferences.setThemeMode("dark") },
       { id: "act-theme-light", group: "外观偏好", label: "切换浅色模式", icon: <Icon.Sun size={15} />, action: () => preferences.setThemeMode("light") }
     ];
 
+    projects.forEach((p) => {
+      list.push({
+        id: `proj-${p.id}`,
+        group: "项目空间",
+        label: p.name,
+        sub: `${p.memberCount} 人${p.code ? ` · ${p.code}` : ""}`,
+        keywords: p.description || "",
+        icon: <Icon.Briefcase size={14} />,
+        action: () => setView("projects")
+      });
+    });
+
     data.tasks.forEach((task) => {
+      const planSnippet = Object.values(task.dailyActions || {})
+        .flat()
+        .map((i) => (typeof i === "string" ? i : `${i?.title || ""} ${i?.content || ""}`))
+        .join(" ")
+        .slice(0, 400);
       list.push({
         id: `task-${task.id}`,
         group: "跳转任务",
         label: task.name,
-        sub: `${task.category} · ${task.status}`,
-        keywords: `${task.responsible} ${task.participants}`,
+        sub: `${task.category} · ${task.status}${task.blocked ? " · 阻塞" : ""}`,
+        keywords: `${task.responsible} ${task.participants} ${task.description || ""} ${planSnippet}`,
         icon: <Icon.ListTodo size={14} />,
         action: () => setTaskDrawer({ open: true, mode: "edit", task })
       });
     });
 
-    if (isAdmin) {
+    data.archivedTasks.slice(0, 50).forEach((task) => {
+      list.push({
+        id: `arch-${task.id}`,
+        group: "已归档历史",
+        label: task.name,
+        sub: `已归档 · ${task.category}`,
+        keywords: `${task.responsible} ${task.participants}`,
+        icon: <Icon.Archive size={14} />,
+        action: () => setView("archive")
+      });
+    });
+
+    if (canAccessTeam) {
       adminUsers.forEach((u) => {
         list.push({
           id: `user-${u.id}`,
           group: "切换成员工作台",
           label: `${u.displayName || u.username} 的工作台`,
-          sub: `@${u.username}`,
+          sub: `${u.departmentName ? `${u.departmentName} · ` : ""}@${u.username}`,
           icon: <Icon.Users size={14} />,
           action: () => switchWorkspaceUser(u)
         });
       });
     }
     return list;
-  }, [currentUser, isAdmin, data.tasks, adminUsers, preferences, switchWorkspaceUser]);
+  }, [currentUser, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser]);
 
   // ---- Settings Handlers ----
 
@@ -870,6 +1072,18 @@ function App() {
       return true;
     } catch (error) {
       pushToast(error.message || "账号创建失败", "error");
+      return false;
+    }
+  }
+
+  async function handleUpdateAdminUserOrg(user, patch) {
+    try {
+      await updateAdminUser(user.id, patch);
+      await Promise.all([refreshAdminUsers(), refreshDepartments(), listMentionUsers().then(setMentionUsers)]);
+      pushToast(`已更新 ${user.displayName || user.username} 的部门归属`);
+      return true;
+    } catch (error) {
+      pushToast(error.message || "更新部门失败", "error");
       return false;
     }
   }
@@ -1103,11 +1317,42 @@ function App() {
     </>
   );
 
+  const renderProjects = () => (
+    <ProjectsView
+      currentUser={currentUser}
+      isSuperAdmin={isSuperAdmin}
+      canCreateProject={canAccessTeam}
+      projects={projects}
+      mentionUsers={mentionUsers}
+      todayKey={todayKey}
+      weekStart={weekStart}
+      weekEnd={weekEnd}
+      onRefreshProjects={refreshProjects}
+      onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
+      onOpenOwnTask={(taskId) => {
+        const found = data.tasks.find((t) => t.id === taskId);
+        if (found) setTaskDrawer({ open: true, mode: "edit", task: found });
+      }}
+      onGoToProjectReport={(projectId) => {
+        setReportTarget({ scope: "project", projectId });
+        setView("report");
+      }}
+      onAskConfirm={(cfg) => askConfirm({ ...cfg, onConfirm: async () => { await cfg.onConfirm?.(); setConfirmState(null); } })}
+      onToast={pushToast}
+    />
+  );
+
   const renderReport = () => (
     <ReportView
       data={data}
       todayKey={todayKey}
       authorName={workspaceUser?.displayName || workspaceUser?.username}
+      canAccessTeam={canAccessTeam}
+      isSuperAdmin={isSuperAdmin}
+      departments={departments}
+      projects={projects}
+      initialScope={reportTarget.scope}
+      initialProjectId={reportTarget.projectId}
       onToast={pushToast}
     />
   );
@@ -1117,8 +1362,14 @@ function App() {
       todayKey={todayKey}
       weekStart={weekStart}
       weekEnd={weekEnd}
-      currentUserId={currentUser.id}
+      currentUser={currentUser}
+      isSuperAdmin={isSuperAdmin}
+      departments={departments}
       onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: "today" })}
+      onGoToDepartmentReport={() => {
+        setReportTarget({ scope: "department", projectId: null });
+        setView("report");
+      }}
       onToast={pushToast}
     />
   );
@@ -1154,15 +1405,19 @@ function App() {
     <SettingsView
       currentUser={currentUser}
       workspaceUser={workspaceUser}
+      workspaceId={workspaceId}
       isAdmin={isAdmin}
       isSuperAdmin={isSuperAdmin}
       adminUsers={adminUsers}
+      departments={departments}
       categories={data.categories}
+      categoryColors={data.categoryColors}
       sync={sync}
       backupInfo={backupInfo}
       preferences={preferences}
       onChangePassword={handleChangePassword}
       onCreateAdminUser={handleCreateAdminUser}
+      onUpdateAdminUserOrg={handleUpdateAdminUserOrg}
       onToggleUserActive={handleToggleUserActive}
       onDeleteAdminUser={handleDeleteAdminUser}
       onResetUserPassword={handleResetUserPassword}
@@ -1170,24 +1425,37 @@ function App() {
       onMoveCategory={handleMoveCategory}
       onAddCategory={handleAddCategory}
       onRenameCategory={handleRenameCategory}
+      onSetCategoryColor={(category, color) => {
+        dispatch({ type: "setCategoryColor", category, color });
+        pushToast("分类配色已更新");
+      }}
       onRemoveCategory={handleRemoveCategory}
+      onRefreshDepartments={refreshDepartments}
+      onRefreshAdminUsers={refreshAdminUsers}
+      onRefreshAiStatus={refreshAiStatus}
+      onHistoryRestored={() => {
+        sync.pullLatest().catch(() => {});
+      }}
       onPullFromCloud={handlePullFromCloud}
       onExportData={handleExportData}
       onImportFile={handleImportFile}
       onRestoreBackup={handleRestoreBackup}
       onResetData={handleResetData}
+      onAskConfirm={(cfg) => askConfirm({ ...cfg, onConfirm: async () => { await cfg.onConfirm?.(); setConfirmState(null); } })}
+      onToast={pushToast}
       onLogout={handleLogout}
     />
   );
 
   const viewTitles = {
-    today: { title: "今日聚焦", sub: `${todayKey} · 当日推进与临期提醒` },
+    today: { title: "今日聚焦", sub: `${todayKey} · 随手记、当日推进与协同提醒` },
     week: { title: "周历排期", sub: `${fmtDate(days[0])} - ${fmtDate(days[6])}` },
     tasks: { title: "全部任务", sub: `共 ${data.tasks.length} 项活跃任务` },
-    report: { title: "日报 / 周报", sub: "自动汇总进展，一键复制汇报" },
-    team: { title: "团队总览", sub: "实时掌握成员负荷、进展与临期风险" },
+    projects: { title: "项目空间", sub: `已加入 ${projects.length} 个跨部门隔离项目组` },
+    report: { title: "日报 / 周报", sub: "个人、部门与项目组汇总 · 支持 AI 润色与钉钉直推" },
+    team: { title: "团队总览", sub: isSuperAdmin ? "全公司成员负荷、阻塞与风险穿透" : `${currentUser.departmentName || "本部门"}成员负荷与进展` },
     archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
-    settings: { title: "设置中心", sub: "账号安全、外观偏好、分类与团队管理" }
+    settings: { title: "设置中心", sub: "组织架构、钉钉推送、AI 助手与云端时光机" }
   };
 
   const syncMeta = {
@@ -1206,8 +1474,9 @@ function App() {
         <MobileShell
           currentUser={currentUser}
           workspaceUser={workspaceUser}
-          isAdmin={isAdmin}
+          isAdmin={canAccessTeam}
           adminUsers={adminUsers}
+          projects={projects}
           view={view}
           setView={setView}
           data={data}
@@ -1222,13 +1491,16 @@ function App() {
           sync={sync}
           unreadNotifications={unreadNotifications}
           onOpenNotifications={handleOpenNotifications}
+          onOpenAiAssistant={() => setAiModal({ open: true, tab: "capture" })}
           onOpenCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
           onOpenTask={handleOpenTask}
           onOpenPlanDrawer={handleOpenPlanDrawer}
           onToggleItemDone={handleToggleItemDone}
           onQuickAddPlan={handleQuickAddPlan}
+          onCarryOverAll={handleCarryOverAll}
           onSwitchWorkspace={(u) => switchWorkspaceUser(u, { targetView: "today" })}
           onLoadSample={handleLoadSample}
+          renderProjects={renderProjects}
           renderReport={renderReport}
           renderTeam={renderTeam}
           renderArchive={renderArchive}
@@ -1301,12 +1573,22 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="日报 / 周报 (4)" onClick={() => setView("report")}>
+              <button type="button" className={`nav-item ${view === "projects" ? "active" : ""}`} title="项目空间 (4)" onClick={() => setView("projects")}>
+                <Icon.Briefcase size={16} />
+                {!sidebarCollapsed ? (
+                  <>
+                    <span className="nav-item-label">项目空间</span>
+                    {projects.length > 0 ? <span className="nav-badge tabular">{projects.length}</span> : null}
+                  </>
+                ) : null}
+              </button>
+
+              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="日报 / 周报 (5)" onClick={() => { setReportTarget({ scope: "personal", projectId: null }); setView("report"); }}>
                 <Icon.FileText size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">日报 / 周报</span> : null}
               </button>
 
-              {isAdmin ? (
+              {canAccessTeam ? (
                 <button type="button" className={`nav-item ${view === "team" ? "active" : ""}`} title="团队总览" onClick={() => setView("team")}>
                   <Icon.Users size={16} />
                   {!sidebarCollapsed ? <span className="nav-item-label">团队总览</span> : null}
@@ -1382,7 +1664,11 @@ function App() {
                   <>
                     <div className="sidebar-user-meta">
                       <div className="sidebar-user-name">{currentUser.displayName || currentUser.username}</div>
-                      <div className="sidebar-user-role">{isAdmin ? "管理员" : "团队成员"}</div>
+                      <div className="sidebar-user-role">
+                        {currentUser.departmentName
+                          ? `${currentUser.departmentName}${isDeptManager ? " · 主管" : ""}`
+                          : (isAdmin ? "管理员" : "团队成员")}
+                      </div>
                     </div>
                     <button type="button" className="btn btn-ghost btn-icon btn-sm" title="退出登录" aria-label="退出登录" onClick={handleLogout}>
                       <Icon.LogOut size={15} />
@@ -1445,7 +1731,7 @@ function App() {
                   </div>
                 ) : null}
 
-                {isAdmin && adminUsers.length > 0 && view !== "team" ? (
+                {canAccessTeam && adminUsers.length > 0 && view !== "team" && view !== "projects" ? (
                   <select
                     className="workspace-switcher"
                     aria-label="切换成员工作台"
@@ -1459,6 +1745,15 @@ function App() {
                     ))}
                   </select>
                 ) : null}
+
+                <button
+                  type="button"
+                  className="btn btn-ai"
+                  title="唤起 AI 工作台助手 (Ctrl/⌘ + J)"
+                  onClick={() => setAiModal({ open: true, tab: "capture" })}
+                >
+                  <Icon.Sparkles size={14} /> AI 助手
+                </button>
 
                 <button type="button" className="btn btn-ghost btn-icon notif-btn" title="通知中心" aria-label="通知中心" onClick={handleOpenNotifications}>
                   <Icon.Bell size={17} />
@@ -1476,10 +1771,27 @@ function App() {
                 user={currentUser}
                 workspaceUser={workspaceUser}
                 tasks={data.tasks}
+                inbox={data.inbox}
+                categoryColors={data.categoryColors}
+                projects={projects}
+                mentionUsers={mentionUsers}
                 todayKey={todayKey}
                 notifications={notifications}
                 onToggleItemDone={handleToggleItemDone}
                 onQuickAddPlan={handleQuickAddPlan}
+                onAddInboxItem={(text, day) => {
+                  dispatch({ type: "addInboxItem", text, day });
+                  pushToast("已记入随手记", "success", { onUndo: handleUndo });
+                }}
+                onToggleInboxItem={(id) => dispatch({ type: "toggleInboxItem", id })}
+                onDeleteInboxItem={(id) => {
+                  dispatch({ type: "deleteInboxItem", id });
+                  pushToast("已删除随手记", "warning", { onUndo: handleUndo });
+                }}
+                onConvertInboxToTask={(item) => {
+                  dispatch({ type: "convertInboxToTask", id: item.id, day: todayKey });
+                  pushToast("已升级为正式任务并加入今日计划", "success", { onUndo: handleUndo });
+                }}
                 onDeferItemToDay={handleDeferItemToDay}
                 onCarryOverAll={handleCarryOverAll}
                 onOpenTask={handleOpenTask}
@@ -1488,13 +1800,17 @@ function App() {
                 onLoadSample={handleLoadSample}
                 onJumpToNotification={handleJumpToNotification}
                 onCompleteNotification={handleCompleteNotification}
-                onGoToReport={() => setView("report")}
+                onGoToReport={() => { setReportTarget({ scope: "personal", projectId: null }); setView("report"); }}
+                onOpenAiAssistant={(tab) => setAiModal({ open: true, tab: tab || "capture" })}
               />
             ) : null}
 
             {view === "week" ? (
               <WeekView
                 categories={data.categories}
+                categoryColors={data.categoryColors}
+                projects={projects}
+                mentionUsers={mentionUsers}
                 filteredTasks={filteredTasks}
                 allTasksCount={data.tasks.length}
                 days={days}
@@ -1521,6 +1837,8 @@ function App() {
             {view === "tasks" ? (
               <TasksView
                 categories={data.categories}
+                categoryColors={data.categoryColors}
+                projects={projects}
                 filteredTasks={filteredTasks}
                 todayKey={todayKey}
                 weekStart={weekStart}
@@ -1535,8 +1853,9 @@ function App() {
               />
             ) : null}
 
+            {view === "projects" ? renderProjects() : null}
             {view === "report" ? renderReport() : null}
-            {view === "team" && isAdmin ? renderTeam() : null}
+            {view === "team" && canAccessTeam ? renderTeam() : null}
             {view === "archive" ? renderArchive() : null}
             {view === "settings" ? renderSettings() : null}
           </main>
@@ -1548,7 +1867,11 @@ function App() {
         open={taskDrawer.open}
         mode={taskDrawer.mode}
         initialTask={taskDrawer.task}
+        workspaceUserId={workspaceUser?.id}
+        todayKey={todayKey}
         categories={data.categories}
+        categoryColors={data.categoryColors}
+        projects={projects}
         mentionUsers={mentionUsers}
         onClose={() => setTaskDrawer({ open: false, mode: "create", task: null })}
         onSave={(draft) => {
@@ -1568,6 +1891,59 @@ function App() {
           setTaskDrawer({ open: false, mode: "create", task: null });
           setPlanDrawer({ open: true, taskId, day });
         }}
+        onApplyBreakdownPlans={(taskId, dailyPlans) => {
+          dispatch({
+            type: "applyDailyPlansBatch",
+            entries: dailyPlans.map((p) => ({ taskId, day: p.day, title: p.title, content: p.content || "" }))
+          });
+          pushToast(`已将 ${dailyPlans.length} 天拆解计划排入周历`, "success", { onUndo: handleUndo });
+        }}
+        onToast={pushToast}
+      />
+
+      <CollabDetailDrawer
+        open={collabDrawer.open}
+        target={collabDrawer.target}
+        todayKey={todayKey}
+        mentionUsers={mentionUsers}
+        projects={projects}
+        onClose={() => setCollabDrawer({ open: false, target: null })}
+        onClaimToMyToday={handleClaimCollabToToday}
+        onCompleteNotification={handleCompleteNotification}
+        onOpenOwnerWorkspace={(owner, task, day) => {
+          setCollabDrawer({ open: false, target: null });
+          const targetUser = adminUsers.find((u) => u.id === owner.id) || owner;
+          pendingJumpRef.current = { taskId: task.id, day };
+          setWorkspaceUser(targetUser);
+          setView("week");
+        }}
+        onToast={pushToast}
+      />
+
+      <AiAssistantModal
+        open={aiModal.open}
+        initialTab={aiModal.tab}
+        aiStatus={aiStatus}
+        todayKey={todayKey}
+        categories={data.categories}
+        projects={projects.filter((p) => p.status === "active")}
+        tasks={data.tasks}
+        onClose={() => setAiModal({ open: false, tab: "capture" })}
+        onImportTasks={(parsedTasks) => {
+          dispatch({ type: "addTasksBatch", tasks: parsedTasks });
+          refreshAiStatus().catch(() => {});
+          pushToast(`已智能创建 ${parsedTasks.length} 项任务并写入排期`, "success", { onUndo: handleUndo });
+        }}
+        onApplyTodayPlans={(recs, day) => {
+          dispatch({
+            type: "applyDailyPlansBatch",
+            entries: recs.map((r) => ({ taskId: r.taskId, day, title: r.planTitle, content: r.reason ? `AI 建议：${r.reason}` : "" }))
+          });
+          refreshAiStatus().catch(() => {});
+          setView("today");
+          pushToast(`已将 ${recs.length} 项聚焦行动排入今日计划`, "success", { onUndo: handleUndo });
+        }}
+        onToast={pushToast}
       />
 
       <PlanDrawer

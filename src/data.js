@@ -29,7 +29,16 @@ const LEGACY_CATEGORY_MAP = {
 const PRIORITY_RANK = { 高: 0, 中: 1, 低: 2 };
 const STATUS_RANK = { 进行中: 0, 待启动: 1, 已搁置: 2, 已完成: 3 };
 
-export function catColor(category) {
+export const CATEGORY_PALETTE = [
+  "#0F766E", "#C05046", "#BF8F00", "#2E75B6",
+  "#7C3AED", "#059669", "#2563EB", "#DB2777",
+  "#D97706", "#0284C7", "#4F46E5", "#64748B"
+];
+
+export function catColor(category, customColors) {
+  if (customColors && typeof customColors[category] === "string" && customColors[category]) {
+    return customColors[category];
+  }
   return CAT_COLORS[category] || "#64748b";
 }
 
@@ -199,9 +208,64 @@ function normalizeDailyActions(dailyActions = {}) {
   return next;
 }
 
+export function normalizeChecklist(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((item) => {
+      if (typeof item === "string") {
+        const text = item.trim();
+        return text ? { id: genId(), text, done: false } : null;
+      }
+      if (!item || typeof item !== "object") return null;
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (!text) return null;
+      return { id: item.id || genId(), text, done: Boolean(item.done) };
+    })
+    .filter(Boolean);
+}
+
+export function normalizeLinks(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const url = typeof item.url === "string" ? item.url.trim() : "";
+      if (!url) return null;
+      const title = typeof item.title === "string" && item.title.trim() ? item.title.trim() : url;
+      return { id: item.id || genId(), title, url };
+    })
+    .filter(Boolean);
+}
+
+export function normalizeInboxItems(items) {
+  if (!Array.isArray(items)) return [];
+  return items
+    .map((item) => {
+      if (!item || typeof item !== "object") return null;
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (!text) return null;
+      return {
+        id: item.id || genId(),
+        text,
+        done: Boolean(item.done),
+        day: typeof item.day === "string" ? item.day : "",
+        createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString()
+      };
+    })
+    .filter(Boolean);
+}
+
 export function normalizeTask(raw = {}, categories = CATEGORIES) {
   const deadlineFields = normalizeDeadlineFields(raw);
   const normalizedCategory = normalizeCategoryName(raw.category);
+  const rawProjectId = raw.projectId !== undefined && raw.projectId !== null && raw.projectId !== "" ? Number(raw.projectId) : null;
+  const projectId = Number.isInteger(rawProjectId) && rawProjectId > 0 ? rawProjectId : null;
+  const description = typeof raw.description === "string" ? raw.description : "";
+  const checklist = normalizeChecklist(raw.checklist);
+  const links = normalizeLinks(raw.links);
+  const blocked = Boolean(raw.blocked);
+  const blockerReason = typeof raw.blockerReason === "string" ? raw.blockerReason.trim() : "";
+
   return {
     id: raw.id || genId(),
     name: typeof raw.name === "string" ? raw.name.trim() : "",
@@ -212,6 +276,11 @@ export function normalizeTask(raw = {}, categories = CATEGORIES) {
     participants: typeof raw.participants === "string" ? raw.participants.trim() : "",
     dailyActions: normalizeDailyActions(raw.dailyActions),
     archivedAt: typeof raw.archivedAt === "string" ? raw.archivedAt : undefined,
+    ...(projectId ? { projectId } : {}),
+    ...(description ? { description } : {}),
+    ...(checklist.length ? { checklist } : {}),
+    ...(links.length ? { links } : {}),
+    ...(blocked ? { blocked: true, ...(blockerReason ? { blockerReason } : {}) } : {}),
     ...deadlineFields
   };
 }
@@ -223,6 +292,12 @@ export function createEmptyTask(categories = CATEGORIES) {
     priority: "高",
     responsible: "我",
     participants: "",
+    projectId: null,
+    description: "",
+    checklist: [],
+    links: [],
+    blocked: false,
+    blockerReason: "",
     deadlineMode: "none",
     deadlineDate: "",
     deadlineText: "",
@@ -235,8 +310,10 @@ export function defaultData() {
     schemaVersion: 4,
     _lastModified: 0,
     categories: [...CATEGORIES],
+    categoryColors: {},
     tasks: [],
-    archivedTasks: []
+    archivedTasks: [],
+    inbox: []
   };
 }
 
@@ -250,13 +327,19 @@ export function normalizeData(input) {
   const archivedTasks = rawArchivedTasks
     .map((task) => normalizeTask({ ...task, status: "已完成" }, categories))
     .filter((task) => task.name);
+  const categoryColors = input.categoryColors && typeof input.categoryColors === "object" && !Array.isArray(input.categoryColors)
+    ? { ...input.categoryColors }
+    : {};
+  const inbox = normalizeInboxItems(input.inbox);
 
   return {
     schemaVersion: 4,
     _lastModified: typeof input._lastModified === "number" ? input._lastModified : Date.now(),
     categories,
+    categoryColors,
     tasks,
-    archivedTasks
+    archivedTasks,
+    inbox
   };
 }
 
@@ -346,7 +429,7 @@ export function purgeLegacyStorage() {
 export function sameContent(left, right) {
   const pick = (value) => {
     const normalized = normalizeData(value);
-    return JSON.stringify([normalized.categories, normalized.tasks, normalized.archivedTasks]);
+    return JSON.stringify([normalized.categories, normalized.categoryColors, normalized.tasks, normalized.archivedTasks, normalized.inbox]);
   };
   try {
     return pick(left) === pick(right);
@@ -551,6 +634,9 @@ export function buildWorkReport(data, {
   if (includeRisks) {
     for (const task of tasks) {
       if (task.status === "已完成") continue;
+      if (task.blocked) {
+        risks.push(`${task.name}（阻塞中${task.blockerReason ? `：${task.blockerReason}` : ""}）`);
+      }
       if (task.deadlineMode === "date" && task.deadlineDate) {
         const delta = diffDays(rangeEnd, task.deadlineDate);
         if (delta < 0) risks.push(`${task.name}（已逾期 ${Math.abs(delta)} 天，截止 ${task.deadlineDate}）`);
