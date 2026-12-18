@@ -230,4 +230,24 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     });
     assert.equal(report.text.includes("NaN"), false);
   });
+
+  test("buildWorkReport automatically includes completed and active temporary todos (inbox)", () => {
+    const data = normalizeData({
+      tasks: [],
+      inbox: [
+        { id: "i1", text: "寄出南京文旅项目合同原件", day: "2026-12-17", done: true, doneDay: "2026-12-18" },
+        { id: "i2", text: "确认下周一评审会投影设备", day: "2026-12-18", done: false }
+      ]
+    });
+    const daily = buildWorkReport(data, { mode: "daily", dayKey: "2026-12-18", includeRisks: false });
+    assert.equal(daily.stats.doneCount, 1);
+    assert.equal(daily.stats.inProgressCount, 1);
+    assert.match(daily.text, /临时待办/);
+    assert.match(daily.text, /寄出南京文旅项目合同原件/);
+    assert.match(daily.text, /确认下周一评审会投影设备/);
+
+    const weekly = buildWorkReport(data, { mode: "weekly", weekStart: "2026-12-14", weekEnd: "2026-12-20", includeRisks: false });
+    assert.equal(weekly.stats.doneCount, 1);
+    assert.match(weekly.text, /寄出南京文旅项目合同原件/);
+  });
 });

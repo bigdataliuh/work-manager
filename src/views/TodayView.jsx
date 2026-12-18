@@ -14,6 +14,23 @@ import { MentionInput } from "../components/MentionInput.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing } from "../components/UI.jsx";
 
 const PRIO_WEIGHT = { 高: 0, 中: 1, 低: 2 };
+const ONBOARDING_KEY_PREFIX = "wm_onboarding_dismissed_v1";
+
+function loadOnboardingDismissed(userId) {
+  try {
+    return localStorage.getItem(`${ONBOARDING_KEY_PREFIX}:${userId || "anon"}`) === "1";
+  } catch {
+    return false;
+  }
+}
+
+function saveOnboardingDismissed(userId) {
+  try {
+    localStorage.setItem(`${ONBOARDING_KEY_PREFIX}:${userId || "anon"}`, "1");
+  } catch {
+    // ignore storage quota errors
+  }
+}
 
 export function TodayView({
   user,
@@ -53,6 +70,12 @@ export function TodayView({
   const [showCarryOver, setShowCarryOver] = useState(true);
   const [showAllCarryOver, setShowAllCarryOver] = useState(false);
   const [showOldCompletedInbox, setShowOldCompletedInbox] = useState(false);
+  const [guideDismissed, setGuideDismissed] = useState(() => loadOnboardingDismissed(user?.id));
+
+  function dismissGuide() {
+    setGuideDismissed(true);
+    saveOnboardingDismissed(user?.id);
+  }
 
   const activeTasks = useMemo(
     () => tasks.filter((task) => task.status !== "已完成"),
@@ -225,6 +248,44 @@ export function TodayView({
           </div>
         </div>
 
+        {/* 10-Second Onboarding Guide Card (dismissible, shown to help newcomers grasp the 3-layer workflow) */}
+        {!readOnly && !isImpersonating && !guideDismissed ? (
+          <div className="card onboarding-guide">
+            <div className="onboarding-guide-head">
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: "var(--ink-primary)" }}>
+                <Icon.Sparkles size={14} style={{ color: "var(--accent)" }} />
+                <span>3 步看懂怎么用工作台</span>
+              </div>
+              <button type="button" className="btn btn-ghost btn-sm" onClick={dismissGuide}>
+                我知道了
+              </button>
+            </div>
+            <div className="onboarding-guide-grid">
+              <div className="onboarding-step">
+                <span className="onboarding-step-num">1</span>
+                <div>
+                  <div className="onboarding-step-title">零散小事 · 临时待办</div>
+                  <div className="onboarding-step-desc">在下方直接输入回车，勾完自动计入日报与周报，不用填表单。</div>
+                </div>
+              </div>
+              <div className="onboarding-step">
+                <span className="onboarding-step-num">2</span>
+                <div>
+                  <div className="onboarding-step-title">跨天工作 · 新建任务</div>
+                  <div className="onboarding-step-desc">点右上角「新建任务」写个标题就能建好，默认出现在今天，可在周历按天推进。</div>
+                </div>
+              </div>
+              <div className="onboarding-step">
+                <span className="onboarding-step-num">3</span>
+                <div>
+                  <div className="onboarding-step-title">团队协同与一键汇报</div>
+                  <div className="onboarding-step-desc">跨部门多人大项进「项目空间」；下班或周五点「工作汇报」一键汇总。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
         {/* Main 2-column grid */}
         <div className="today-grid">
           <div className="today-col">
@@ -315,22 +376,6 @@ export function TodayView({
             <div className="card">
               {!readOnly ? (
                 <form className="quick-add-bar" onSubmit={handleQuickAdd}>
-                  <CustomSelect
-                    variant="compact"
-                    className="quick-add-select"
-                    style={{ height: 36, maxWidth: 210, minWidth: 168 }}
-                    value={effectiveTargetId}
-                    onChange={setSelectedTaskId}
-                    options={[
-                      { value: "__inbox__", label: "⚡ 随手记（免建任务）" },
-                      ...activeTasks.map((task) => ({
-                        value: task.id,
-                        label: task.name,
-                        color: catColor(task.category, categoryColors)
-                      }))
-                    ]}
-                    ariaLabel="选择归属位置"
-                  />
                   <MentionInput
                     className="quick-add-input"
                     users={effectiveTargetId === "__inbox__" ? [] : mentionUsers}
@@ -339,10 +384,28 @@ export function TodayView({
                     onChange={setQuickTitle}
                     placeholder={
                       effectiveTargetId === "__inbox__"
-                        ? "随手记一件临时小事（仅自己可见，需 @同事 请先选左侧任务）…"
-                        : "添加一条今日计划，打 @ 弹出同事列表…"
+                        ? "写一条今日临时待办，回车即添加（勾选后自动计入日报）…"
+                        : "为所选任务加一条今日推进，打 @ 可提及同事…"
                     }
                   />
+                  {activeTasks.length > 0 ? (
+                    <CustomSelect
+                      variant="compact"
+                      className="quick-add-select"
+                      style={{ height: 36, maxWidth: 196, minWidth: 142 }}
+                      value={effectiveTargetId}
+                      onChange={setSelectedTaskId}
+                      options={[
+                        { value: "__inbox__", label: "⚡ 临时待办" },
+                        ...activeTasks.map((task) => ({
+                          value: task.id,
+                          label: task.name,
+                          color: catColor(task.category, categoryColors)
+                        }))
+                      ]}
+                      ariaLabel="选择归属位置"
+                    />
+                  ) : null}
                   <button type="submit" className="btn btn-primary" disabled={!quickTitle.trim()}>
                     <Icon.Plus size={15} /> 添加
                   </button>
@@ -357,12 +420,13 @@ export function TodayView({
                 </form>
               ) : null}
 
-              {/* Quick Inbox Section */}
+              {/* Quick Temporary Todos Section */}
               {(activeInbox.length > 0 || olderCompletedInbox.length > 0) ? (
                 <div style={{ borderBottom: todayGroups.length ? "1px solid var(--border)" : "none" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px 6px", fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", flexWrap: "wrap", gap: 6 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Icon.Inbox size={13} /> 随手记收件箱 ({activeInbox.filter((i) => !i.done).length} 待办)
+                      <Icon.Inbox size={13} /> 临时待办 ({activeInbox.filter((i) => !i.done).length} 待完成)
+                      <span className="badge badge-neutral" style={{ fontWeight: 500, fontSize: 10.5 }}>勾完自动进汇报</span>
                     </span>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                       {olderCompletedInbox.length > 0 ? (
@@ -407,16 +471,16 @@ export function TodayView({
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
-                              title="升级为正式任务"
+                              title="升级为可跨天排期的正式任务"
                               onClick={() => onConvertInboxToTask?.(item)}
                             >
-                              转任务
+                              转正式任务
                             </button>
                           ) : null}
                           <button
                             type="button"
                             className="btn btn-ghost btn-icon btn-sm"
-                            aria-label="删除随手记"
+                            aria-label="删除临时待办"
                             onClick={() => onDeleteInboxItem?.(item.id)}
                           >
                             <Icon.X size={13} />
@@ -431,13 +495,13 @@ export function TodayView({
               {!todayGroups.length && !activeInbox.length ? (
                 <EmptyState
                   icon={<Icon.Target size={22} />}
-                  title={tasks.length ? "今天还没有安排计划" : "欢迎来到你的工作台"}
+                  title={tasks.length ? "今天还没有安排待办" : "欢迎来到你的工作台"}
                   description={
                     readOnly
                       ? "该成员今天暂未安排每日计划。"
                       : (tasks.length
-                          ? "在上方直接输入随手记，或点击「AI 帮我排今天」自动挑选今日高优重点。"
-                          : "先创建第一个任务，试试「AI 一句话建任务」，或载入示例体验周历与一键周报。")
+                          ? "在上方直接写下临时待办（勾选自动进日报），或点「AI 帮我排今天」智能挑选重点。"
+                          : "直接在上方输入框记一件今天的临时待办，或点右上角「新建任务」开始推进重点工作。")
                   }
                   actions={!readOnly ? (
                     <>

@@ -290,31 +290,35 @@ export function MobileShell({
 
             {!readOnly ? (
               <form className="card" style={{ padding: 10, marginBottom: 12, display: "flex", flexDirection: "column", gap: 8 }} onSubmit={handleQuickSubmit}>
-                <CustomSelect
-                  value={effectiveTaskId}
-                  onChange={setQuickTaskId}
-                  options={[
-                    { value: "__inbox__", label: "⚡ 随手记（免建任务）" },
-                    ...activeTasks.map((t) => ({ value: t.id, label: t.name, color: catColor(t.category, data.categoryColors) }))
-                  ]}
-                  ariaLabel="选择归属位置"
-                />
                 <div style={{ display: "flex", gap: 6 }}>
                   <input
                     className="field-input"
                     value={quickText}
                     onChange={(e) => setQuickText(e.target.value)}
-                    placeholder={effectiveTaskId === "__inbox__" ? "随手记一件小事…" : `快速记录${isSelectedToday ? "今日" : "当日"}计划…`}
+                    placeholder={effectiveTaskId === "__inbox__" ? "写一条今日临时待办（勾完自动进日报）…" : `快速记录${isSelectedToday ? "今日" : "当日"}计划…`}
                   />
                   <button type="submit" className="btn btn-primary" disabled={!quickText.trim()}>添加</button>
                 </div>
+                {activeTasks.length > 0 ? (
+                  <CustomSelect
+                    variant="sm"
+                    value={effectiveTaskId}
+                    onChange={setQuickTaskId}
+                    options={[
+                      { value: "__inbox__", label: "⚡ 临时待办（默认）" },
+                      ...activeTasks.map((t) => ({ value: t.id, label: `关联到：${t.name}`, color: catColor(t.category, data.categoryColors) }))
+                    ]}
+                    ariaLabel="选择归属位置"
+                  />
+                ) : null}
               </form>
             ) : null}
 
             {activeInbox.length > 0 ? (
               <div className="card" style={{ marginBottom: 10, padding: "10px 12px" }}>
-                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6, display: "flex", alignItems: "center", gap: 5 }}>
-                  <Icon.Inbox size={13} /> 随手记 ({activeInbox.filter((i) => !i.done).length} 待办)
+                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
+                  <Icon.Inbox size={13} /> 临时待办 ({activeInbox.filter((i) => !i.done).length} 待完成)
+                  <span className="badge badge-neutral" style={{ fontWeight: 500, fontSize: 10 }}>自动进汇报</span>
                 </div>
                 {activeInbox.map((item) => (
                   <div key={item.id} className="plan-check-row">

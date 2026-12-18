@@ -670,10 +670,15 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
   if (/紧急|加急|立刻|马上|高优|重要|务必|P0|P1/i.test(raw)) priority = "高";
   else if (/低优|不急|有空|P3/i.test(raw)) priority = "低";
 
-  let category = safeCategories[0] || "日常任务";
+  let category = safeCategories[0] || "日常事务";
   if (priority === "高" && safeCategories.includes("紧急任务")) category = "紧急任务";
-  else if (/审批|盖章|合同|报销|财务|发票|采购|行政/.test(raw) && safeCategories.includes("行政商务流程")) category = "行政商务流程";
-  else if (/临时|顺便|杂事/.test(raw) && safeCategories.includes("临时事项")) category = "临时事项";
+  else if (/审批|盖章|合同|报销|财务|发票|采购|行政|商务/.test(raw) && (safeCategories.includes("商务行政") || safeCategories.includes("行政商务流程"))) {
+    category = safeCategories.includes("商务行政") ? "商务行政" : "行政商务流程";
+  } else if (/临时|顺便|杂事|配合|协同/.test(raw) && (safeCategories.includes("临时协同") || safeCategories.includes("临时事项"))) {
+    category = safeCategories.includes("临时协同") ? "临时协同" : "临时事项";
+  } else if (/项目|方案|交付|上线|评审|打样|采集/.test(raw) && safeCategories.includes("项目推进")) {
+    category = "项目推进";
+  }
 
   let projectId = null;
   for (const p of projects) {

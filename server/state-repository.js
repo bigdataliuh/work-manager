@@ -21,10 +21,10 @@ import {
 
 const LEGACY_WORKSPACE_ROW_ID = 1;
 const DEFAULT_CATEGORIES = [
-  "\u65e5\u5e38\u4efb\u52a1",
-  "\u7d27\u6025\u4efb\u52a1",
-  "\u4e34\u65f6\u4e8b\u9879",
-  "\u884c\u653f\u5546\u52a1\u6d41\u7a0b"
+  "项目推进",
+  "日常事务",
+  "商务行政",
+  "临时协同"
 ];
 
 function normalizeCategoryName(category) {
@@ -560,6 +560,47 @@ export async function buildTeamReport({
           const delta = diffIsoDays(todayBeijing, row.deadline_date);
           if (delta < 0) riskEntries.push(`[${memberLabel}] ${taskName}（已逾期 ${Math.abs(delta)} 天，截止 ${row.deadline_date}）`);
           else if (delta <= 3) riskEntries.push(`[${memberLabel}] ${taskName}（${delta === 0 ? "今日截止" : `${delta} 天后截止`}，${row.deadline_date}）`);
+        }
+      }
+    }
+
+    // 3. Include personal/department quick todos (`inbox`) in non-project reports so light daily items are never lost
+    if (!projectFilter && rangeStart && rangeEnd) {
+      const [metaRows] = await pool.query(
+        "SELECT user_id, data_json FROM user_states WHERE user_id IN (?)",
+        [ids]
+      );
+      for (const mRow of metaRows) {
+        const user = userById.get(Number(mRow.user_id));
+        if (!user) continue;
+        let parsed = null;
+        try {
+          parsed = JSON.parse(mRow.data_json || "{}");
+        } catch {
+          parsed = null;
+        }
+        const inboxList = Array.isArray(parsed?.inbox) ? parsed.inbox : [];
+        if (!inboxList.length) continue;
+        const memberLabel = user.displayName || user.username;
+        const deptSuffix = user.departmentName ? `/${user.departmentName}` : "";
+        for (const item of inboxList) {
+          const text = String(item?.text || "").trim();
+          if (!text) continue;
+          const itemDay = isValidIsoDay(item.day) ? item.day : "";
+          const doneDay = isValidIsoDay(item.doneDay) ? item.doneDay : itemDay;
+          if (item.done) {
+            if (doneDay && doneDay >= rangeStart && doneDay <= rangeEnd) {
+              activeMembers.add(user.id);
+              doneEntries.push({ member: memberLabel, deptSuffix, task: "临时待办", category: "临时待办", day: doneDay, text, waiting: false });
+            }
+          } else if (itemDay) {
+            if (itemDay >= rangeStart && itemDay <= rangeEnd) {
+              activeMembers.add(user.id);
+              inProgressEntries.push({ member: memberLabel, deptSuffix, task: "临时待办", category: "临时待办", day: itemDay, text, waiting: false });
+            } else if (includeUpcoming && nextStart && nextEnd && itemDay >= nextStart && itemDay <= nextEnd) {
+              nextEntries.push({ member: memberLabel, deptSuffix, task: "临时待办", category: "临时待办", day: itemDay, text });
+            }
+          }
         }
       }
     }

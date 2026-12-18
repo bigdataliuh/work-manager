@@ -280,7 +280,7 @@ export function ArchiveView({
               <div className="drawer-section" style={{ marginTop: 10 }}>
                 <div className="drawer-section-head">
                   <span className="drawer-section-title">
-                    <Icon.CheckSquare size={14} /> 子任务清单 ({detailChecklist.filter((c) => c.done).length}/{detailChecklist.length})
+                    <Icon.CheckSquare size={14} /> 交付检查点 ({detailChecklist.filter((c) => c.done).length}/{detailChecklist.length})
                   </span>
                 </div>
                 {detailChecklist.map((item) => (

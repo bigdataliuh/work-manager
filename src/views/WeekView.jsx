@@ -418,14 +418,14 @@ export function WeekView({
               className={`segmented-item ${desktopVisibility === "active" ? "active" : ""}`}
               onClick={() => onChangeVisibility("active")}
             >
-              仅活跃
+              本周有安排
             </button>
             <button
               type="button"
               className={`segmented-item ${desktopVisibility === "all" ? "active" : ""}`}
               onClick={() => onChangeVisibility("all")}
             >
-              含静默
+              全部任务
             </button>
           </div>
         </div>
@@ -500,7 +500,7 @@ export function WeekView({
                       style={{ position: "sticky", left: 260 }}
                       onClick={() => onToggleSilentCategory(category, expanded)}
                     >
-                      {expanded ? `收起静默任务 (${silentTasks.length})` : `展开静默任务 (${silentTasks.length})`}
+                      {expanded ? `收起未排期任务 (${silentTasks.length})` : `展开本周未排期 (${silentTasks.length})`}
                     </button>
                   ) : null}
                 </div>

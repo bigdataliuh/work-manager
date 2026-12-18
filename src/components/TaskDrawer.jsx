@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyTask, formatDateInput, genId, getCellItems } from "../data.js";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyTask, formatDateInput, genId, getCellItems, shiftDayKey } from "../data.js";
 import { appendUserMention, findMentionedUsers, hasMentionSyntax, removeUserMention } from "../mentions.js";
 import { addTaskComment, aiBreakdownTask, listTaskComments } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
@@ -64,6 +64,8 @@ export function TaskDrawer({
   onToast
 }) {
   const [draft, setDraft] = useState(() => createEmptyTask(categories));
+  const [createPlanTiming, setCreatePlanTiming] = useState("today"); // "today" | "tomorrow" | "none"
+  const [showMoreFields, setShowMoreFields] = useState(false);
   const [newCheckText, setNewCheckText] = useState("");
   const [newLinkTitle, setNewLinkTitle] = useState("");
   const [newLinkUrl, setNewLinkUrl] = useState("");
@@ -107,6 +109,8 @@ export function TaskDrawer({
     setShowLinkForm(false);
     setAiSuggestion(null);
     setCommentText("");
+    setCreatePlanTiming("today");
+    const defaultOwner = currentUser?.displayName || currentUser?.username || "";
     const nextDraft = initialTask
       ? {
           ...createEmptyTask(categories),
@@ -114,10 +118,23 @@ export function TaskDrawer({
           checklist: Array.isArray(initialTask.checklist) ? initialTask.checklist : [],
           links: Array.isArray(initialTask.links) ? initialTask.links : []
         }
-      : createEmptyTask(categories);
+      : {
+          ...createEmptyTask(categories),
+          responsible: defaultOwner
+        };
+    const hasPrefilledAdvanced = Boolean(
+      mode === "create" && initialTask && (
+        initialTask.description ||
+        initialTask.participants ||
+        initialTask.deadlineMode !== "none" ||
+        (initialTask.checklist && initialTask.checklist.length > 0) ||
+        (initialTask.links && initialTask.links.length > 0)
+      )
+    );
+    setShowMoreFields(mode === "edit" || hasPrefilledAdvanced);
     setDraft(nextDraft);
     initialSnapshotRef.current = draftComparableSnapshot(nextDraft);
-  }, [open, mode, initialTask, categories, workspaceUserId]);
+  }, [open, mode, initialTask, categories, workspaceUserId, currentUser]);
 
   useEffect(() => {
     if (!open || mode !== "edit" || !initialTask?.id || !workspaceUserId) {
@@ -281,7 +298,7 @@ export function TaskDrawer({
       ]
     }));
     setAiSuggestion((prev) => (prev ? { ...prev, checklistApplied: true } : prev));
-    onToast?.(`已加入 ${aiSuggestion.checklist.length} 条子任务清单`);
+    onToast?.(`已加入 ${aiSuggestion.checklist.length} 条交付检查点`);
   }
 
   function applyAiDailyPlans() {
@@ -372,11 +389,24 @@ export function TaskDrawer({
     if (mode === "edit") {
       // Never overwrite live dailyActions (e.g. AI breakdown plans or concurrent PlanDrawer updates) when saving task metadata.
       delete payload.dailyActions;
+    } else {
+      const existingPlanDays = Object.keys(payload.dailyActions || {});
+      if (!existingPlanDays.length && createPlanTiming !== "none" && todayKey) {
+        const targetDay = createPlanTiming === "tomorrow" ? shiftDayKey(todayKey, 1) : todayKey;
+        payload.dailyActions = {
+          [targetDay]: [{ title: payload.name, content: "", done: false, status: "pending" }]
+        };
+      }
+      if (createPlanTiming === "none" && !existingPlanDays.length && !showMoreFields) {
+        payload.status = "待启动";
+      }
     }
     initialSnapshotRef.current = draftComparableSnapshot(payload);
     onSave(payload);
   }
 
+  const isCreate = mode === "create";
+  const aiPrePlannedCount = isCreate ? Object.keys(draft.dailyActions || {}).length : 0;
   const activeProjects = projects.filter((p) => p.status === "active" || Number(p.id) === Number(draft.projectId));
 
   const recentPlanDays = mode === "edit" && initialTask
@@ -395,7 +425,7 @@ export function TaskDrawer({
       subtitle={
         readOnly
           ? "当前处于只读代管预览模式，如需编辑请在顶部横幅开启代管编辑"
-          : (mode === "edit" ? "编辑任务属性、拆解子任务清单、标记阻塞或查看协作评论" : "创建任务，支持归属跨部门项目组与 AI 智能拆解")
+          : (mode === "edit" ? "编辑任务信息、交付检查点、推进排期或协作评论" : "写个标题即可快速创建，需要时再展开补充更多细节")
       }
       width={500}
       footer={(
@@ -444,10 +474,58 @@ export function TaskDrawer({
             value={draft.name}
             disabled={readOnly}
             onChange={(e) => update("name", e.target.value)}
-            placeholder="如：朝天宫项目 · 现场联调测试"
+            placeholder="写下要推进的事，例如：完成大报恩寺方案初稿"
             autoFocus={!readOnly}
           />
         </div>
+
+        {/* Simple schedule timing for Create Mode so new tasks immediately show up in Today */}
+        {isCreate ? (
+          <div className="field">
+            <span className="field-label">什么时候开始做</span>
+            {aiPrePlannedCount > 0 ? (
+              <div
+                style={{
+                  padding: "8px 11px",
+                  borderRadius: 8,
+                  background: "var(--accent-soft)",
+                  color: "var(--accent)",
+                  fontSize: 12.5,
+                  fontWeight: 600
+                }}
+              >
+                已使用 AI 智能拆解排期（{aiPrePlannedCount} 天），点击下方「创建任务」后自动写入周历
+              </div>
+            ) : (
+              <>
+                <div className="segmented full">
+                  {[
+                    { key: "today", label: "今天（加入今日待办）" },
+                    { key: "tomorrow", label: "明天" },
+                    { key: "none", label: "暂不排期" }
+                  ].map((opt) => (
+                    <button
+                      key={opt.key}
+                      type="button"
+                      disabled={readOnly}
+                      className={`segmented-item ${createPlanTiming === opt.key ? "active" : ""}`}
+                      onClick={() => setCreatePlanTiming(opt.key)}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 5 }}>
+                  {createPlanTiming === "today"
+                    ? "创建后立刻出现在「今日聚焦」，做完可直接勾选并自动计入日报"
+                    : createPlanTiming === "tomorrow"
+                      ? "将自动排入明天的周历日程"
+                      : "仅存入「全部任务」列表，后续可随时在周历或详情里安排日期"}
+                </div>
+              </>
+            )}
+          </div>
+        ) : null}
 
         {/* AI Breakdown Preview */}
         {aiSuggestion ? (
@@ -462,7 +540,7 @@ export function TaskDrawer({
             {aiSuggestion.checklist?.length ? (
               <div style={{ marginBottom: 8 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                  <span style={{ fontSize: 12, fontWeight: 600 }}>建议子任务清单 ({aiSuggestion.checklist.length})</span>
+                  <span style={{ fontSize: 12, fontWeight: 600 }}>建议交付检查点 ({aiSuggestion.checklist.length})</span>
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
@@ -500,40 +578,17 @@ export function TaskDrawer({
           </div>
         ) : null}
 
-        <div className="field">
-          <span className="field-label">分类</span>
-          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-            {categories.map((category) => {
-              const active = draft.category === category;
-              const color = catColor(category, categoryColors);
-              return (
-                <button
-                  key={category}
-                  type="button"
-                  disabled={readOnly}
-                  className={`filter-pill ${active ? "active" : ""}`}
-                  style={active ? { background: color, color: "#fff" } : undefined}
-                  onClick={() => update("category", category)}
-                >
-                  {!active ? <span className="pill-dot" style={{ background: color }} /> : null}
-                  {category}
-                </button>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Cross-department Project Selector */}
+        {/* Cross-department Project Selector (shown cleanly on first screen if user belongs to projects) */}
         {activeProjects.length > 0 ? (
           <div className="field">
-            <label className="field-label" htmlFor="task-project-select">所属项目组（跨部门隔离空间，可选）</label>
+            <label className="field-label" htmlFor="task-project-select">关联项目（可选）</label>
             <CustomSelect
               id="task-project-select"
               disabled={readOnly}
               value={draft.projectId ? String(draft.projectId) : ""}
               onChange={(val) => update("projectId", val ? Number(val) : null)}
               options={[
-                { value: "", label: "仅个人 / 部门内部（不公开到项目组）" },
+                { value: "", label: "仅个人日常（不关联项目）" },
                 ...activeProjects.map((p) => ({
                   value: String(p.id),
                   label: p.name,
@@ -541,181 +596,239 @@ export function TaskDrawer({
                   color: p.color
                 }))
               ]}
-              ariaLabel="所属项目组"
+              ariaLabel="关联项目"
             />
           </div>
         ) : null}
 
-        <div className="field-row">
-          <div className="field">
-            <span className="field-label">优先级</span>
-            <div className="segmented full">
-              {PRIORITY_OPTIONS.map((option) => (
-                <button
-                  key={option}
-                  type="button"
-                  disabled={readOnly}
-                  className={`segmented-item ${draft.priority === option ? "active" : ""}`}
-                  onClick={() => update("priority", option)}
-                >
-                  {option}
-                </button>
-              ))}
-            </div>
-          </div>
-
-          <div className="field">
-            <span className="field-label">状态</span>
-            <CustomSelect
-              disabled={readOnly}
-              value={draft.status}
-              onChange={(val) => update("status", val)}
-              options={STATUS_OPTIONS}
-              ariaLabel="任务状态"
-            />
-          </div>
-        </div>
-
-        {/* Blocker Flag */}
-        <div className="field">
-          <div
-            className="toggle-row"
-            style={{ padding: "6px 0", borderBottom: "none", cursor: readOnly ? "default" : "pointer" }}
-            onClick={() => { if (!readOnly && draft.status !== "已完成") update("blocked", !draft.blocked); }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: draft.blocked ? "var(--danger-text)" : "var(--ink-secondary)", fontWeight: 600 }}>
-              <Icon.AlertOctagon size={14} /> 标记为阻塞（需要他人或上级协助疏通）
-            </span>
-            <Switch
-              checked={Boolean(draft.blocked)}
-              disabled={readOnly || draft.status === "已完成"}
-              onChange={(val) => update("blocked", val)}
-              ariaLabel="标记为阻塞"
-            />
-          </div>
-          {draft.blocked ? (
-            <input
-              className="field-input"
-              disabled={readOnly}
-              style={{ borderColor: "var(--danger)", marginTop: 4 }}
-              value={draft.blockerReason || ""}
-              onChange={(e) => update("blockerReason", e.target.value)}
-              placeholder="简述卡点或等待谁的反馈，如：等待法务审定合同条款"
-            />
-          ) : null}
-        </div>
-
-        <div className="field">
-          <span className="field-label">截止时间</span>
-          <div className="segmented full" style={{ marginBottom: draft.deadlineMode !== "none" ? 8 : 0 }}>
-            {[
-              { key: "none", label: "不设截止" },
-              { key: "date", label: "指定日期" },
-              { key: "text", label: "文字说明" }
-            ].map((option) => (
-              <button
-                key={option.key}
-                type="button"
-                disabled={readOnly}
-                className={`segmented-item ${draft.deadlineMode === option.key ? "active" : ""}`}
-                onClick={() => updateDeadline(option.key)}
-              >
-                {option.label}
-              </button>
-            ))}
-          </div>
-          {draft.deadlineMode === "date" ? (
-            <CustomDatePicker
-              disabled={readOnly}
-              value={draft.deadlineDate}
-              onChange={(val) => updateDeadline("date", val)}
-              placeholder="选择截止日期"
-              clearable
-              ariaLabel="截止日期"
-            />
-          ) : null}
-          {draft.deadlineMode === "text" ? (
-            <input
-              type="text"
-              disabled={readOnly}
-              className="field-input"
-              value={draft.deadlineText}
-              onChange={(event) => updateDeadline("text", event.target.value)}
-              placeholder="如：本周五、持续推进、待对方反馈"
-            />
-          ) : null}
-        </div>
-
-        <div className="field-row">
-          <div className="field">
-            <span className="field-label">负责人</span>
-            <MentionInput
-              className="field-input"
-              disabled={readOnly}
-              users={mentionUsers}
-              currentUser={currentUser}
-              value={draft.responsible}
-              onChange={(value) => update("responsible", value)}
-              placeholder="谁负责（可打 @ 选人）"
-            />
-          </div>
-          <div className="field">
-            <span className="field-label">参与人（打 @ 弹出选人）</span>
-            <MentionInput
-              className="field-input"
-              disabled={readOnly}
-              users={mentionUsers}
-              currentUser={currentUser}
-              value={draft.participants}
-              onChange={(value) => update("participants", value)}
-              placeholder="输入 @ 选择同事"
-            />
-          </div>
-        </div>
-
-        {!readOnly ? (
-          <MentionPicker
-            users={mentionUsers}
-            mentionedUsers={mentionedParticipants}
-            currentUser={currentUser}
-            triggerLabel="选择参与人"
-            onAdd={addMention}
-            onRemove={removeMention}
-          />
-        ) : null}
-
-        {/* Description */}
-        <div className="field" style={{ marginTop: 12 }}>
-          <span className="field-label">任务背景 / 说明备注</span>
-          <MentionInput
-            as="textarea"
-            rows={3}
-            disabled={readOnly}
-            className="field-textarea"
-            users={mentionUsers}
-            currentUser={currentUser}
-            value={draft.description || ""}
-            onChange={(value) => update("description", value)}
-            placeholder="记录背景要求、验收标准、对接人信息等（可选）"
-          />
-        </div>
-
-        {mode === "edit" && !readOnly && taskHasMentions(draft) ? (
-          <div style={{ marginTop: 6 }}>
-            <button type="button" className="btn btn-secondary btn-sm" onClick={() => onCompleteMentionTask?.(draft)}>
-              <Icon.CheckCircle size={14} /> 通知被 @ 成员：任务已完成
+        {/* Progressive disclosure toggle for Create Mode */}
+        {isCreate ? (
+          <div style={{ marginBottom: showMoreFields ? 14 : 4 }}>
+            <button
+              type="button"
+              className="drawer-more-toggle"
+              aria-expanded={showMoreFields}
+              onClick={() => setShowMoreFields((v) => !v)}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                <Icon.Sliders size={13} />
+                {showMoreFields ? "收起更多设置" : "更多设置（分类、优先级、截止日、协作者、检查点）"}
+              </span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-muted)" }}>
+                {!showMoreFields ? (
+                  <span>
+                    {draft.category} · {draft.priority}优{draft.deadlineMode !== "none" ? " · 已设截止" : ""}
+                    {draft.checklist?.length ? ` · ${draft.checklist.length}检查点` : ""}
+                  </span>
+                ) : null}
+                <Icon.ChevronDown size={14} style={{ transform: showMoreFields ? "rotate(180deg)" : "none", transition: "transform 0.15s ease" }} />
+              </span>
             </button>
           </div>
         ) : null}
+
+        {(!isCreate || showMoreFields) ? (
+          <>
+            <div className="field">
+              <span className="field-label">分类</span>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {categories.map((category) => {
+                  const active = draft.category === category;
+                  const color = catColor(category, categoryColors);
+                  return (
+                    <button
+                      key={category}
+                      type="button"
+                      disabled={readOnly}
+                      className={`filter-pill ${active ? "active" : ""}`}
+                      style={active ? { background: color, color: "#fff" } : undefined}
+                      onClick={() => update("category", category)}
+                    >
+                      {!active ? <span className="pill-dot" style={{ background: color }} /> : null}
+                      {category}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="field-row">
+              <div className="field">
+                <span className="field-label">优先级</span>
+                <div className="segmented full">
+                  {PRIORITY_OPTIONS.map((option) => (
+                    <button
+                      key={option}
+                      type="button"
+                      disabled={readOnly}
+                      className={`segmented-item ${draft.priority === option ? "active" : ""}`}
+                      onClick={() => update("priority", option)}
+                    >
+                      {option}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="field">
+                <span className="field-label">状态</span>
+                <CustomSelect
+                  disabled={readOnly}
+                  value={draft.status}
+                  onChange={(val) => update("status", val)}
+                  options={STATUS_OPTIONS}
+                  ariaLabel="任务状态"
+                />
+              </div>
+            </div>
+
+            {/* Blocker Flag (Edit Mode only — no one creates a brand-new task already blocked) */}
+            {!isCreate ? (
+              <div className="field">
+                <div
+                  className="toggle-row"
+                  style={{ padding: "6px 0", borderBottom: "none", cursor: readOnly ? "default" : "pointer" }}
+                  onClick={() => { if (!readOnly && draft.status !== "已完成") update("blocked", !draft.blocked); }}
+                >
+                  <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: draft.blocked ? "var(--danger-text)" : "var(--ink-secondary)", fontWeight: 600 }}>
+                    <Icon.AlertOctagon size={14} /> 标记为阻塞（需要他人或上级协助疏通）
+                  </span>
+                  <Switch
+                    checked={Boolean(draft.blocked)}
+                    disabled={readOnly || draft.status === "已完成"}
+                    onChange={(val) => update("blocked", val)}
+                    ariaLabel="标记为阻塞"
+                  />
+                </div>
+                {draft.blocked ? (
+                  <input
+                    className="field-input"
+                    disabled={readOnly}
+                    style={{ borderColor: "var(--danger)", marginTop: 4 }}
+                    value={draft.blockerReason || ""}
+                    onChange={(e) => update("blockerReason", e.target.value)}
+                    placeholder="简述卡点或等待谁的反馈，如：等待法务审定合同条款"
+                  />
+                ) : null}
+              </div>
+            ) : null}
+
+            <div className="field">
+              <span className="field-label">截止时间</span>
+              <div className="segmented full" style={{ marginBottom: draft.deadlineMode !== "none" ? 8 : 0 }}>
+                {[
+                  { key: "none", label: "不设截止" },
+                  { key: "date", label: "指定日期" },
+                  { key: "text", label: "文字说明" }
+                ].map((option) => (
+                  <button
+                    key={option.key}
+                    type="button"
+                    disabled={readOnly}
+                    className={`segmented-item ${draft.deadlineMode === option.key ? "active" : ""}`}
+                    onClick={() => updateDeadline(option.key)}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              {draft.deadlineMode === "date" ? (
+                <CustomDatePicker
+                  disabled={readOnly}
+                  value={draft.deadlineDate}
+                  onChange={(val) => updateDeadline("date", val)}
+                  placeholder="选择截止日期"
+                  clearable
+                  ariaLabel="截止日期"
+                />
+              ) : null}
+              {draft.deadlineMode === "text" ? (
+                <input
+                  type="text"
+                  disabled={readOnly}
+                  className="field-input"
+                  value={draft.deadlineText}
+                  onChange={(event) => updateDeadline("text", event.target.value)}
+                  placeholder="如：本周五、持续推进、待对方反馈"
+                />
+              ) : null}
+            </div>
+
+            <div className="field-row">
+              <div className="field">
+                <span className="field-label">负责人</span>
+                <MentionInput
+                  className="field-input"
+                  disabled={readOnly}
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={draft.responsible}
+                  onChange={(value) => update("responsible", value)}
+                  placeholder="谁负责（默认自己）"
+                />
+              </div>
+              <div className="field">
+                <span className="field-label">协作者（打 @ 可选人）</span>
+                <MentionInput
+                  className="field-input"
+                  disabled={readOnly}
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={draft.participants}
+                  onChange={(value) => update("participants", value)}
+                  placeholder="输入 @ 通知同事"
+                />
+              </div>
+            </div>
+
+            {!readOnly ? (
+              <MentionPicker
+                users={mentionUsers}
+                mentionedUsers={mentionedParticipants}
+                currentUser={currentUser}
+                triggerLabel="选择协作者"
+                onAdd={addMention}
+                onRemove={removeMention}
+              />
+            ) : null}
+
+            {/* Description */}
+            <div className="field" style={{ marginTop: 12 }}>
+              <span className="field-label">背景说明 / 备注</span>
+              <MentionInput
+                as="textarea"
+                rows={3}
+                disabled={readOnly}
+                className="field-textarea"
+                users={mentionUsers}
+                currentUser={currentUser}
+                value={draft.description || ""}
+                onChange={(value) => update("description", value)}
+                placeholder="记录背景要求、验收标准、对接人信息等（可选）"
+              />
+            </div>
+
+            {mode === "edit" && !readOnly && taskHasMentions(draft) ? (
+              <div style={{ marginTop: 6 }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => onCompleteMentionTask?.(draft)}>
+                  <Icon.CheckCircle size={14} /> 通知被 @ 成员：任务已完成
+                </button>
+              </div>
+            ) : null}
+          </>
+        ) : null}
       </form>
 
-      {/* Checklist Section */}
-      <div className="drawer-section">
-        <div className="drawer-section-head">
-          <span className="drawer-section-title">
-            <Icon.CheckSquare size={14} /> 子任务清单 ({(draft.checklist || []).filter((i) => i.done).length}/{(draft.checklist || []).length})
-          </span>
-        </div>
+      {/* Checklist & Links Sections (hidden until expanded in Create Mode, always visible in Edit Mode) */}
+      {(!isCreate || showMoreFields) ? (
+        <>
+          <div className="drawer-section">
+            <div className="drawer-section-head">
+              <span className="drawer-section-title">
+                <Icon.CheckSquare size={14} /> 交付检查点 ({(draft.checklist || []).filter((i) => i.done).length}/{(draft.checklist || []).length})
+              </span>
+              <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>验收步骤，不占每日日程</span>
+            </div>
         {(draft.checklist || []).map((item) => (
           <div key={item.id} className="checklist-row">
             <button
@@ -799,6 +912,8 @@ export function TaskDrawer({
           </div>
         ) : null}
       </div>
+        </>
+      ) : null}
 
       {/* Recent Plans */}
       {mode === "edit" ? (

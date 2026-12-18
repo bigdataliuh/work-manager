@@ -662,7 +662,7 @@ export function CollabDetailDrawer({
             <div className="drawer-section" style={{ marginTop: 12 }}>
               <div className="drawer-section-head">
                 <span className="drawer-section-title">
-                  <Icon.CheckSquare size={14} /> 子任务清单 ({checklist.filter((c) => c.done).length}/{checklist.length})
+                  <Icon.CheckSquare size={14} /> 交付检查点 ({checklist.filter((c) => c.done).length}/{checklist.length})
                 </span>
                 {canCoEdit ? <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>点击直接勾选</span> : null}
               </div>

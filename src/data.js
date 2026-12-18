@@ -4,13 +4,17 @@ const CACHE_PREFIX = "work-mgr-cache:v1";
 const BACKUP_PREFIX = "work-mgr-backup:v1";
 const LEGACY_KEY_PREFIXES = ["work-mgr-server-revision", "work-mgr-server-workspace"];
 
-export const CATEGORIES = ["日常任务", "紧急任务", "临时事项", "行政商务流程"];
+export const CATEGORIES = ["项目推进", "日常事务", "商务行政", "临时协同"];
 export const STATUS_OPTIONS = ["待启动", "进行中", "已搁置", "已完成"];
 export const PRIORITY_OPTIONS = ["高", "中", "低"];
 export const DEADLINE_MODES = ["none", "date", "text"];
 export const PLAN_ITEM_STATUSES = ["pending", "done", "waiting", "canceled"];
 
 export const CAT_COLORS = {
+  项目推进: "#2563EB",
+  日常事务: "#0F766E",
+  商务行政: "#7C3AED",
+  临时协同: "#D97706",
   日常任务: "#0F766E",
   紧急任务: "#C05046",
   临时事项: "#BF8F00",
@@ -256,6 +260,7 @@ export function normalizeInboxItems(items) {
         text,
         done: Boolean(item.done),
         day: typeof item.day === "string" ? item.day : "",
+        doneDay: item.done && typeof item.doneDay === "string" ? item.doneDay : "",
         createdAt: typeof item.createdAt === "string" ? item.createdAt : new Date().toISOString()
       };
     })
@@ -722,6 +727,25 @@ export function buildWorkReport(data, {
     }
   }
 
+  // Include quick temporary todos (inbox) so colleagues who track light daily items get accurate daily/weekly/monthly reports
+  for (const item of Array.isArray(data?.inbox) ? data.inbox : []) {
+    const text = String(item?.text || "").trim();
+    if (!text) continue;
+    const itemDay = item.day && isValidDayKey(item.day) ? item.day : "";
+    const doneDay = item.doneDay && isValidDayKey(item.doneDay) ? item.doneDay : itemDay;
+    if (item.done) {
+      if (doneDay && doneDay >= rangeStart && doneDay <= rangeEnd) {
+        doneItems.push({ task: "临时待办", category: "临时待办", day: doneDay, text });
+      }
+    } else if (itemDay) {
+      if (itemDay >= rangeStart && itemDay <= rangeEnd) {
+        inProgressItems.push({ task: "临时待办", category: "临时待办", day: itemDay, text, waiting: false });
+      } else if (includeUpcoming && itemDay >= nextStart && itemDay <= nextEnd) {
+        nextPlanItems.push({ task: "临时待办", category: "临时待办", day: itemDay, text });
+      }
+    }
+  }
+
   const risks = [];
   const riskRefDay = dayKey && isValidDayKey(dayKey) ? dayKey : dateKey(new Date());
   if (includeRisks) {
@@ -855,7 +879,7 @@ export function createSampleWorkspaceTasks(todayKey) {
     normalizeTask({
       id: genId(),
       name: "重点项目里程碑评审准备",
-      category: "紧急任务",
+      category: "项目推进",
       priority: "高",
       status: "进行中",
       responsible: "我",
@@ -875,7 +899,7 @@ export function createSampleWorkspaceTasks(todayKey) {
     normalizeTask({
       id: genId(),
       name: "日常协作与跨部门跟进",
-      category: "日常任务",
+      category: "日常事务",
       priority: "中",
       status: "进行中",
       responsible: "我",
@@ -884,7 +908,7 @@ export function createSampleWorkspaceTasks(todayKey) {
       deadlineText: "每周五",
       dailyActions: {
         [todayKey]: [
-          { title: "同步部门周报要点", content: "可直接前往左侧「日报 / 周报」一键生成", done: false, status: "pending" }
+          { title: "同步部门周报要点", content: "可直接前往左侧「工作汇报」一键生成", done: false, status: "pending" }
         ]
       }
     })

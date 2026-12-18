@@ -6,10 +6,10 @@ import { getDbPool } from "./db.js";
 import { createMentionNotifications } from "./notification-repository.js";
 
 const DEFAULT_CATEGORIES = [
-  "\u65e5\u5e38\u4efb\u52a1",
-  "\u7d27\u6025\u4efb\u52a1",
-  "\u4e34\u65f6\u4e8b\u9879",
-  "\u884c\u653f\u5546\u52a1\u6d41\u7a0b"
+  "项目推进",
+  "日常事务",
+  "商务行政",
+  "临时协同"
 ];
 const VALID_STATUSES = new Set(["进行中", "待启动", "已完成", "已搁置"]);
 const VALID_PRIORITIES = new Set(["高", "中", "低"]);

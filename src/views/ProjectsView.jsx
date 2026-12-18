@@ -465,7 +465,7 @@ export function ProjectsView({
                           {isArchivedProject ? (
                             <span className="badge badge-hold">已归档（只读）</span>
                           ) : (
-                            <span className="badge badge-active">跨部门隔离空间</span>
+                            <span className="badge badge-active">跨部门项目</span>
                           )}
                         </div>
                         {activeProject.description ? (
@@ -986,7 +986,7 @@ export function ProjectsView({
           </div>
           <div className="field-row">
             <div className="field">
-              <span className="field-label">归属成员（主责工作台）</span>
+              <span className="field-label">负责人（同步到其个人工作台）</span>
               <CustomSelect
                 value={newTaskForm.assigneeUserId}
                 onChange={(val) => setNewTaskForm((f) => ({ ...f, assigneeUserId: val }))}

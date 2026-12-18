@@ -73,7 +73,7 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
     <>
       <div className="card">
         <div className="card-header">
-          <div className="card-title"><Icon.History size={15} /> 云端版本时光机（自动保留最近 50 次快照）</div>
+          <div className="card-title"><Icon.History size={15} /> 云端历史快照（自动保留最近 50 次版本）</div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={refresh} disabled={loading || anyRestoring}>
             <Icon.Refresh size={13} /> 刷新
           </button>
@@ -153,7 +153,7 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}>
               <span className="badge badge-active tabular">活跃任务 {(previewData.tasks || []).length}</span>
               <span className="badge badge-neutral tabular">已归档 {(previewData.archivedTasks || []).length}</span>
-              <span className="badge badge-neutral tabular">随手记 {(previewData.inbox || []).length}</span>
+              <span className="badge badge-neutral tabular">临时待办 {(previewData.inbox || []).length}</span>
             </div>
             <div>
               <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>活跃任务列表</div>

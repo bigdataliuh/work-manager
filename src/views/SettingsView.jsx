@@ -128,7 +128,7 @@ export function SettingsView({
     ...(isSuperAdmin ? [{ key: "ai", label: "AI 助手配置", icon: <Icon.Sparkles size={15} /> }] : []),
     ...(isSuperAdmin ? [{ key: "org", label: "部门架构", icon: <Icon.Building size={15} /> }] : []),
     ...(isAdmin ? [{ key: "users", label: "团队账号", icon: <Icon.Users size={15} /> }] : []),
-    { key: "data", label: "同步与时光机", icon: <Icon.History size={15} /> }
+    { key: "data", label: "数据与历史恢复", icon: <Icon.History size={15} /> }
   ], [isSuperAdmin, isAdmin]);
 
   useEffect(() => {
