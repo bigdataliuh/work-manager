@@ -23,7 +23,7 @@ http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Host: $PU
 
 wait_for_api() {
   for _ in $(seq 1 30); do
-    if curl -fsS --max-time 5 http://127.0.0.1:8787/api/health >/dev/null 2>&1; then return 0; fi
+    if curl -fsS --max-time 5 http://127.0.0.1:8787/api/health/ready >/dev/null 2>&1; then return 0; fi
     sleep 1
   done
   return 1
@@ -64,6 +64,10 @@ restore_backup() {
   log "restoring backup $ts"
   clean_app_dir
   tar -xzf "$BACKUP_DIR/app-$ts.tgz" -C "$APP_DIR"
+  if [ -n "$STAGE" ] && [ -d "$STAGE/old_node_modules" ]; then
+    rm -rf "$APP_DIR/node_modules"
+    mv "$STAGE/old_node_modules" "$APP_DIR/node_modules"
+  fi
   secure_permissions
   if [ -f "$BACKUP_DIR/nginx-$ts.conf" ]; then
     cp -p "$BACKUP_DIR/nginx-$ts.conf" "$NGINX_CONF"
@@ -108,8 +112,9 @@ retire_legacy_static_server() {
 
 verify() {
   local ok=0
-  wait_for_api || { log "direct api health failed"; ok=1; }
+  wait_for_api || { log "direct api readiness failed"; ok=1; }
   [ "$(http_code http://127.0.0.1/api/health)" = "200" ] || { log "nginx /api/health failed"; ok=1; }
+  [ "$(http_code http://127.0.0.1/api/health/ready)" = "200" ] || { log "nginx /api/health/ready failed"; ok=1; }
   [ "$(http_code http://127.0.0.1/)" = "200" ] || { log "nginx / failed"; ok=1; }
   for p in /.env /.git/config /server/db.js /package.json; do
     local c; c=$(http_code "http://127.0.0.1$p")
@@ -124,9 +129,9 @@ trap cleanup EXIT
 
 deploy() {
   [ -f "$RELEASE_TGZ" ] || fail "release package not found: $RELEASE_TGZ"
-  local ts stage
+  local ts stage need_install
   ts=$(date +%Y%m%d-%H%M%S)
-  STAGE=$(mktemp -d /tmp/work-manager-release.XXXXXX)
+  STAGE=$(mktemp -d /opt/.work-manager-stage.XXXXXX)
   stage="$STAGE"
 
   tar -xzf "$RELEASE_TGZ" -C "$stage"
@@ -135,16 +140,25 @@ deploy() {
   done
   log "release version: $(cat "$stage/VERSION" 2>/dev/null || echo unknown)"
 
+  need_install=1
+  if [ -d "$APP_DIR/node_modules" ] && [ -f "$APP_DIR/package-lock.json" ] && cmp -s "$stage/package-lock.json" "$APP_DIR/package-lock.json"; then
+    need_install=0
+    log "package-lock unchanged; reusing node_modules"
+  else
+    log "installing production dependencies in staging"
+    (cd "$stage" && npm ci --omit=dev --no-audit --no-fund) || fail "npm ci failed; live app untouched"
+  fi
+
   backup_current "$ts"
 
   clean_app_dir
   cp -a "$stage/server" "$stage/public" "$stage/package.json" "$stage/package-lock.json" "$APP_DIR/"
   if [ -f "$stage/VERSION" ]; then cp -a "$stage/VERSION" "$APP_DIR/"; fi
-  secure_permissions
-
-  if ! (cd "$APP_DIR" && npm install --omit=dev --no-audit --no-fund); then
-    restore_backup "$ts"; fail "npm install failed; previous version restored"
+  if [ "$need_install" = "1" ]; then
+    if [ -d "$APP_DIR/node_modules" ]; then mv "$APP_DIR/node_modules" "$stage/old_node_modules"; fi
+    mv "$stage/node_modules" "$APP_DIR/node_modules"
   fi
+  secure_permissions
 
   restart_api
 

@@ -9,8 +9,8 @@ This file applies to the whole repository.
 - Backend entrypoint is `server/index.js`
 - Production deployment currently runs on ECS
 - Public traffic enters through Nginx on port `80`
-- Nginx proxies:
-  - `/` -> frontend service on `127.0.0.1:8080`
+- Nginx serves and proxies:
+  - `/` -> static files in `/opt/work-manager-clean/public` (`index.html`, `app.js`, `styles.css`, `assets/` only; `.env` and `server/` are outside the web root)
   - `/api/` -> backend service on `127.0.0.1:8787`
 - Frontend API base must use `/api`, not a hard-coded public IP or port
 
@@ -41,7 +41,7 @@ This file applies to the whole repository.
 
 ## Validation
 - For frontend or shared changes, at minimum run:
-  - `npm run build`
+  - `npm run check` (runs `eslint`, unit tests, and `npm run build`)
 - For deployment changes, verify at minimum:
   - `curl http://127.0.0.1/api/health` through Nginx when applicable
   - `curl http://127.0.0.1:8787/api/health` for direct backend health when debugging
@@ -63,5 +63,7 @@ This file applies to the whole repository.
 - ECS deploy user: `deploy@47.96.74.166`
 - Release package path on ECS: `/home/deploy/work-manager-release.tgz`
 - Deployment command on ECS: `sudo -n /usr/local/bin/deploy-work-manager`
-- Deployment script unpacks the uploaded release package into `/opt/work-manager-clean`, runs `npm install --omit=dev`, restarts `work-manager-api` with PM2, and checks `http://127.0.0.1:8787/api/health`
+- Local one-command deploy script: `powershell -ExecutionPolicy Bypass -File scripts/deploy.ps1` (supports `-Rollback`)
+- Deployment script source in Git: `deploy/scripts/deploy-work-manager.sh` (installed to `/usr/local/bin/deploy-work-manager`)
+- Deployment script validates the release and production deps in staging, backs up the previous release, updates `/opt/work-manager-clean` and `/etc/nginx/conf.d/work-manager.conf`, restarts `work-manager-api` with PM2, verifies `/api/health/ready`, `/`, and blocked sensitive paths, and rolls back automatically on failure
 - Nginx config should keep `/api/` behind reverse proxy so the browser uses same-origin `/api`

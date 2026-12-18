@@ -1,74 +1,37 @@
-# ECS Nginx + Domain + HTTPS Deployment
+# ECS Nginx + Domain + HTTPS Guide
 
-This document assumes:
+This guide covers attaching a domain name and HTTPS certificate on top of the current ECS layout:
 
-- The repository is deployed on the ECS host under `/var/www/work-manager/current`
-- The API runs on `127.0.0.1:8787`
-- Nginx serves the frontend and reverse proxies `/api/*`
-- The database is Alibaba Cloud RDS over the VPC private endpoint
+- Deployment directory: `/opt/work-manager-clean`
+- Public static root: `/opt/work-manager-clean/public` (only `index.html`, `app.js`, `styles.css`, `assets/`)
+- API service: `127.0.0.1:8787` (PM2 app `work-manager-api`)
+- Active HTTP Nginx vhost (managed by Git): `deploy/nginx/work-manager.conf`
+- HTTPS template: `deploy/nginx/work-manager.https.conf.example`
 
 ## 1. DNS
 
-Create DNS records for the domain you want to expose:
+Point your domain to the ECS public IP (`A @` and optionally `A www`) and wait for DNS propagation.
 
-- `A @` -> `47.96.74.166`
-- `A www` -> `47.96.74.166`
+## 2. Firewall / Security Group
 
-Wait until DNS resolves publicly before requesting the certificate.
+Ensure inbound rules on the ECS security group allow only:
 
-## 2. Prepare the ECS host
+- `80/tcp` (ACME challenge + HTTP→HTTPS redirect)
+- `443/tcp` (HTTPS)
+- `22/tcp` restricted to trusted source IPs
 
-Install Nginx and Certbot:
+Do **not** expose `8787/tcp`, `8080/tcp`, or `3306/tcp` publicly.
 
-```bash
-sudo apt update
-sudo apt install -y nginx certbot python3-certbot-nginx
-```
+## 3. Production `.env`
 
-If the image is CentOS / Alibaba Cloud Linux, use the equivalent `yum` or `dnf` packages instead.
-
-Open inbound rules on the ECS security group:
-
-- `80/tcp`
-- `443/tcp`
-- keep `22/tcp` restricted to trusted source IPs
-
-## 3. Deploy the application files
-
-Recommended layout:
-
-```text
-/var/www/work-manager/
-  current/
-    index.html
-    app.js
-    styles.css
-    server/
-    package.json
-    package-lock.json
-    .env
-```
-
-Build locally before upload:
-
-```bash
-npm run build
-```
-
-On ECS:
-
-```bash
-cd /var/www/work-manager/current
-npm install --omit=dev
-```
-
-## 4. Configure environment variables
-
-Create `.env` from `.env.example` and set production values:
+Keep `/opt/work-manager-clean/.env` (`chmod 600`, outside `public/`):
 
 ```env
+HOST=127.0.0.1
 PORT=8787
-CORS_ORIGIN=https://your-domain.com
+CORS_ORIGIN=
+COOKIE_SECURE=true
+SESSION_TTL_DAYS=14
 DB_HOST=your-rds-instance.mysql.rds.aliyuncs.com
 DB_PORT=3306
 DB_USER=work_manager_app
@@ -77,78 +40,31 @@ DB_NAME=work_manager
 DB_CONNECTION_LIMIT=10
 ```
 
-`CORS_ORIGIN` should be the final HTTPS origin, not the ECS IP.
+Because the frontend and `/api` share the same origin behind Nginx, leave `CORS_ORIGIN` empty.
 
-## 5. Run the API with pm2
+## 4. PM2 Configuration
 
-Upload `deploy/pm2/ecosystem.config.cjs` to the server with the repo, then run:
+Reference config is stored in `deploy/pm2/ecosystem.config.cjs` (`cwd: "/opt/work-manager-clean"`, backoff restarts, `kill_timeout: 5000`).
 
-```bash
-cd /var/www/work-manager/current
-npx pm2 start deploy/pm2/ecosystem.config.cjs
-npx pm2 save
-npx pm2 startup
-```
+## 5. Issue TLS Certificate & Switch Nginx to HTTPS
 
-Verify:
+1. Install Certbot (`dnf install -y certbot python3-certbot-nginx` on Alibaba Cloud Linux).
+2. Issue the certificate:
+   ```bash
+   sudo certbot certonly --webroot -w /var/www/certbot -d your-domain.com
+   ```
+3. Update `deploy/nginx/work-manager.conf` in Git based on `deploy/nginx/work-manager.https.conf.example` (preserving `root /opt/work-manager-clean/public`, gzip, security headers, HSTS, rate limits, and `yihe-lingjing.locations.conf` if still co-hosted).
+4. Set `COOKIE_SECURE=true` in `/opt/work-manager-clean/.env`, then deploy via `scripts/deploy.ps1`.
+5. Validate automatic renewal:
+   ```bash
+   sudo certbot renew --dry-run
+   ```
 
-```bash
-curl http://127.0.0.1:8787/api/health
-```
+## 6. Verification
 
-## 6. Configure Nginx
+Verify publicly:
 
-Copy `deploy/nginx/work-manager.conf` to `/etc/nginx/sites-available/work-manager.conf` and replace:
-
-- `your-domain.com`
-- certificate paths after Certbot issues the certificate
-
-Enable the site:
-
-```bash
-sudo mkdir -p /var/www/certbot
-sudo cp deploy/nginx/work-manager.conf /etc/nginx/sites-available/work-manager.conf
-sudo ln -sf /etc/nginx/sites-available/work-manager.conf /etc/nginx/sites-enabled/work-manager.conf
-sudo nginx -t
-sudo systemctl reload nginx
-```
-
-At this point HTTP should redirect once the domain is pointed correctly.
-
-## 7. Issue the HTTPS certificate
-
-Run Certbot after DNS is effective and Nginx serves the domain on port 80:
-
-```bash
-sudo certbot --nginx -d your-domain.com -d www.your-domain.com
-```
-
-Then validate renewal:
-
-```bash
-sudo certbot renew --dry-run
-```
-
-## 8. Final verification
-
-Verify these paths from the public internet:
-
-- `https://your-domain.com/`
-- `https://your-domain.com/api/health`
-
-Expected API response:
-
-```json
-{
-  "ok": true,
-  "service": "work-manager-api"
-}
-```
-
-## 9. Recommended next hardening
-
-- Restrict the Node.js process to localhost only and expose only Nginx publicly
-- Remove direct public access to the API port in the ECS security group
-- Back up the RDS schema and credentials outside the instance
-- Add deployment steps for rolling updates under `/var/www/work-manager/releases`
-- Add application logs and Nginx log rotation monitoring
+- `https://your-domain.com/` → `200`
+- `https://your-domain.com/api/health/ready` → `200` (`{"ok":true,"db":"ok",...}`)
+- `https://your-domain.com/.env` and `/.git/config` → `404`
+- `Set-Cookie` on login includes `HttpOnly; SameSite=Lax; Secure`

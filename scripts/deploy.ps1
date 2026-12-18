@@ -51,7 +51,7 @@ else {
 
 Write-Host "`n--- public verification"
 $failed = $false
-$checks = [ordered]@{ "/" = @("200"); "/api/health" = @("200"); "/.env" = @("403", "404"); "/.git/config" = @("403", "404"); "/server/db.js" = @("403", "404"); "/package.json" = @("403", "404") }
+$checks = [ordered]@{ "/" = @("200"); "/api/health" = @("200"); "/api/health/ready" = @("200"); "/.env" = @("403", "404"); "/.git/config" = @("403", "404"); "/server/db.js" = @("403", "404"); "/package.json" = @("403", "404") }
 foreach ($path in $checks.Keys) {
   $code = (curl.exe -s -o NUL -w "%{http_code}" --max-time 15 "$PublicUrl$path")
   $ok = $checks[$path] -contains $code

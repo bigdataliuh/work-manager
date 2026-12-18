@@ -1,63 +1,43 @@
-# Alibaba Cloud Deployment Plan
+# Alibaba Cloud ECS Deployment Guide
 
-## Target architecture
+## Current production architecture
 
-- Frontend: OSS static website hosting, optionally fronted by CDN
-- API: ECS instance running the Node.js service in `server/index.js`
-- Database: ApsaraDB RDS for MySQL
-- Region: `cn-hangzhou`
-
-## Resources to create
-
-1. ECS instance in `cn-hangzhou`
-2. RDS MySQL instance in `cn-hangzhou`
-3. OSS bucket for the static frontend bundle
-4. CDN domain for the frontend when a custom domain is ready
-
-## Database setup
-
-1. Create database `work_manager`
-2. Create an application user with read/write permissions on that database
-3. Run `server/schema.sql`
-
-## API environment variables
-
-Copy `.env.example` to `.env` on the ECS server and set:
-
-- `PORT`
-- `CORS_ORIGIN`
-- `DB_HOST`
-- `DB_PORT`
-- `DB_USER`
-- `DB_PASSWORD`
-- `DB_NAME`
+- **Reverse proxy & static frontend**: Nginx on ECS (`80/tcp`) serves `/opt/work-manager-clean/public` directly (`index.html`, `app.js`, `styles.css`, `assets/`) and reverse-proxies `/api/` to `127.0.0.1:8787`.
+- **API service**: Node.js (`server/index.js`) managed by PM2 (`work-manager-api`), bound to `127.0.0.1:8787`.
+- **Database**: Alibaba Cloud RDS for MySQL over VPC private network.
+- **Source of truth**: Local Git repository. Releases are packaged from a committed `HEAD` and uploaded to ECS (do not rely on `git pull` on ECS).
 
 ## Local development
 
-1. Install dependencies: `npm install`
-2. Start the API: `npm run start`
-3. In a second terminal, serve the frontend: `npm run start:web`
+1. Install dependencies: `npm ci`
+2. Copy `.env.example` to `.env` and fill in local MySQL values (including `ADMIN_PASSWORD` for first boot).
+3. Start the API: `npm run dev:server`
+4. In a second terminal, build and serve the frontend (proxies `/api` to `127.0.0.1:8787`):
+   ```bash
+   npm run build
+   npm run start:web
+   ```
+5. Run quality gates before committing:
+   ```bash
+   npm run check
+   ```
 
-The frontend expects the API at `/api` by default. For local split-domain testing, set `window.WORK_MANAGER_API_BASE` before loading `app.js`.
+## Production release & deployment
 
-## OSS frontend deployment
-
-1. Run `npm run build`
-2. Upload `index.html`, `app.js`, and `styles.css` to the OSS bucket
-3. Enable static website hosting on the bucket
-4. Configure CDN or a custom domain when ready
-
-## ECS API deployment
-
-1. Install Node.js 20+
-2. Upload the repository or clone it on ECS
-3. Create `.env`
-4. Run `npm install --omit=dev`
-5. Start the API with `npm run start`
-6. Put the API behind Nginx and expose `443`
+1. Make changes locally, run `npm run check`, and commit all changes (including updated `app.js` and `index.html`).
+2. Push to `origin/main` when GitHub is reachable (backup/history).
+3. Deploy with one command:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/deploy.ps1
+   ```
+   This packages committed `HEAD` (`scripts/release.ps1`), uploads the tarball and `deploy/scripts/deploy-work-manager.sh`, installs production dependencies in a staging directory, backs up the previous release, updates `/opt/work-manager-clean` and Nginx config, restarts `work-manager-api`, verifies `/api/health/ready` and blocked sensitive paths, and rolls back automatically on failure.
+4. Roll back to the previous release if needed:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File scripts/deploy.ps1 -Rollback
+   ```
 
 ## Notes
 
-- This version is intentionally single-user and uses one canonical server-side state document
-- `localStorage` remains a local cache and backup source, not the source of truth
-- GitHub Gist should be treated as legacy backup only, not active sync storage
+- Server-only `.env` lives at `/opt/work-manager-clean/.env` (mode `600`, outside `public/`). Never commit `.env`.
+- Multi-user authentication uses `httpOnly` session cookies and MySQL-backed workspace sync with revision-based optimistic concurrency and `user_state_history`.
+- Once a domain name is attached, enable HTTPS following `docs/ecs-nginx-https.md` and `deploy/nginx/work-manager.https.conf.example`, then set `COOKIE_SECURE=true` in `.env`.

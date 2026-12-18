@@ -1,14 +1,19 @@
 {
   "name": "work_manager",
   "version": "1.0.0",
+  "private": true,
   "description": "Work manager with local cache, server-backed sync, and Alibaba Cloud deployment support.",
-  "main": "app.js",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build:web": "node scripts/build.mjs",
     "build": "npm run build:web",
-    "check": "node --check server/index.js && npm run build",
+    "lint": "eslint src server scripts test",
+    "test": "node --test test/*.test.js",
+    "check": "npm run lint && npm test && npm run build",
     "start": "node server/index.js",
-    "start:web": "py -m http.server 4173",
+    "start:web": "node scripts/dev-web.mjs",
     "dev:server": "node --watch server/index.js"
   },
   "repository": {
@@ -30,7 +35,12 @@
     "mysql2": "^3.15.2"
   },
   "devDependencies": {
+    "@eslint/js": "^9.39.5",
     "esbuild": "^0.28.0",
+    "eslint": "^9.39.5",
+    "eslint-plugin-react": "^7.37.5",
+    "eslint-plugin-react-hooks": "^7.1.1",
+    "globals": "^17.15.0",
     "react": "^19.2.5",
     "react-dom": "^19.2.5"
   }
