@@ -6,6 +6,7 @@ import {
   canAccessTeamOverview,
   canAccessUserWorkspace,
   canManageUserAccount,
+  getHierarchyRank,
   isDepartmentManager,
   isRootAdmin,
   isSuperAdmin,
@@ -163,8 +164,31 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     const lvhui = { id: 41, username: "lvhui", jobTitle: "财务部部长", role: "user", departmentId: 20, deptRole: "manager" };
     const luliqing = { id: 42, username: "luliqing", jobTitle: "财务主管", role: "user", departmentId: 20, deptRole: "member" };
     const zhangli = { id: 50, username: "zhangli", jobTitle: "市场总监", role: "user", departmentId: 70, deptRole: "manager" };
+    const shaoying = { id: 51, username: "shaoying", jobTitle: "办公室主任", role: "user", departmentId: 10, deptRole: "manager" };
+    const guoyajing = { id: 52, username: "guoyajing", jobTitle: "项目经理", role: "user", departmentId: 60, deptRole: "manager" };
     const peerMgrA = { id: 60, username: "peera", jobTitle: "副部长", role: "user", departmentId: 90, deptRole: "manager" };
     const peerMgrB = { id: 61, username: "peerb", jobTitle: "副部长", role: "user", departmentId: 90, deptRole: "manager" };
+
+    // 0. Exact 5-level company hierarchy parity verification
+    // Level 1: 董事长(10) > 总经理(15)
+    assert.equal(getHierarchyRank(chenhong), 10);
+    assert.equal(getHierarchyRank(lvshufei), 15);
+    // Level 2 peers (20): 刘海庆、张昌健、缪岑岑、张颖波
+    for (const vp of [liuhaiqing, zhangchangjian, miaocencen, zhangyingbo]) {
+      assert.equal(getHierarchyRank(vp), 20, `${vp.username} should be Level 2 (20)`);
+    }
+    // Level 3 peers (30): 邵颖、郭雅婧、张莉、张箫月、柴彧、汤林超、吕慧、姜懿珍、李勇
+    for (const head of [shaoying, guoyajing, zhangli, zhangxiaoyue, chaiyu, tanglinchao, lvhui, jiangyizhen, liyong]) {
+      assert.equal(getHierarchyRank(head), 30, `${head.username} should be Level 3 (30)`);
+    }
+    // Level 4 peers (40): 刘昊、徐秦
+    for (const subHead of [rootLiuhao, xuqin]) {
+      assert.equal(getHierarchyRank(subHead), 40, `${subHead.username} should be Level 4 (40)`);
+    }
+    // Level 5 (50): 普通员工
+    for (const staff of [chenchen, zhaoyue, luliqing]) {
+      assert.equal(getHierarchyRank(staff), 50, `${staff.username} should be Level 5 (50)`);
+    }
 
     // 1. Chairman > GM (GM cannot view or manage Chairman)
     assert.equal(canAccessUserWorkspace(chenhong, lvshufei), true);
@@ -181,6 +205,7 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     assert.equal(canAccessUserWorkspace(liuhaiqing, miaocencen, { allowedDeptIds: szSubtree }), false);
     assert.equal(canAccessUserWorkspace(zhangchangjian, liuhaiqing, { allowedDeptIds: wlSubtree }), false);
     assert.equal(canAccessUserWorkspace(miaocencen, zhangyingbo, { allowedDeptIds: hzSubtree }), false);
+    assert.equal(canAccessUserWorkspace(zhangyingbo, miaocencen, { allowedDeptIds: cwSubtree }), false);
     assert.equal(canAccessUserWorkspace(zhangli, miaocencen, { allowedDeptIds: scSubtree }), false);
     assert.equal(canAccessUserWorkspace(zhangli, zhangli, { allowedDeptIds: scSubtree }), true);
 
@@ -189,18 +214,18 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     assert.equal(canAccessUserWorkspace(chaiyu, zhangxiaoyue, { allowedDeptIds: new Set([42]) }), false);
     assert.equal(canAccessUserWorkspace(xuqin, rootLiuhao, { allowedDeptIds: new Set([52, 53, 54]) }), false);
 
-    // 4. Same-department vertical hierarchy: strictly top-down ONLY
+    // 4. Same-department vertical hierarchy: strictly top-down ONLY; peers inside same dept NEVER see each other
     // 数智产品部: 副总 刘海庆 > 部长 汤林超 > 下属二级总监 刘昊/徐秦
     assert.equal(canAccessUserWorkspace(liuhaiqing, tanglinchao, { allowedDeptIds: szSubtree }), true);
     assert.equal(canAccessUserWorkspace(tanglinchao, liuhaiqing, { allowedDeptIds: szSubtree }), false);
     assert.equal(canAccessUserWorkspace(tanglinchao, rootLiuhao, { allowedDeptIds: szSubtree }), true);
     assert.equal(canAccessUserWorkspace(tanglinchao, xuqin, { allowedDeptIds: szSubtree }), true);
 
-    // 会展事业部: 副总 缪岑岑 > 部长 姜懿珍 > 副部长 李勇 > 成员
+    // 会展事业部: 副总 缪岑岑 > (部长 姜懿珍 ⟷ 副部长 李勇 平级互不可见) > 成员
     assert.equal(canAccessUserWorkspace(miaocencen, jiangyizhen, { allowedDeptIds: hzSubtree }), true);
     assert.equal(canAccessUserWorkspace(miaocencen, liyong, { allowedDeptIds: hzSubtree }), true);
     assert.equal(canAccessUserWorkspace(jiangyizhen, miaocencen, { allowedDeptIds: hzSubtree }), false);
-    assert.equal(canAccessUserWorkspace(jiangyizhen, liyong, { allowedDeptIds: hzSubtree }), true);
+    assert.equal(canAccessUserWorkspace(jiangyizhen, liyong, { allowedDeptIds: hzSubtree }), false);
     assert.equal(canAccessUserWorkspace(jiangyizhen, chenchen, { allowedDeptIds: hzSubtree }), true);
     assert.equal(canAccessUserWorkspace(liyong, miaocencen, { allowedDeptIds: hzSubtree }), false);
     assert.equal(canAccessUserWorkspace(liyong, jiangyizhen, { allowedDeptIds: hzSubtree }), false);

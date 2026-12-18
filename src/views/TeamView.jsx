@@ -54,16 +54,24 @@ function summarizeMembers(list) {
 
 function titleRank(user) {
   const title = String(user.jobTitle || "");
-  if (title.includes("董事长")) return 0;
-  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 1;
-  if (user.isSuperAdmin && !user.departmentId) return 2;
-  if (title.includes("副总经理")) return 3;
-  if (user.deptRole === "manager" && (title.includes("财务总监") || title.includes("市场总监"))) return 4;
-  if (user.deptRole === "manager" && title.includes("部长") && !title.includes("副")) return 5;
-  if (user.deptRole === "manager" && (title.includes("院长") || title.includes("主任") || title.includes("总监"))) return 6;
-  if (user.deptRole === "manager" && title.includes("副部长")) return 7;
-  if (user.deptRole === "manager") return 8;
-  return 10;
+  if (title.includes("董事长")) return 10;
+  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 15;
+  if (user.isSuperAdmin && !user.departmentId) return 18;
+  if (title.includes("副总经理") || title.includes("财务总监")) return 20;
+  if (
+    user.deptRole === "manager" &&
+    (
+      title.includes("市场总监") ||
+      title.includes("部长") ||
+      title.includes("院长") ||
+      title.includes("主任") ||
+      title.includes("项目经理")
+    )
+  ) {
+    return 30;
+  }
+  if (user.deptRole === "manager") return 40;
+  return 50;
 }
 
 function compareMembers(a, b, sortBy, { managersFirst = false } = {}) {

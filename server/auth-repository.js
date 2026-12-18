@@ -129,22 +129,34 @@ export function isDepartmentManager(user) {
   return Boolean(user && normalizeDeptRole(user.deptRole) === "manager" && user.departmentId);
 }
 
-// Smaller rank number = strictly higher organizational authority.
-// Peers (equal rank in the same department, or managers of sibling departments) NEVER see each other.
+// 5-Level Company Hierarchy (smaller rank number = strictly higher authority):
+//   Level 1 (10 / 15): 董事长 陈虹 (10) > 总经理 吕菽菲 (15)
+//   Level 2 (20):      副总经理 / 财务总监 (平级: 刘海庆、张昌健、缪岑岑、张颖波)
+//   Level 3 (30):      部门长 (平级: 邵颖、郭雅婧、张莉、张箫月、柴彧、汤林超、吕慧、姜懿珍、李勇)
+//   Level 4 (40):      子部门负责人 (平级: 刘昊、徐秦 等)
+//   Level 5 (50):      普通员工
 export function getHierarchyRank(user) {
   if (!user) return 99;
   const title = String(user.jobTitle ?? user.job_title ?? "").trim();
   const isTopExec = Boolean(user.role === "admin" && isSuperAdmin(user) && !user.departmentId);
   if (title.includes("董事长")) return 10;
-  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 20;
-  if (isTopExec) return 25;
-  if (title.includes("副总经理")) return 30;
-  if (isDepartmentManager(user) && (title.includes("财务总监") || title.includes("市场总监"))) return 35;
-  if (isDepartmentManager(user) && title.includes("部长") && !title.includes("副")) return 40;
-  if (isDepartmentManager(user) && (title.includes("院长") || title.includes("主任") || title.includes("总监"))) return 45;
-  if (isDepartmentManager(user) && title.includes("副部长")) return 50;
-  if (isDepartmentManager(user)) return 60;
-  return 100;
+  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 15;
+  if (isTopExec) return 18;
+  if (title.includes("副总经理") || title.includes("财务总监")) return 20;
+  if (
+    isDepartmentManager(user) &&
+    (
+      title.includes("市场总监") ||
+      title.includes("部长") ||
+      title.includes("院长") ||
+      title.includes("主任") ||
+      title.includes("项目经理")
+    )
+  ) {
+    return 30;
+  }
+  if (isDepartmentManager(user)) return 40;
+  return 50;
 }
 
 export function canAccessTeamOverview(user) {
@@ -193,6 +205,9 @@ export function canAccessUserWorkspace(actor, target, { allowedDeptIds } = {}) {
     const sameDept = Number(actor.departmentId) === Number(target.departmentId);
     if (sameDept && isDepartmentManager(target)) {
       return getHierarchyRank(actor) < getHierarchyRank(target);
+    }
+    if (!sameDept && isDepartmentManager(target)) {
+      return getHierarchyRank(actor) <= getHierarchyRank(target);
     }
     return true;
   }
