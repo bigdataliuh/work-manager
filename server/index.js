@@ -35,7 +35,7 @@ import {
   listNotifications,
   markNotificationsRead
 } from "./notification-repository.js";
-import { ensureSchema, getStateMeta, getStateRecord, migrateLegacyStateToAdmin, saveStateRecord, validateStatePayload } from "./state-repository.js";
+import { ensureSchema, getStateMeta, getStateRecord, getTeamOverview, migrateLegacyStateToAdmin, saveStateRecord, validateStatePayload } from "./state-repository.js";
 
 const app = express();
 const port = Number(process.env.PORT || 8787);
@@ -393,6 +393,23 @@ app.get("/api/admin/users", requireAuth, requireAdmin, async (request, response,
   try {
     const users = await listVisibleUsers(request.user);
     response.json({ users: users.map((user) => presentUserForActor(request.user, user)) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/team/overview", requireAuth, requireAdmin, async (request, response, next) => {
+  try {
+    const visible = await listVisibleUsers(request.user);
+    const activeUsers = visible
+      .filter((user) => user.isActive)
+      .map((user) => presentUserForActor(request.user, user));
+    const datePattern = /^\d{4}-\d{2}-\d{2}$/;
+    const todayKey = datePattern.test(String(request.query.today || "")) ? String(request.query.today) : "";
+    const weekStart = datePattern.test(String(request.query.weekStart || "")) ? String(request.query.weekStart) : "";
+    const weekEnd = datePattern.test(String(request.query.weekEnd || "")) ? String(request.query.weekEnd) : "";
+    const members = await getTeamOverview(activeUsers, { todayKey, weekStart, weekEnd });
+    response.json({ members });
   } catch (error) {
     next(error);
   }

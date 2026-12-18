@@ -415,3 +415,265 @@ export function getCellItems(task, day, { includeCanceled = false } = {}) {
     : normalized;
   return visible.length ? visible : null;
 }
+
+export function shiftDayKey(day, deltaDays) {
+  const date = new Date(`${day}T00:00:00`);
+  if (Number.isNaN(date.getTime())) return "";
+  date.setDate(date.getDate() + deltaDays);
+  return dateKey(date);
+}
+
+export function diffDays(fromDay, toDay) {
+  const a = new Date(`${fromDay}T00:00:00`).getTime();
+  const b = new Date(`${toDay}T00:00:00`).getTime();
+  if (Number.isNaN(a) || Number.isNaN(b)) return 0;
+  return Math.round((b - a) / 86400000);
+}
+
+export function isValidDayKey(day) {
+  if (typeof day !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const parsed = new Date(`${day}T00:00:00`);
+  return !Number.isNaN(parsed.getTime()) && dateKey(parsed) === day;
+}
+
+export function getGreeting(hour = new Date().getHours()) {
+  if (hour < 6) return "夜深了";
+  if (hour < 11) return "早上好";
+  if (hour < 14) return "中午好";
+  if (hour < 18) return "下午好";
+  return "晚上好";
+}
+
+const AVATAR_COLORS = ["#2563EB", "#0F766E", "#7C3AED", "#D97706", "#DB2777", "#0284C7", "#059669", "#4F46E5"];
+
+export function getAvatarColor(seed = "") {
+  let hash = 0;
+  const text = String(seed || "");
+  for (let index = 0; index < text.length; index += 1) {
+    hash = (hash * 31 + text.charCodeAt(index)) >>> 0;
+  }
+  return AVATAR_COLORS[hash % AVATAR_COLORS.length];
+}
+
+export function getUserInitials(name = "") {
+  const trimmed = String(name || "").trim();
+  if (!trimmed) return "U";
+  if (/[\u4e00-\u9fa5]/.test(trimmed)) return trimmed.slice(-2);
+  return trimmed.slice(0, 2).toUpperCase();
+}
+
+export function formatPlanLine(item) {
+  if (!item) return "";
+  if (item.title && item.content) return `${item.title}（${item.content.replace(/\s+/g, " ")}）`;
+  return item.title || item.content || "";
+}
+
+/**
+ * Collect unfinished (pending/waiting) plan items from recent past days so the user can carry them over.
+ */
+export function collectUnfinishedPastPlans(tasks, todayKey, lookbackDays = 7) {
+  const startDay = shiftDayKey(todayKey, -lookbackDays);
+  const items = [];
+  for (const task of tasks || []) {
+    if (task.status === "已完成") continue;
+    for (const day of Object.keys(task.dailyActions || {})) {
+      if (day < startDay || day >= todayKey) continue;
+      const list = getCellItems(task, day, { includeCanceled: true }) || [];
+      list.forEach((item, rawIndex) => {
+        if (item.status === "pending" || item.status === "waiting") {
+          items.push({ task, day, rawIndex, item });
+        }
+      });
+    }
+  }
+  return items.sort((left, right) => right.day.localeCompare(left.day));
+}
+
+/**
+ * Generate a clean, ready-to-share daily or weekly report from workspace data.
+ */
+export function buildWorkReport(data, {
+  mode = "daily", // "daily" | "weekly"
+  dayKey,
+  weekStart,
+  weekEnd,
+  format = "chat", // "chat" | "markdown" | "compact"
+  includeUpcoming = true,
+  includeRisks = true,
+  authorName = ""
+}) {
+  const tasks = data?.tasks || [];
+  const archivedTasks = data?.archivedTasks || [];
+  const allTasks = [...tasks, ...archivedTasks];
+  const isWeekly = mode === "weekly";
+  const rangeStart = isWeekly ? weekStart : dayKey;
+  const rangeEnd = isWeekly ? weekEnd : dayKey;
+  const nextStart = isWeekly ? shiftDayKey(weekEnd, 1) : shiftDayKey(dayKey, 1);
+  const nextEnd = isWeekly ? shiftDayKey(weekEnd, 7) : shiftDayKey(dayKey, 1);
+
+  const doneItems = [];
+  const inProgressItems = [];
+  const nextPlanItems = [];
+
+  for (const task of allTasks) {
+    const isArchived = !tasks.includes(task);
+    for (const [day, ] of Object.entries(task.dailyActions || {})) {
+      const items = getCellItems(task, day) || [];
+      if (day >= rangeStart && day <= rangeEnd) {
+        items.forEach((item) => {
+          const text = formatPlanLine(item);
+          if (!text) return;
+          if (item.done || item.status === "done") {
+            doneItems.push({ task: task.name, category: task.category, day, text });
+          } else {
+            inProgressItems.push({ task: task.name, category: task.category, day, text, waiting: item.status === "waiting" });
+          }
+        });
+      }
+      if (!isArchived && includeUpcoming && day >= nextStart && day <= nextEnd) {
+        items.forEach((item) => {
+          if (item.done || item.status === "done") return;
+          const text = formatPlanLine(item);
+          if (text) nextPlanItems.push({ task: task.name, category: task.category, day, text });
+        });
+      }
+    }
+
+    if (isArchived && task.archivedAt) {
+      const archDay = dateKey(new Date(task.archivedAt));
+      if (archDay >= rangeStart && archDay <= rangeEnd) {
+        doneItems.push({ task: task.name, category: task.category, day: archDay, text: "任务已完结归档" });
+      }
+    }
+  }
+
+  const risks = [];
+  if (includeRisks) {
+    for (const task of tasks) {
+      if (task.status === "已完成") continue;
+      if (task.deadlineMode === "date" && task.deadlineDate) {
+        const delta = diffDays(rangeEnd, task.deadlineDate);
+        if (delta < 0) risks.push(`${task.name}（已逾期 ${Math.abs(delta)} 天，截止 ${task.deadlineDate}）`);
+        else if (delta <= 3) risks.push(`${task.name}（${delta === 0 ? "今日截止" : `${delta} 天后截止`}，${task.deadlineDate}）`);
+      }
+    }
+  }
+
+  const headerTitle = isWeekly
+    ? `工作周报（${rangeStart} ~ ${rangeEnd}）${authorName ? ` · ${authorName}` : ""}`
+    : `工作日报（${rangeStart}）${authorName ? ` · ${authorName}` : ""}`;
+
+  const groupByTask = (list) => {
+    const map = new Map();
+    for (const entry of list) {
+      if (!map.has(entry.task)) map.set(entry.task, []);
+      map.get(entry.task).push(entry);
+    }
+    return [...map.entries()];
+  };
+
+  const md = format === "markdown";
+  const compact = format === "compact";
+  const lines = [];
+
+  lines.push(md ? `# ${headerTitle}` : headerTitle);
+  lines.push("");
+
+  const renderSection = (title, list, emptyText) => {
+    lines.push(md ? `## ${title}` : `【${title}】`);
+    if (!list.length) {
+      lines.push(md ? `- ${emptyText}` : `  ${emptyText}`);
+      lines.push("");
+      return;
+    }
+    if (compact) {
+      list.forEach((entry, index) => {
+        const suffix = entry.waiting ? " [待跟进]" : "";
+        lines.push(`${index + 1}. [${entry.task}] ${entry.text}${suffix}`);
+      });
+    } else {
+      groupByTask(list).forEach(([taskName, entries], taskIndex) => {
+        if (entries.length === 1) {
+          const entry = entries[0];
+          const suffix = entry.waiting ? "（待跟进）" : "";
+          const prefix = md ? `- **${taskName}**：` : `${taskIndex + 1}. ${taskName}：`;
+          lines.push(`${prefix}${entry.text}${suffix}`);
+        } else {
+          lines.push(md ? `- **${taskName}**` : `${taskIndex + 1}. ${taskName}`);
+          entries.forEach((entry) => {
+            const suffix = entry.waiting ? "（待跟进）" : "";
+            const dayTag = isWeekly ? `[${formatDateInput(entry.day)}] ` : "";
+            lines.push(md ? `  - ${dayTag}${entry.text}${suffix}` : `   · ${dayTag}${entry.text}${suffix}`);
+          });
+        }
+      });
+    }
+    lines.push("");
+  };
+
+  renderSection(isWeekly ? "本周已完成" : "今日已完成", doneItems, "暂无已完成记录");
+  renderSection(isWeekly ? "推进中与待跟进" : "推进中 / 待跟进", inProgressItems, "无未完成事项");
+  if (includeUpcoming) {
+    renderSection(isWeekly ? "下周计划" : "明日计划", nextPlanItems, "暂未安排");
+  }
+  if (includeRisks && risks.length) {
+    lines.push(md ? "## 风险与临期提醒" : "【风险与临期提醒】");
+    risks.forEach((risk, index) => {
+      lines.push(md ? `- ${risk}` : `${index + 1}. ${risk}`);
+    });
+    lines.push("");
+  }
+
+  return {
+    text: lines.join("\n").trim(),
+    stats: {
+      doneCount: doneItems.length,
+      inProgressCount: inProgressItems.length,
+      nextPlanCount: nextPlanItems.length,
+      riskCount: risks.length
+    }
+  };
+}
+
+export function createSampleWorkspaceTasks(todayKey) {
+  const tomorrow = shiftDayKey(todayKey, 1);
+  const nextWeek = shiftDayKey(todayKey, 5);
+  return [
+    normalizeTask({
+      id: genId(),
+      name: "重点项目里程碑评审准备",
+      category: "紧急任务",
+      priority: "高",
+      status: "进行中",
+      responsible: "我",
+      participants: "",
+      deadlineMode: "date",
+      deadlineDate: nextWeek,
+      dailyActions: {
+        [todayKey]: [
+          { title: "汇总本周核心进展与风险清单", content: "对齐设计、开发与测试交付节点", done: false, status: "pending" },
+          { title: "确认评审会时间与参会人员", content: "", done: true, status: "done" }
+        ],
+        [tomorrow]: [
+          { title: "输出评审纪要并同步各方", content: "", done: false, status: "pending" }
+        ]
+      }
+    }),
+    normalizeTask({
+      id: genId(),
+      name: "日常协作与跨部门跟进",
+      category: "日常任务",
+      priority: "中",
+      status: "进行中",
+      responsible: "我",
+      participants: "",
+      deadlineMode: "text",
+      deadlineText: "每周五",
+      dailyActions: {
+        [todayKey]: [
+          { title: "同步部门周报要点", content: "可直接前往左侧「日报 / 周报」一键生成", done: false, status: "pending" }
+        ]
+      }
+    })
+  ];
+}

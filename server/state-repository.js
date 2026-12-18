@@ -168,6 +168,94 @@ export function validateStatePayload(state) {
   }
 }
 
+export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
+  if (!Array.isArray(users) || !users.length) return [];
+  const pool = getDbPool();
+  const ids = users.map((user) => Number(user.id)).filter((id) => Number.isInteger(id) && id > 0);
+  if (!ids.length) return [];
+
+  const [rows] = await pool.query(
+    "SELECT user_id, data_json, revision, updated_at FROM user_states WHERE user_id IN (?)",
+    [ids]
+  );
+  const byUserId = new Map(rows.map((row) => [Number(row.user_id), row]));
+
+  return users.map((user) => {
+    const row = byUserId.get(Number(user.id));
+    let state = normalizeStateShape(null);
+    if (row?.data_json) {
+      try {
+        state = normalizeStateShape(JSON.parse(row.data_json));
+      } catch {
+        state = normalizeStateShape(null);
+      }
+    }
+
+    const tasks = state.tasks || [];
+    const archivedTasks = state.archivedTasks || [];
+    let highPriorityCount = 0;
+    let overdueCount = 0;
+    let dueSoonCount = 0;
+    let todayPlanTotal = 0;
+    let todayPlanDone = 0;
+    let weekPlanTotal = 0;
+    let weekPlanDone = 0;
+
+    for (const task of tasks) {
+      if (task?.priority === "高" && task?.status !== "已完成") highPriorityCount += 1;
+      if (task?.deadlineMode === "date" && task?.deadlineDate && task?.status !== "已完成") {
+        if (todayKey && task.deadlineDate < todayKey) overdueCount += 1;
+        else if (todayKey && weekEnd && task.deadlineDate <= weekEnd) dueSoonCount += 1;
+      }
+      const daily = task?.dailyActions || {};
+      for (const [day, rawItems] of Object.entries(daily)) {
+        const items = Array.isArray(rawItems) ? rawItems : [rawItems];
+        for (const item of items) {
+          if (!item) continue;
+          const status = typeof item === "object" ? (item.status || (item.done ? "done" : "pending")) : "pending";
+          if (status === "canceled") continue;
+          const isDone = status === "done" || (typeof item === "object" && Boolean(item.done));
+          if (todayKey && day === todayKey) {
+            todayPlanTotal += 1;
+            if (isDone) todayPlanDone += 1;
+          }
+          if (weekStart && weekEnd && day >= weekStart && day <= weekEnd) {
+            weekPlanTotal += 1;
+            if (isDone) weekPlanDone += 1;
+          }
+        }
+      }
+    }
+
+    const topTasks = tasks
+      .filter((task) => task?.name && task?.status !== "已完成")
+      .slice(0, 3)
+      .map((task) => ({
+        id: task.id,
+        name: task.name,
+        category: task.category || "",
+        priority: task.priority || "中",
+        status: task.status || "进行中"
+      }));
+
+    return {
+      user,
+      revision: Number(row?.revision || 0),
+      updatedAt: row?.updated_at ? new Date(row.updated_at).toISOString() : null,
+      activeTaskCount: tasks.length,
+      archivedTaskCount: archivedTasks.length,
+      highPriorityCount,
+      overdueCount,
+      dueSoonCount,
+      todayPlanTotal,
+      todayPlanDone,
+      weekPlanTotal,
+      weekPlanDone,
+      topTasks
+    };
+  });
+}
+
 export async function getStateMeta(userId) {
   const pool = getDbPool();
   const [rows] = await pool.query("SELECT revision, updated_at FROM user_states WHERE user_id = ? LIMIT 1", [userId]);

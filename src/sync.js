@@ -72,6 +72,16 @@ export async function listAdminUsers() {
   return json.users || [];
 }
 
+export async function getTeamOverview({ today, weekStart, weekEnd } = {}) {
+  const params = new URLSearchParams();
+  if (today) params.set("today", today);
+  if (weekStart) params.set("weekStart", weekStart);
+  if (weekEnd) params.set("weekEnd", weekEnd);
+  const query = params.toString();
+  const json = await request(`/team/overview${query ? `?${query}` : ""}`);
+  return json.members || [];
+}
+
 export async function listMentionUsers() {
   const json = await request("/users");
   return json.users || [];

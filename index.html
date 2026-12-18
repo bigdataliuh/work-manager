@@ -3,15 +3,26 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-  <title>工作管理系统</title>
-  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>📋</text></svg>">
-  <link rel="stylesheet" href="./styles.css?v=874b2a81bf">
+  <title>江苏文创 · 工作台</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232563EB'/><path d='M9 16.5l4.5 4.5 9.5-9.5' stroke='white' stroke-width='3' stroke-linecap='round' stroke-linejoin='round' fill='none'/></svg>">
+  <script>
+    (function () {
+      try {
+        var mode = localStorage.getItem("work-mgr-theme") || "system";
+        var dark = mode === "dark" || (mode === "system" && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        document.documentElement.dataset.theme = dark ? "dark" : "light";
+        var density = localStorage.getItem("work-mgr-density") || "comfortable";
+        document.documentElement.dataset.density = density;
+      } catch (e) {}
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css?v=2ace8ae745">
 </head>
 <body>
   <div id="app"></div>
-<script>
-  window.WORK_MANAGER_API_BASE = "/api";
-</script>
-  <script src="./app.js?v=7406d9d539"></script>
+  <script>
+    window.WORK_MANAGER_API_BASE = "/api";
+  </script>
+  <script src="./app.js?v=c46515286d"></script>
 </body>
 </html>

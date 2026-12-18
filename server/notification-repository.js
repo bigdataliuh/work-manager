@@ -2,12 +2,28 @@ import crypto from "node:crypto";
 
 import { getDbPool } from "./db.js";
 
+function parseSourceLocation(sourceType, sourceKey) {
+  const parts = String(sourceKey || "").split(":");
+  // task format: `${workspaceUserId}:task:${taskId}:${signature}`
+  // plan format: `${workspaceUserId}:plan:${taskId}:${day}:${index}:${signature}`
+  if (sourceType === "task" && parts.length >= 4) {
+    return { sourceTaskId: parts[2] || null, sourceDay: null };
+  }
+  if (sourceType === "plan" && parts.length >= 6) {
+    return { sourceTaskId: parts[2] || null, sourceDay: parts[3] || null };
+  }
+  return { sourceTaskId: null, sourceDay: null };
+}
+
 function normalizeNotification(row) {
   if (!row) return null;
+  const location = parseSourceLocation(row.source_type, row.source_key);
   return {
     id: Number(row.id),
     sourceKey: row.source_key,
     sourceType: row.source_type,
+    sourceTaskId: location.sourceTaskId,
+    sourceDay: location.sourceDay,
     sourceTitle: row.source_title,
     sourceContent: row.source_content,
     sourceMeta: row.source_meta,

@@ -2,17 +2,23 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  buildWorkReport,
+  collectUnfinishedPastPlans,
   createEmptyPlanItem,
+  createSampleWorkspaceTasks,
   dateKey,
   defaultData,
+  diffDays,
   formatDeadline,
   getCellItems,
   getMonday,
+  isValidDayKey,
   normalizeData,
   normalizePlanItem,
   normalizePlanItems,
   normalizeTask,
   sameContent,
+  shiftDayKey,
   sortTasks,
   updateTimestamp
 } from "../src/data.js";
@@ -95,5 +101,61 @@ describe("data normalization and helpers", () => {
     const next = updateTimestamp(base);
     assert.strictEqual(next.tasks[0], base.tasks[0]);
     assert.ok(next._lastModified >= base._lastModified);
+  });
+
+  test("shiftDayKey, diffDays, and strict isValidDayKey", () => {
+    assert.equal(shiftDayKey("2026-12-18", 1), "2026-12-19");
+    assert.equal(shiftDayKey("2026-12-18", -7), "2026-12-11");
+    assert.equal(diffDays("2026-12-18", "2026-12-21"), 3);
+    assert.equal(diffDays("2026-12-18", "2026-12-16"), -2);
+    assert.equal(isValidDayKey("2026-12-18"), true);
+    assert.equal(isValidDayKey("2026-02-31"), false);
+    assert.equal(isValidDayKey("bad"), false);
+  });
+
+  test("collectUnfinishedPastPlans finds pending and waiting items from lookback window only", () => {
+    const tasks = [
+      normalizeTask({
+        id: "t1",
+        name: "Project A",
+        dailyActions: {
+          "2026-12-17": [
+            { title: "Pending yesterday", content: "", status: "pending", done: false },
+            { title: "Done yesterday", content: "", status: "done", done: true },
+            { title: "Waiting yesterday", content: "", status: "waiting", done: false },
+            { title: "Canceled yesterday", content: "", status: "canceled", done: false }
+          ],
+          "2026-12-18": [{ title: "Today item", content: "", status: "pending", done: false }],
+          "2026-11-01": [{ title: "Old item", content: "", status: "pending", done: false }]
+        }
+      })
+    ];
+    const found = collectUnfinishedPastPlans(tasks, "2026-12-18", 7);
+    assert.equal(found.length, 2);
+    assert.deepEqual(found.map((f) => f.item.title), ["Pending yesterday", "Waiting yesterday"]);
+  });
+
+  test("buildWorkReport compiles done, in-progress, upcoming, and overdue risks", () => {
+    const sample = normalizeData({
+      tasks: [
+        ...createSampleWorkspaceTasks("2026-12-18"),
+        { id: "overdue-1", name: "Overdue Task", deadlineMode: "date", deadlineDate: "2026-12-15", status: "进行中" }
+      ]
+    });
+    const report = buildWorkReport(sample, {
+      mode: "daily",
+      dayKey: "2026-12-18",
+      weekStart: "2026-12-14",
+      weekEnd: "2026-12-20",
+      format: "markdown",
+      authorName: "张三"
+    });
+    assert.equal(report.stats.doneCount, 1);
+    assert.equal(report.stats.inProgressCount, 2);
+    assert.equal(report.stats.nextPlanCount, 1);
+    assert.equal(report.stats.riskCount, 1);
+    assert.match(report.text, /# 工作日报（2026-12-18） · 张三/);
+    assert.match(report.text, /确认评审会时间与参会人员/);
+    assert.match(report.text, /Overdue Task（已逾期 3 天/);
   });
 });

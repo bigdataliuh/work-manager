@@ -2,14 +2,13 @@ import React, { useCallback, useEffect, useMemo, useReducer, useRef, useState } 
 import { createRoot } from "react-dom/client";
 import {
   clearUserCaches,
-  createEmptyPlanItem,
-  createEmptyTask,
+  createSampleWorkspaceTasks,
   dateKey,
-  dayLabel,
   defaultData,
+  diffDays,
   fmtDate,
-  formatDateInput,
   formatDeadline,
+  genId,
   getCellItems,
   getMonday,
   loadBackup,
@@ -18,10 +17,9 @@ import {
   normalizeTask,
   purgeLegacyStorage,
   saveBackup,
+  shiftDayKey,
   sortTasks,
-  updateTimestamp,
-  catColor,
-  genId
+  updateTimestamp
 } from "./data.js";
 import {
   changePassword,
@@ -40,14 +38,36 @@ import {
   resetAdminUserPassword,
   updateAdminUser
 } from "./sync.js";
+import { usePreferences } from "./useTheme.js";
 import { useWorkspaceSync } from "./useWorkspaceSync.js";
-import { DesktopTaskRow } from "./DesktopTaskRow.jsx";
-import { ConfirmDialog, MentionPicker, Modal, MobileView, TaskForm, ToastStack } from "./components.jsx";
+import { Icon } from "./components/Icons.jsx";
+import { NotificationsDrawer } from "./components/NotificationsDrawer.jsx";
+import { PlanDrawer } from "./components/PlanDrawer.jsx";
+import { TaskDrawer } from "./components/TaskDrawer.jsx";
+import { Avatar, CommandPalette, ConfirmDialog, ToastStack } from "./components/UI.jsx";
+import { ArchiveView } from "./views/ArchiveView.jsx";
+import { LoadingScreen, LoginView, ServiceUnavailableScreen } from "./views/LoginView.jsx";
+import { MobileShell } from "./views/MobileShell.jsx";
+import { ReportView } from "./views/ReportView.jsx";
+import { SettingsView } from "./views/SettingsView.jsx";
+import { TasksView } from "./views/TasksView.jsx";
+import { TeamView } from "./views/TeamView.jsx";
+import { TodayView } from "./views/TodayView.jsx";
+import { WeekView } from "./views/WeekView.jsx";
+
+function resolveRawIndex(task, day, index, isVisibleIndex) {
+  const allItems = getCellItems(task, day, { includeCanceled: true });
+  if (!allItems) return -1;
+  if (!isVisibleIndex) return index >= 0 && index < allItems.length ? index : -1;
+  const visibleIndexes = allItems
+    .map((item, idx) => (item.status === "canceled" ? -1 : idx))
+    .filter((idx) => idx >= 0);
+  return visibleIndexes[index] ?? -1;
+}
 
 function dataReducer(state, action) {
   switch (action.type) {
     case "loadRemote":
-      // Data coming from the server or local cache: keep its timestamp, it is not a local edit.
       return normalizeData(action.data);
 
     case "replace":
@@ -100,15 +120,28 @@ function dataReducer(state, action) {
       });
 
     case "saveCellItems": {
-      const normalizedItems = normalizePlanItems(action.items);
+      const normalized = normalizePlanItems(action.items);
       return updateTimestamp({
         ...state,
         tasks: state.tasks.map((task) => {
           if (task.id !== action.taskId) return task;
-          const nextDailyActions = { ...task.dailyActions };
-          if (normalizedItems.length) nextDailyActions[action.day] = normalizedItems;
-          else delete nextDailyActions[action.day];
-          return { ...task, dailyActions: nextDailyActions };
+          const nextDaily = { ...task.dailyActions };
+          if (normalized.length) nextDaily[action.day] = normalized;
+          else delete nextDaily[action.day];
+          return { ...task, dailyActions: nextDaily };
+        })
+      });
+    }
+
+    case "quickAddPlan": {
+      const added = normalizePlanItems([{ title: action.title, content: "", done: false, status: "pending" }]);
+      if (!added.length) return state;
+      return updateTimestamp({
+        ...state,
+        tasks: state.tasks.map((task) => {
+          if (task.id !== action.taskId) return task;
+          const existing = getCellItems(task, action.day, { includeCanceled: true }) || [];
+          return { ...task, dailyActions: { ...task.dailyActions, [action.day]: [...existing, ...added] } };
         })
       });
     }
@@ -119,13 +152,10 @@ function dataReducer(state, action) {
         tasks: state.tasks.map((task) => {
           if (task.id !== action.taskId) return task;
           const allItems = getCellItems(task, action.day, { includeCanceled: true });
-          const visibleIndexes = allItems
-            ?.map((item, index) => (item.status === "canceled" ? -1 : index))
-            .filter((index) => index >= 0);
-          const targetIndex = visibleIndexes?.[action.index];
-          if (!allItems || targetIndex === undefined) return task;
-          const nextItems = allItems.map((item, index) => {
-            if (index !== targetIndex) return item;
+          const targetIndex = resolveRawIndex(task, action.day, action.index, true);
+          if (!allItems || targetIndex < 0) return task;
+          const nextItems = allItems.map((item, idx) => {
+            if (idx !== targetIndex) return item;
             const nextDone = item.status !== "done";
             return {
               ...item,
@@ -140,37 +170,105 @@ function dataReducer(state, action) {
       });
 
     case "moveCellItem": {
-      const targetDay = action.targetDay || getNextDayKey(action.day);
+      const targetDay = action.targetDay || shiftDayKey(action.day, 1);
       if (!targetDay) return state;
-
       return updateTimestamp({
         ...state,
         tasks: state.tasks.map((task) => {
           if (task.id !== action.taskId) return task;
           const items = action.items || getCellItems(task, action.day, { includeCanceled: true });
-          if (!items || !items[action.index]) return task;
-
-          const itemToMove = {
-            ...items[action.index],
+          const rawIdx = action.items ? action.index : resolveRawIndex(task, action.day, action.index, Boolean(action.visibleIndex));
+          if (!items || rawIdx < 0 || !items[rawIdx]) return task;
+          const moved = {
+            ...items[rawIdx],
             done: false,
             status: "pending",
             handledAt: new Date().toISOString(),
             handledReason: action.reason || "deferred",
             deferredFrom: action.day
           };
-          const remainingItems = items.filter((_, index) => index !== action.index);
-          const targetDayItems = getCellItems(task, targetDay, { includeCanceled: true }) || [];
-          const nextDailyActions = {
-            ...task.dailyActions,
-            [targetDay]: [...targetDayItems, itemToMove]
-          };
-
-          if (remainingItems.length) nextDailyActions[action.day] = remainingItems;
-          else delete nextDailyActions[action.day];
-
-          return { ...task, dailyActions: nextDailyActions };
+          const remaining = items.filter((_, idx) => idx !== rawIdx);
+          const targetExisting = getCellItems(task, targetDay, { includeCanceled: true }) || [];
+          const nextDaily = { ...task.dailyActions, [targetDay]: [...targetExisting, moved] };
+          if (remaining.length) nextDaily[action.day] = remaining;
+          else delete nextDaily[action.day];
+          return { ...task, dailyActions: nextDaily };
         })
       });
+    }
+
+    case "movePlanAcross": {
+      const { fromTaskId, fromDay, visibleIndex, toTaskId, toDay } = action;
+      const fromTask = state.tasks.find((t) => t.id === fromTaskId);
+      const toTask = state.tasks.find((t) => t.id === toTaskId);
+      if (!fromTask || !toTask) return state;
+      const allFrom = getCellItems(fromTask, fromDay, { includeCanceled: true });
+      const rawIdx = resolveRawIndex(fromTask, fromDay, visibleIndex, true);
+      if (!allFrom || rawIdx < 0) return state;
+      const moved = {
+        ...allFrom[rawIdx],
+        handledAt: new Date().toISOString(),
+        handledReason: "drag_rescheduled",
+        ...(fromDay !== toDay ? { deferredFrom: fromDay } : {})
+      };
+      const remainingFrom = allFrom.filter((_, idx) => idx !== rawIdx);
+
+      return updateTimestamp({
+        ...state,
+        tasks: state.tasks.map((task) => {
+          if (fromTaskId === toTaskId && task.id === fromTaskId) {
+            const targetExisting = getCellItems(task, toDay, { includeCanceled: true }) || [];
+            const nextDaily = { ...task.dailyActions, [toDay]: [...targetExisting, moved] };
+            if (remainingFrom.length) nextDaily[fromDay] = remainingFrom;
+            else delete nextDaily[fromDay];
+            return { ...task, dailyActions: nextDaily };
+          }
+          if (task.id === fromTaskId) {
+            const nextDaily = { ...task.dailyActions };
+            if (remainingFrom.length) nextDaily[fromDay] = remainingFrom;
+            else delete nextDaily[fromDay];
+            return { ...task, dailyActions: nextDaily };
+          }
+          if (task.id === toTaskId) {
+            const targetExisting = getCellItems(task, toDay, { includeCanceled: true }) || [];
+            return { ...task, dailyActions: { ...task.dailyActions, [toDay]: [...targetExisting, moved] } };
+          }
+          return task;
+        })
+      });
+    }
+
+    case "carryOverBatch": {
+      const { targetDay, lookbackDays = 7 } = action;
+      const startDay = shiftDayKey(targetDay, -lookbackDays);
+      let changed = false;
+      const nextTasks = state.tasks.map((task) => {
+        if (task.status === "已完成") return task;
+        const nextDaily = { ...task.dailyActions };
+        const toMove = [];
+        for (const day of Object.keys(nextDaily)) {
+          if (day < startDay || day >= targetDay) continue;
+          const all = getCellItems(task, day, { includeCanceled: true }) || [];
+          const keep = [];
+          for (const item of all) {
+            if (item.status === "pending" || item.status === "waiting") {
+              toMove.push({ ...item, status: "pending", done: false, deferredFrom: day, handledReason: "carry_over", handledAt: new Date().toISOString() });
+            } else {
+              keep.push(item);
+            }
+          }
+          if (keep.length !== all.length) {
+            changed = true;
+            if (keep.length) nextDaily[day] = keep;
+            else delete nextDaily[day];
+          }
+        }
+        if (!toMove.length) return task;
+        const existingTarget = getCellItems(task, targetDay, { includeCanceled: true }) || [];
+        nextDaily[targetDay] = [...existingTarget, ...toMove];
+        return { ...task, dailyActions: nextDaily };
+      });
+      return changed ? updateTimestamp({ ...state, tasks: nextTasks }) : state;
     }
 
     default:
@@ -178,74 +276,87 @@ function dataReducer(state, action) {
   }
 }
 
-function getNextDayKey(day) {
-  const date = new Date(`${day}T00:00:00`);
-  if (Number.isNaN(date.getTime())) return "";
-  date.setDate(date.getDate() + 1);
-  return dateKey(date);
-}
-
-function makeEditorItem(item = null) {
-  return { ...(item || createEmptyPlanItem()), _editorKey: genId() };
-}
-
-function withEditorKeys(items) {
-  return items?.length ? items.map((item) => makeEditorItem(item)) : [makeEditorItem()];
-}
-
-function createToast(message, type = "success") {
-  return { id: genId(), message, type };
-}
-
 function App() {
+  const preferences = usePreferences();
   const [data, rawDispatch] = useReducer(dataReducer, undefined, defaultData);
+  const [view, setView] = useState(() => preferences.homeView || "today");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => window.innerWidth <= 1120);
   const [weekOffset, setWeekOffset] = useState(0);
   const [filterCat, setFilterCat] = useState("全部");
   const [desktopVisibility, setDesktopVisibility] = useState("active");
-  const [showAdd, setShowAdd] = useState(false);
-  const [showArchive, setShowArchive] = useState(false);
-  const [archiveQuery, setArchiveQuery] = useState("");
-  const [archiveCategory, setArchiveCategory] = useState("全部");
-  const [archiveSort, setArchiveSort] = useState("latest");
-  const [archiveDetailTask, setArchiveDetailTask] = useState(null);
-  const [showSettings, setShowSettings] = useState(false);
-  const [editTask, setEditTask] = useState(null);
-  const [editCell, setEditCell] = useState(null);
-  const [cellItems, setCellItems] = useState(() => [makeEditorItem()]);
-  const [expandedCell, setExpandedCell] = useState(null);
-  const [newTask, setNewTask] = useState(() => createEmptyTask());
+  const [collapsedCategories, setCollapsedCategories] = useState({});
   const [searchQuery, setSearchQuery] = useState("");
-  const [isMobile, setIsMobile] = useState(() => window.innerWidth <= 768);
   const [todayKey, setTodayKey] = useState(() => dateKey(new Date()));
   const [mobileDay, setMobileDay] = useState(() => dateKey(new Date()));
-  const [toasts, setToasts] = useState([]);
-  const [confirmState, setConfirmState] = useState(null);
-  const [backupInfo, setBackupInfo] = useState(null);
-  const [collapsedCategories, setCollapsedCategories] = useState({});
+  const [isMobile, setIsMobile] = useState(() => window.innerWidth <= 768);
+
+  // Auth & workspace
   const [authStatus, setAuthStatus] = useState("loading");
   const [currentUser, setCurrentUser] = useState(null);
   const [workspaceUser, setWorkspaceUser] = useState(null);
-  const [loginForm, setLoginForm] = useState({ username: "", password: "" });
   const [loginError, setLoginError] = useState("");
-  const [passwordForm, setPasswordForm] = useState({ currentPassword: "", newPassword: "", confirmPassword: "" });
+  const [loginBusy, setLoginBusy] = useState(false);
   const [adminUsers, setAdminUsers] = useState([]);
-  const [adminUserForm, setAdminUserForm] = useState({ username: "", displayName: "", password: "", role: "user", adminLevel: 3 });
   const [mentionUsers, setMentionUsers] = useState([]);
   const [notifications, setNotifications] = useState([]);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
-  const [showNotifications, setShowNotifications] = useState(false);
-  const fileRef = useRef(null);
-  const todayColRef = useRef(null);
-  const editCellInitialRef = useRef("");
 
+  // Drawers, modals, command palette, toasts
+  const [taskDrawer, setTaskDrawer] = useState({ open: false, mode: "create", task: null });
+  const [planDrawer, setPlanDrawer] = useState({ open: false, taskId: null, day: null });
+  const [showNotifications, setShowNotifications] = useState(false);
+  const [showCommandPalette, setShowCommandPalette] = useState(false);
+  const [highlightedTaskId, setHighlightedTaskId] = useState(null);
+  const [confirmState, setConfirmState] = useState(null);
+  const [toasts, setToasts] = useState([]);
+  const [backupInfo, setBackupInfo] = useState(null);
+
+  const todayColRef = useRef(null);
+  const undoStackRef = useRef([]);
+  const dataRef = useRef(data);
+  dataRef.current = data;
+  const pendingJumpRef = useRef(null);
+
+  const isAdmin = currentUser?.role === "admin";
+  const isSuperAdmin = currentUser?.role === "admin" && currentUser?.username === "admin";
   const workspaceId = workspaceUser ? String(workspaceUser.id) : null;
   const backupOwner = currentUser && workspaceId ? `${currentUser.id}:${workspaceId}` : null;
+  const isImpersonating = Boolean(currentUser && workspaceUser && workspaceUser.id !== currentUser.id);
+
+  const dismissToast = useCallback((id) => {
+    setToasts((current) => current.filter((item) => item.id !== id));
+  }, []);
+
+  const pushToast = useCallback((message, type = "success", { onUndo } = {}) => {
+    const id = genId();
+    setToasts((current) => [...current.slice(-3), { id, message, type, onUndo }]);
+    window.setTimeout(() => {
+      setToasts((current) => current.filter((item) => item.id !== id));
+    }, onUndo ? 5200 : 3200);
+  }, []);
 
   const sync = useWorkspaceSync({
     userId: currentUser ? String(currentUser.id) : null,
     workspaceId,
     data,
-    loadRemote: (next) => rawDispatch({ type: "loadRemote", data: next }),
+    loadRemote: (next) => {
+      rawDispatch({ type: "loadRemote", data: next });
+      // Check if we had a pending deep-link jump from a notification after switching workspace
+      if (pendingJumpRef.current) {
+        const target = pendingJumpRef.current;
+        pendingJumpRef.current = null;
+        window.setTimeout(() => {
+          setHighlightedTaskId(target.taskId);
+          window.setTimeout(() => setHighlightedTaskId(null), 2200);
+          if (target.day && next.tasks?.some((t) => t.id === target.taskId)) {
+            setPlanDrawer({ open: true, taskId: target.taskId, day: target.day });
+          } else {
+            const found = next.tasks?.find((t) => t.id === target.taskId);
+            if (found) setTaskDrawer({ open: true, mode: "edit", task: found });
+          }
+        }, 120);
+      }
+    },
     onBackup: (snapshot, reason) => {
       if (!backupOwner) return;
       saveBackup(backupOwner, snapshot, reason);
@@ -254,42 +365,27 @@ function App() {
     onNotice: (message) => pushToast(message, "success")
   });
 
-  const pushToast = useCallback((message, type = "success") => {
-    const toast = createToast(message, type);
-    setToasts((current) => [...current.slice(-4), toast]);
-    window.setTimeout(() => setToasts((current) => current.filter((item) => item.id !== toast.id)), 3200);
-  }, []);
-
   const { markDirty } = sync;
 
-  // Every action except loading remote data is a local edit that must be synced.
-  const dispatch = useCallback((action) => {
-    if (action.type !== "loadRemote") markDirty();
+  const dispatch = useCallback((action, { recordUndo = true } = {}) => {
+    if (action.type !== "loadRemote") {
+      if (recordUndo) {
+        undoStackRef.current = [...undoStackRef.current.slice(-19), dataRef.current];
+      }
+      markDirty();
+    }
     rawDispatch(action);
   }, [markDirty]);
 
-  const handleOpenEditTask = useCallback((task) => {
-    setEditTask({ ...task });
-  }, []);
-
-  const handleToggleItemDone = useCallback((taskId, day, index) => {
-    dispatch({ type: "toggleItemDone", taskId, day, index });
-  }, [dispatch]);
-
-  const handleOpenCellEditor = useCallback((taskId, day, items) => {
-    const initial = withEditorKeys(items);
-    editCellInitialRef.current = JSON.stringify(normalizePlanItems(initial));
-    setEditCell({ taskId, day });
-    setCellItems(initial);
-  }, []);
-
-  const handleToggleExpand = useCallback((taskId, day) => {
-    setExpandedCell(taskId && day ? { taskId, day } : null);
-  }, []);
-
-  function applyStateUpdate(updater) {
-    dispatch({ type: "replace", data: updater(data) });
-  }
+  const handleUndo = useCallback(() => {
+    if (!undoStackRef.current.length) return false;
+    const previous = undoStackRef.current[undoStackRef.current.length - 1];
+    undoStackRef.current = undoStackRef.current.slice(0, -1);
+    markDirty();
+    rawDispatch({ type: "replace", data: previous });
+    pushToast("已撤销上一步操作", "success");
+    return true;
+  }, [markDirty, pushToast]);
 
   function recordBackup(snapshot, reason) {
     if (!backupOwner) return;
@@ -297,42 +393,30 @@ function App() {
     setBackupInfo(loadBackup(backupOwner));
   }
 
-  function backupAndApply(reason, updater) {
-    recordBackup(data, reason);
-    applyStateUpdate(updater);
+  function askConfirm(config) {
+    setConfirmState(config);
   }
 
-  const isAdmin = currentUser?.role === "admin";
-  const isSuperAdmin = currentUser?.role === "admin" && currentUser?.username === "admin";
-
-  async function refreshMentionUsers() {
-    const users = await listMentionUsers();
-    setMentionUsers(users);
-    return users;
-  }
-
-  async function refreshNotifications() {
-    const result = await listNotifications();
-    setNotifications(result.notifications);
-    setUnreadNotifications(result.unreadCount);
-    return result;
-  }
-
-  async function refreshAdminUsers() {
-    if (!isAdmin) return [];
-    const users = await listAdminUsers();
-    setAdminUsers(users);
-    setWorkspaceUser((current) => {
-      if (!current) return current;
-      return users.find((user) => user.id === current.id) || current;
-    });
-    return users;
-  }
+  // ---- Auth & Auxiliary Data ----
 
   const activateUserSession = useCallback((user) => {
     setCurrentUser(user);
     setWorkspaceUser(user);
     setAuthStatus("authenticated");
+  }, []);
+
+  const refreshNotifications = useCallback(async () => {
+    const result = await listNotifications();
+    setNotifications(result.notifications);
+    setUnreadNotifications(result.unreadCount);
+    return result;
+  }, []);
+
+  const refreshAdminUsers = useCallback(async () => {
+    const users = await listAdminUsers();
+    setAdminUsers(users);
+    setWorkspaceUser((current) => (current ? (users.find((u) => u.id === current.id) || current) : current));
+    return users;
   }, []);
 
   const loadAuxiliaryData = useCallback(async (user, isActive = () => true) => {
@@ -342,262 +426,21 @@ function App() {
       user.role === "admin" ? listAdminUsers() : Promise.resolve(null)
     ]);
     if (!isActive()) return;
-    const [mentions, notificationResult, admins] = results;
+    const [mentions, notifRes, admins] = results;
     if (mentions.status === "fulfilled") setMentionUsers(mentions.value);
-    if (notificationResult.status === "fulfilled") {
-      setNotifications(notificationResult.value.notifications);
-      setUnreadNotifications(notificationResult.value.unreadCount);
+    if (notifRes.status === "fulfilled") {
+      setNotifications(notifRes.value.notifications);
+      setUnreadNotifications(notifRes.value.unreadCount);
     }
     if (admins.status === "fulfilled" && admins.value) setAdminUsers(admins.value);
-    if (results.some((result) => result.status === "rejected")) {
-      results.filter((result) => result.status === "rejected").forEach((result) => console.error(result.reason));
-      pushToast("部分数据加载失败，可稍后刷新重试", "warning");
+    if (results.some((r) => r.status === "rejected")) {
+      pushToast("部分协作数据加载失败，可稍后刷新重试", "warning");
     }
   }, [pushToast]);
-
-  async function handleLogin(event) {
-    event.preventDefault();
-    setLoginError("");
-    setAuthStatus("loading");
-
-    let user;
-    try {
-      user = await login(loginForm.username, loginForm.password);
-    } catch (error) {
-      console.error(error);
-      setAuthStatus("anonymous");
-      setLoginError(
-        error?.status === 401
-          ? "账号或密码不正确"
-          : error?.status === 429
-            ? "尝试次数过多，请 15 分钟后再试"
-            : "登录失败，请检查网络后重试"
-      );
-      return;
-    }
-
-    activateUserSession(user);
-    setLoginForm({ username: "", password: "" });
-    await loadAuxiliaryData(user);
-  }
-
-  async function handleLogout() {
-    const synced = await sync.flushNow();
-    if (!synced) {
-      pushToast("还有未同步的修改，已保存在本机，下次登录会自动同步", "warning");
-    }
-
-    try {
-      await logout();
-    } catch (error) {
-      console.error(error);
-    }
-
-    if (currentUser) clearUserCaches(String(currentUser.id), { keepDirty: true });
-    setCurrentUser(null);
-    setWorkspaceUser(null);
-    setAdminUsers([]);
-    setMentionUsers([]);
-    setNotifications([]);
-    setUnreadNotifications(0);
-    setShowNotifications(false);
-    setShowSettings(false);
-    setBackupInfo(null);
-    setAuthStatus("anonymous");
-    rawDispatch({ type: "loadRemote", data: defaultData() });
-  }
-
-  function switchWorkspaceUser(user) {
-    if (!user || user.id === workspaceUser?.id) return;
-    setWorkspaceUser(user);
-    setShowArchive(false);
-    setShowAdd(false);
-    setEditTask(null);
-    setEditCell(null);
-    setExpandedCell(null);
-    pushToast(`已切换到 ${user.displayName || user.username} 的工作台`, "warning");
-  }
-
-  async function handleChangePassword(event) {
-    event.preventDefault();
-    if (passwordForm.newPassword.length < 8) {
-      pushToast("新密码至少 8 位", "warning");
-      return;
-    }
-    if (passwordForm.newPassword !== passwordForm.confirmPassword) {
-      pushToast("两次输入的新密码不一致", "warning");
-      return;
-    }
-    try {
-      await changePassword(passwordForm.currentPassword, passwordForm.newPassword);
-      setPasswordForm({ currentPassword: "", newPassword: "", confirmPassword: "" });
-      pushToast("密码已修改，其他设备上的登录已失效");
-    } catch (error) {
-      console.error(error);
-      pushToast(error?.payload?.code === "INVALID_CURRENT_PASSWORD" ? "当前密码不正确" : error.message || "密码修改失败", "error");
-    }
-  }
-
-  async function handleCreateAdminUser(event) {
-    event.preventDefault();
-    try {
-      await createAdminUser(isSuperAdmin ? adminUserForm : { ...adminUserForm, role: "user", adminLevel: undefined });
-      setAdminUserForm({ username: "", displayName: "", password: "", role: "user", adminLevel: 3 });
-      await refreshAdminUsers();
-      pushToast("账号已创建");
-    } catch (error) {
-      console.error(error);
-      pushToast(error.message || "账号创建失败", "error");
-    }
-  }
-
-  async function handleToggleUserActive(user) {
-    if (user.id === currentUser?.id) {
-      pushToast("不能停用当前登录账号", "warning");
-      return;
-    }
-    if (!canManageListedUser(user)) {
-      pushToast("不能管理该管理员账号", "warning");
-      return;
-    }
-
-    try {
-      await updateAdminUser(user.id, { isActive: !user.isActive, role: user.role, adminLevel: user.adminLevel, displayName: user.displayName });
-      await refreshAdminUsers();
-      pushToast(user.isActive ? "账号已停用" : "账号已启用", "warning");
-    } catch (error) {
-      console.error(error);
-      pushToast("账号状态更新失败", "error");
-    }
-  }
-
-  function handleDeleteAdminUser(user) {
-    if (user.id === currentUser?.id) {
-      pushToast("不能删除当前登录账号", "warning");
-      return;
-    }
-    if (!canManageListedUser(user)) {
-      pushToast("不能删除该管理员账号", "warning");
-      return;
-    }
-
-    askConfirm({
-      title: "删除账号",
-      message: `确认删除 ${user.displayName || user.username}？该账号的工作台数据、登录会话和相关通知会一并删除。`,
-      confirmLabel: "确认删除",
-      confirmTone: "danger",
-      onConfirm: async () => {
-        try {
-          await deleteAdminUser(user.id);
-          const users = await refreshAdminUsers();
-          await refreshMentionUsers();
-          if (workspaceUser?.id === user.id) {
-            switchWorkspaceUser(users.find((item) => item.id === currentUser?.id) || currentUser);
-          }
-          setConfirmState(null);
-          pushToast("账号已删除", "warning");
-        } catch (error) {
-          console.error(error);
-          setConfirmState(null);
-          pushToast(error.message || "账号删除失败", "error");
-        }
-      }
-    });
-  }
-
-  async function handleResetUserPassword(user) {
-    if (!canManageListedUser(user)) {
-      pushToast("不能重置该管理员账号密码", "warning");
-      return;
-    }
-
-    const password = window.prompt(`输入 ${user.displayName || user.username} 的新密码，至少 8 位`);
-    if (!password) return;
-
-    try {
-      await resetAdminUserPassword(user.id, password);
-      await refreshAdminUsers();
-      pushToast("密码已重置");
-    } catch (error) {
-      console.error(error);
-      pushToast(error.message || "密码重置失败", "error");
-    }
-  }
-
-  function canManageListedUser(user) {
-    return isSuperAdmin || user.role !== "admin";
-  }
-
-  function adminRoleLabel(user) {
-    if (user.role !== "admin") return "普通用户";
-    if (!isSuperAdmin) return "管理员";
-    const levelLabels = {
-      1: "一级管理员",
-      2: "二级管理员",
-      3: "三级管理员"
-    };
-    return levelLabels[user.adminLevel] || "三级管理员";
-  }
-
-  function planItemStatusLabel(item) {
-    if (item.status === "done" || item.done) return "已完成";
-    if (item.status === "waiting") return "待跟进";
-    if (item.status === "canceled") return "已取消";
-    return "待办";
-  }
-
-  async function openNotifications() {
-    setShowNotifications(true);
-    try {
-      const result = await refreshNotifications();
-      if (result.unreadCount > 0) {
-        await markNotificationsRead();
-        await refreshNotifications();
-      }
-    } catch (error) {
-      console.error(error);
-      pushToast("通知加载失败", "error");
-    }
-  }
-
-  async function handleCompleteNotification(notification) {
-    try {
-      await completeNotification(notification.id);
-      await refreshNotifications();
-      pushToast("已通知相关成员任务完成");
-    } catch (error) {
-      console.error(error);
-      pushToast(error.message || "任务完成通知失败", "error");
-    }
-  }
-
-  async function handleCompleteMentionTask(task) {
-    try {
-      const completedCount = await completeMentionTask(workspaceUser?.id || currentUser?.id, task.id);
-      await refreshNotifications();
-      pushToast(completedCount ? "已通知相关成员任务完成" : "没有找到可更新的@通知", completedCount ? "success" : "warning");
-    } catch (error) {
-      console.error(error);
-      pushToast(error.message || "任务完成通知失败", "error");
-    }
-  }
-
-  async function handleCompleteMentionPlan(index) {
-    if (!editCell) return;
-    try {
-      const completedCount = await completeMentionPlan(workspaceUser?.id || currentUser?.id, editCell.taskId, editCell.day, index);
-      await refreshNotifications();
-      pushToast(completedCount ? "已通知相关成员任务完成" : "没有找到可更新的@通知", completedCount ? "success" : "warning");
-    } catch (error) {
-      console.error(error);
-      pushToast(error.message || "任务完成通知失败", "error");
-    }
-  }
 
   useEffect(() => {
     let active = true;
     purgeLegacyStorage();
-
     getCurrentUser()
       .then(async (user) => {
         if (!active) return;
@@ -605,61 +448,60 @@ function App() {
         await loadAuxiliaryData(user, () => active);
       })
       .catch((error) => {
-        if (active) {
-          setAuthStatus(error?.status === 401 ? "anonymous" : "unavailable");
-        }
+        if (active) setAuthStatus(error?.status === 401 ? "anonymous" : "unavailable");
       });
-
-    return () => {
-      active = false;
-    };
+    return () => { active = false; };
   }, [activateUserSession, loadAuxiliaryData]);
 
   useEffect(() => {
     setBackupInfo(backupOwner ? loadBackup(backupOwner) : null);
+    undoStackRef.current = [];
   }, [backupOwner]);
 
+  // Polling notifications while tab is visible
   const currentUserId = currentUser?.id || null;
-
   useEffect(() => {
     if (!currentUserId) return undefined;
-    const refreshIfVisible = () => {
-      if (document.hidden) return;
-      refreshNotifications().catch((error) => console.error(error));
+    const tick = () => {
+      if (!document.hidden) refreshNotifications().catch(() => {});
     };
-    const timer = window.setInterval(refreshIfVisible, 60000);
-    document.addEventListener("visibilitychange", refreshIfVisible);
+    const timer = window.setInterval(tick, 60000);
+    document.addEventListener("visibilitychange", tick);
     return () => {
       window.clearInterval(timer);
-      document.removeEventListener("visibilitychange", refreshIfVisible);
+      document.removeEventListener("visibilitychange", tick);
     };
-  }, [currentUserId]);
+  }, [currentUserId, refreshNotifications]);
 
-  // Keep "today" accurate if the page stays open past midnight.
+  // Responsive listener
+  useEffect(() => {
+    const mq = window.matchMedia("(max-width: 768px)");
+    const onChange = () => setIsMobile(mq.matches);
+    onChange();
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  // Midnight auto-refresh for "today"
   useEffect(() => {
     let timer = null;
     function syncToday() {
       const next = dateKey(new Date());
       setTodayKey((prev) => {
         if (prev !== next) {
-          setMobileDay((currentMobileDay) => (currentMobileDay === prev ? next : currentMobileDay));
+          setMobileDay((cur) => (cur === prev ? next : cur));
           return next;
         }
         return prev;
       });
     }
-    function scheduleNextMidnight() {
+    function schedule() {
       const now = new Date();
       const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 2);
-      timer = window.setTimeout(() => {
-        syncToday();
-        scheduleNextMidnight();
-      }, Math.max(1000, midnight.getTime() - now.getTime()));
+      timer = window.setTimeout(() => { syncToday(); schedule(); }, Math.max(1000, midnight.getTime() - now.getTime()));
     }
-    scheduleNextMidnight();
-    const onVisible = () => {
-      if (!document.hidden) syncToday();
-    };
+    schedule();
+    const onVisible = () => { if (!document.hidden) syncToday(); };
     document.addEventListener("visibilitychange", onVisible);
     return () => {
       window.clearTimeout(timer);
@@ -668,112 +510,29 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const query = window.matchMedia("(max-width: 768px)");
-    const handleChange = () => setIsMobile(query.matches);
-    handleChange();
-    query.addEventListener("change", handleChange);
-    return () => query.removeEventListener("change", handleChange);
-  }, []);
-
-  useEffect(() => {
-    if (filterCat !== "全部" && !data.categories.includes(filterCat)) {
-      setFilterCat("全部");
-    }
+    if (filterCat !== "全部" && !data.categories.includes(filterCat)) setFilterCat("全部");
   }, [data.categories, filterCat]);
 
-  useEffect(() => {
-    if (!data.categories.length) return;
-    setNewTask((current) => (data.categories.includes(current.category) ? current : { ...current, category: data.categories[0] }));
-    setEditTask((current) => (current && !data.categories.includes(current.category) ? { ...current, category: data.categories[0] } : current));
-  }, [data.categories]);
+  // ---- Computed Dates & Filtered Tasks ----
 
   const days = useMemo(() => {
-    const monday = getMonday(new Date(`${todayKey}T00:00:00`));
-    monday.setDate(monday.getDate() + weekOffset * 7);
-    return Array.from({ length: 7 }, (_, index) => {
-      const date = new Date(monday);
-      date.setDate(date.getDate() + index);
-      return date;
+    const mon = getMonday(new Date(`${todayKey}T00:00:00`));
+    mon.setDate(mon.getDate() + weekOffset * 7);
+    return Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(mon);
+      d.setDate(d.getDate() + i);
+      return d;
     });
   }, [todayKey, weekOffset]);
 
-  const query = searchQuery.trim().toLowerCase();
   const weekStart = dateKey(days[0]);
   const weekEnd = dateKey(days[6]);
-
-  const nearbyDayKeys = useMemo(() => {
-    const today = new Date(`${todayKey}T00:00:00`);
-    return [-1, 0, 1].map((offset) => {
-      const date = new Date(today);
-      date.setDate(today.getDate() + offset);
-      return dateKey(date);
-    });
-  }, [todayKey]);
-
-  function hasItemsAroundToday(task) {
-    return nearbyDayKeys.some((key) => Boolean(getCellItems(task, key)));
-  }
-
-  function hasNearbyDeadline(task) {
-    if (task.deadlineMode !== "date" || !task.deadlineDate) return false;
-    return task.deadlineDate >= weekStart && task.deadlineDate <= weekEnd;
-  }
-
-  function getLatestPlanSummary(task) {
-    const entries = Object.keys(task.dailyActions || {})
-      .map((day) => [day, getCellItems(task, day)])
-      .filter(([, items]) => items?.length)
-      .sort(([left], [right]) => right.localeCompare(left));
-    if (!entries.length) return "";
-    const [, items] = entries[0];
-    const first = items[0];
-    return first?.title || first?.content || "";
-  }
-
-  function getArchivePlanDays(task) {
-    return Object.keys(task.dailyActions || {})
-      .map((day) => [day, getCellItems(task, day, { includeCanceled: true })])
-      .filter(([, items]) => items?.length)
-      .sort(([left], [right]) => right.localeCompare(left));
-  }
-
-  function notificationActorLabel(notification) {
-    return notification.actorUser?.displayName || notification.actorUser?.username || "有人";
-  }
-
-  function notificationCompletedByLabel(notification) {
-    return notification.completedByUser?.displayName || notification.completedByUser?.username || "有人";
-  }
-
-  function notificationMeta(notification) {
-    const workspaceName = notification.workspaceUser?.displayName || notification.workspaceUser?.username || "";
-    const parts = [
-      notification.sourceType === "plan" ? "每日计划" : "任务",
-      notification.sourceMeta,
-      workspaceName ? `${workspaceName} 的工作台` : ""
-    ].filter(Boolean);
-    return parts.join(" · ");
-  }
-
-  function taskHasMentions(task) {
-    return /(^|\s)@[^@\s]+/.test([task?.name, task?.responsible, task?.participants].filter(Boolean).join(" "));
-  }
-
-  function planHasMentions(item) {
-    return /(^|\s)@[^@\s]+/.test([item?.title, item?.content].filter(Boolean).join(" "));
-  }
-
-  function isActiveTask(task) {
-    if (hasItemsAroundToday(task)) return true;
-    if (hasNearbyDeadline(task)) return true;
-    return false;
-  }
+  const query = searchQuery.trim().toLowerCase();
 
   const filteredTasks = useMemo(() => sortTasks(
     data.tasks.filter((task) => {
       if (filterCat !== "全部" && task.category !== filterCat) return false;
       if (!query) return true;
-
       return (
         task.name.toLowerCase().includes(query) ||
         task.responsible.toLowerCase().includes(query) ||
@@ -786,323 +545,470 @@ function App() {
     })
   ), [data.tasks, filterCat, query]);
 
-  const desktopSections = useMemo(() => {
-    const activeIds = new Set(filteredTasks.filter(isActiveTask).map((task) => task.id));
-    return data.categories
-      .map((category) => {
-        const tasks = filteredTasks.filter((task) => task.category === category);
-        const activeTasks = tasks.filter((task) => activeIds.has(task.id));
-        const silentTasks = tasks.filter((task) => !activeIds.has(task.id));
-        return { category, activeTasks, silentTasks, total: tasks.length };
-      })
-      .filter((section) => section.total > 0);
-    // isActiveTask depends only on nearbyDayKeys and the visible week range
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filteredTasks, data.categories, nearbyDayKeys, weekStart, weekEnd]);
+  const todayPendingCount = useMemo(() => {
+    let count = 0;
+    for (const task of data.tasks) {
+      const items = getCellItems(task, todayKey);
+      if (items) count += items.filter((i) => !i.done).length;
+    }
+    return count;
+  }, [data.tasks, todayKey]);
 
-  // Mobile uses the same filter as desktop.
-  const mobileTasks = filteredTasks;
+  // ---- Handlers ----
 
-  const archiveSearch = archiveQuery.trim().toLowerCase();
-  const archiveTasks = useMemo(() => [...data.archivedTasks]
-    .filter((task) => {
-      if (archiveCategory !== "全部" && task.category !== archiveCategory) return false;
-      if (!archiveSearch) return true;
-
-      return (
-        task.name.toLowerCase().includes(archiveSearch) ||
-        task.category.toLowerCase().includes(archiveSearch) ||
-        task.responsible.toLowerCase().includes(archiveSearch) ||
-        task.participants.toLowerCase().includes(archiveSearch) ||
-        formatDeadline(task).toLowerCase().includes(archiveSearch) ||
-        getLatestPlanSummary(task).toLowerCase().includes(archiveSearch)
+  async function handleLogin(username, password) {
+    setLoginError("");
+    setLoginBusy(true);
+    try {
+      const user = await login(username, password);
+      activateUserSession(user);
+      setView(preferences.homeView || "today");
+      await loadAuxiliaryData(user);
+    } catch (error) {
+      setLoginError(
+        error?.status === 401
+          ? "账号或密码不正确，请检查后重试"
+          : error?.status === 429
+            ? "尝试次数过多，请 15 分钟后再试"
+            : "登录失败，请检查网络连接"
       );
-    })
-    .sort((left, right) => {
-      if (archiveSort === "earliest") {
-        return new Date(left.archivedAt || 0).getTime() - new Date(right.archivedAt || 0).getTime();
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    const synced = await sync.flushNow();
+    if (!synced) pushToast("仍有未同步修改，已保存在本机，下次登录自动补传", "warning");
+    try { await logout(); } catch { /* ignore */ }
+    if (currentUser) clearUserCaches(String(currentUser.id), { keepDirty: true });
+    setCurrentUser(null);
+    setWorkspaceUser(null);
+    setAdminUsers([]);
+    setMentionUsers([]);
+    setNotifications([]);
+    setUnreadNotifications(0);
+    setShowNotifications(false);
+    setTaskDrawer({ open: false, mode: "create", task: null });
+    setPlanDrawer({ open: false, taskId: null, day: null });
+    setBackupInfo(null);
+    setAuthStatus("anonymous");
+    rawDispatch({ type: "loadRemote", data: defaultData() });
+  }
+
+  const switchWorkspaceUser = useCallback((user, { targetView = "week" } = {}) => {
+    if (!user) return;
+    if (user.id !== workspaceUser?.id) {
+      setWorkspaceUser(user);
+      setTaskDrawer({ open: false, mode: "create", task: null });
+      setPlanDrawer({ open: false, taskId: null, day: null });
+      pushToast(`已切换到 ${user.displayName || user.username} 的工作台`, "warning");
+    }
+    if (targetView) setView(targetView);
+  }, [workspaceUser?.id, pushToast]);
+
+  const handleOpenTask = useCallback((task) => {
+    setTaskDrawer({ open: true, mode: "edit", task });
+  }, []);
+
+  const handleOpenPlanDrawer = useCallback((taskId, day) => {
+    setPlanDrawer({ open: true, taskId, day });
+  }, []);
+
+  const handleToggleItemDone = useCallback((taskId, day, index) => {
+    dispatch({ type: "toggleItemDone", taskId, day, index });
+  }, [dispatch]);
+
+  const handleQuickAddPlan = useCallback((taskId, day, title) => {
+    dispatch({ type: "quickAddPlan", taskId, day, title });
+    pushToast("计划已添加", "success", { onUndo: handleUndo });
+  }, [dispatch, pushToast, handleUndo]);
+
+  const handleDropMovePlan = useCallback((payload) => {
+    dispatch({ type: "movePlanAcross", ...payload });
+    pushToast(`已调整排期至 ${payload.toDay}`, "success", { onUndo: handleUndo });
+  }, [dispatch, pushToast, handleUndo]);
+
+  const handleDeferItemToDay = useCallback((taskId, day, index, targetDay, reason, opts = {}) => {
+    dispatch({ type: "moveCellItem", taskId, day, index, targetDay, reason, visibleIndex: Boolean(opts.visibleIndex) });
+    pushToast(`已移至 ${targetDay}`, "success", { onUndo: handleUndo });
+  }, [dispatch, pushToast, handleUndo]);
+
+  const handleCarryOverAll = useCallback((items, targetDay) => {
+    dispatch({ type: "carryOverBatch", targetDay, lookbackDays: 7 });
+    pushToast(`已将 ${items.length} 项未完成计划顺延到今天`, "success", { onUndo: handleUndo });
+  }, [dispatch, pushToast, handleUndo]);
+
+  const handleArchiveTask = useCallback((taskId) => {
+    dispatch({ type: "archiveTask", id: taskId });
+    setTaskDrawer({ open: false, mode: "create", task: null });
+    pushToast("任务已完结归档", "success", { onUndo: handleUndo });
+  }, [dispatch, pushToast, handleUndo]);
+
+  const handleDeleteTask = useCallback((taskId) => {
+    askConfirm({
+      title: "删除任务",
+      message: "任务本体和关联的全部每日计划都会被删除（可通过撤销恢复）。",
+      confirmLabel: "确认删除",
+      confirmTone: "danger",
+      onConfirm: () => {
+        dispatch({ type: "deleteTask", id: taskId });
+        setTaskDrawer({ open: false, mode: "create", task: null });
+        setConfirmState(null);
+        pushToast("任务已删除", "warning", { onUndo: handleUndo });
       }
-
-      if (archiveSort === "category") {
-        const categoryDiff = left.category.localeCompare(right.category, "zh-CN");
-        if (categoryDiff !== 0) return categoryDiff;
-      }
-
-      return new Date(right.archivedAt || 0).getTime() - new Date(left.archivedAt || 0).getTime();
-    }), [data.archivedTasks, archiveCategory, archiveSearch, archiveSort]);
-
-  function askConfirm({ title, message, confirmLabel, confirmTone = "dark", onConfirm }) {
-    setConfirmState({ title, message, confirmLabel, confirmTone, onConfirm });
-  }
-
-  function resetNewTask() {
-    setNewTask(createEmptyTask(data.categories));
-  }
-
-  function isSilentCategoryExpanded(category) {
-    if (query) return true;
-    if (category in collapsedCategories) return !collapsedCategories[category];
-    return desktopVisibility === "all";
-  }
-
-  function toggleSilentCategory(category) {
-    const expanded = isSilentCategoryExpanded(category);
-    setCollapsedCategories((current) => ({ ...current, [category]: expanded }));
-  }
-
-  function changeDesktopVisibility(mode) {
-    setDesktopVisibility(mode);
-    setCollapsedCategories({});
-  }
-
-  function moveCategory(category, direction) {
-    const currentIndex = data.categories.indexOf(category);
-    const nextIndex = currentIndex + direction;
-    if (currentIndex < 0 || nextIndex < 0 || nextIndex >= data.categories.length) return;
-
-    backupAndApply("调整分类顺序前自动备份", (current) => {
-      const nextCategories = [...current.categories];
-      const [item] = nextCategories.splice(currentIndex, 1);
-      nextCategories.splice(nextIndex, 0, item);
-      return { ...current, categories: nextCategories };
     });
+  }, [dispatch, pushToast, handleUndo]);
+
+  const handleLoadSample = useCallback(() => {
+    const sample = createSampleWorkspaceTasks(todayKey);
+    dispatch({ type: "replace", data: { ...dataRef.current, tasks: [...dataRef.current.tasks, ...sample] } });
+    pushToast("已载入示例任务，试试在周历里拖拽或生成日报吧！");
+  }, [todayKey, dispatch, pushToast]);
+
+  // Deep-link from a notification directly to workspace + week + task + day!
+  const handleJumpToNotification = useCallback((notification) => {
+    setShowNotifications(false);
+    const targetWorkspaceId = notification.workspaceUser?.id;
+    const taskId = notification.sourceTaskId;
+    const day = notification.sourceDay;
+
+    if (day) {
+      const currentMon = getMonday(new Date(`${todayKey}T00:00:00`));
+      const targetMon = getMonday(new Date(`${day}T00:00:00`));
+      const deltaWeeks = Math.round(diffDays(dateKey(currentMon), dateKey(targetMon)) / 7);
+      if (Number.isFinite(deltaWeeks)) setWeekOffset(deltaWeeks);
+      setMobileDay(day);
+    }
+
+    setView("week");
+
+    if (targetWorkspaceId && targetWorkspaceId !== workspaceUser?.id) {
+      const targetUser = adminUsers.find((u) => u.id === targetWorkspaceId);
+      if (targetUser) {
+        if (taskId) pendingJumpRef.current = { taskId, day };
+        setWorkspaceUser(targetUser);
+        pushToast(`已定位到 ${targetUser.displayName || targetUser.username} 的工作台`);
+        return;
+      }
+    }
+
+    if (taskId) {
+      const found = dataRef.current.tasks.find((t) => t.id === taskId);
+      setHighlightedTaskId(taskId);
+      window.setTimeout(() => setHighlightedTaskId(null), 2200);
+      if (found) {
+        if (day) setPlanDrawer({ open: true, taskId, day });
+        else setTaskDrawer({ open: true, mode: "edit", task: found });
+      } else {
+        pushToast("该任务可能已被归档或删除", "warning");
+      }
+    }
+  }, [todayKey, workspaceUser?.id, adminUsers, pushToast]);
+
+  async function handleOpenNotifications() {
+    setShowNotifications(true);
+    try {
+      const result = await refreshNotifications();
+      if (result.unreadCount > 0) {
+        await markNotificationsRead();
+        await refreshNotifications();
+      }
+    } catch {
+      pushToast("通知加载失败", "error");
+    }
+  }
+
+  async function handleCompleteNotification(notification) {
+    try {
+      await completeNotification(notification.id);
+      await refreshNotifications();
+      pushToast("已标记为完成并通知相关成员");
+    } catch (error) {
+      pushToast(error.message || "操作失败", "error");
+    }
+  }
+
+  async function handleCompleteMentionTask(task) {
+    try {
+      const count = await completeMentionTask(workspaceUser?.id || currentUser?.id, task.id);
+      await refreshNotifications();
+      pushToast(count ? "已通知相关成员任务完成" : "没有找到可更新的 @ 通知", count ? "success" : "warning");
+    } catch (error) {
+      pushToast(error.message || "通知失败", "error");
+    }
+  }
+
+  async function handleCompleteMentionPlan(taskId, day, index) {
+    try {
+      const count = await completeMentionPlan(workspaceUser?.id || currentUser?.id, taskId, day, index);
+      await refreshNotifications();
+      pushToast(count ? "已通知相关成员计划完成" : "没有找到可更新的 @ 通知", count ? "success" : "warning");
+    } catch (error) {
+      pushToast(error.message || "通知失败", "error");
+    }
+  }
+
+  // ---- Global Keyboard Shortcuts ----
+  useEffect(() => {
+    if (!currentUser) return undefined;
+    function onKeyDown(event) {
+      const mod = event.metaKey || event.ctrlKey;
+      if (mod && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setShowCommandPalette((prev) => !prev);
+        return;
+      }
+      const tag = document.activeElement?.tagName;
+      const editing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable;
+      if (mod && event.key.toLowerCase() === "z" && !event.shiftKey && !editing) {
+        event.preventDefault();
+        handleUndo();
+        return;
+      }
+      if (editing || mod || event.altKey) return;
+      if (taskDrawer.open || planDrawer.open || showNotifications || showCommandPalette || confirmState) return;
+
+      const key = event.key.toLowerCase();
+      if (key === "n") {
+        event.preventDefault();
+        setTaskDrawer({ open: true, mode: "create", task: null });
+      } else if (key === "/") {
+        event.preventDefault();
+        setShowCommandPalette(true);
+      } else if (key === "1") {
+        setView("today");
+      } else if (key === "2") {
+        setView("week");
+      } else if (key === "3") {
+        setView("tasks");
+      } else if (key === "4") {
+        setView("report");
+      } else if (key === "t") {
+        setWeekOffset(0);
+        setMobileDay(todayKey);
+      } else if (event.key === "ArrowLeft" && view === "week") {
+        setWeekOffset((v) => v - 1);
+      } else if (event.key === "ArrowRight" && view === "week") {
+        setWeekOffset((v) => v + 1);
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [currentUser, view, todayKey, taskDrawer.open, planDrawer.open, showNotifications, showCommandPalette, confirmState, handleUndo]);
+
+  // ---- Command Palette Items ----
+  const commandItems = useMemo(() => {
+    if (!currentUser) return [];
+    const list = [
+      { id: "act-new", group: "快捷操作", label: "新建任务", sub: "N", icon: <Icon.Plus size={15} />, action: () => setTaskDrawer({ open: true, mode: "create", task: null }) },
+      { id: "act-report", group: "快捷操作", label: "生成今日日报 / 本周周报", icon: <Icon.FileText size={15} />, action: () => setView("report") },
+      { id: "act-today", group: "导航视图", label: "前往：今日聚焦", sub: "1", icon: <Icon.Target size={15} />, action: () => setView("today") },
+      { id: "act-week", group: "导航视图", label: "前往：周历排期", sub: "2", icon: <Icon.Calendar size={15} />, action: () => setView("week") },
+      { id: "act-tasks", group: "导航视图", label: "前往：全部任务", sub: "3", icon: <Icon.ListTodo size={15} />, action: () => setView("tasks") },
+      ...(isAdmin ? [{ id: "act-team", group: "导航视图", label: "前往：团队总览", icon: <Icon.Users size={15} />, action: () => setView("team") }] : []),
+      { id: "act-archive", group: "导航视图", label: "前往：已完结归档", icon: <Icon.Archive size={15} />, action: () => setView("archive") },
+      { id: "act-settings", group: "导航视图", label: "打开：设置中心", icon: <Icon.Settings size={15} />, action: () => setView("settings") },
+      { id: "act-theme-dark", group: "外观偏好", label: "切换深色模式", icon: <Icon.Moon size={15} />, action: () => preferences.setThemeMode("dark") },
+      { id: "act-theme-light", group: "外观偏好", label: "切换浅色模式", icon: <Icon.Sun size={15} />, action: () => preferences.setThemeMode("light") }
+    ];
+
+    data.tasks.forEach((task) => {
+      list.push({
+        id: `task-${task.id}`,
+        group: "跳转任务",
+        label: task.name,
+        sub: `${task.category} · ${task.status}`,
+        keywords: `${task.responsible} ${task.participants}`,
+        icon: <Icon.ListTodo size={14} />,
+        action: () => setTaskDrawer({ open: true, mode: "edit", task })
+      });
+    });
+
+    if (isAdmin) {
+      adminUsers.forEach((u) => {
+        list.push({
+          id: `user-${u.id}`,
+          group: "切换成员工作台",
+          label: `${u.displayName || u.username} 的工作台`,
+          sub: `@${u.username}`,
+          icon: <Icon.Users size={14} />,
+          action: () => switchWorkspaceUser(u)
+        });
+      });
+    }
+    return list;
+  }, [currentUser, isAdmin, data.tasks, adminUsers, preferences, switchWorkspaceUser]);
+
+  // ---- Settings Handlers ----
+
+  async function handleChangePassword(form) {
+    if (form.newPassword.length < 8) {
+      pushToast("新密码至少 8 位", "warning");
+      return false;
+    }
+    if (form.newPassword !== form.confirmPassword) {
+      pushToast("两次输入的新密码不一致", "warning");
+      return false;
+    }
+    try {
+      await changePassword(form.currentPassword, form.newPassword);
+      pushToast("密码已修改，其他设备登录已自动退出");
+      return true;
+    } catch (error) {
+      pushToast(error?.payload?.code === "INVALID_CURRENT_PASSWORD" ? "当前密码不正确" : error.message || "修改失败", "error");
+      return false;
+    }
+  }
+
+  async function handleCreateAdminUser(form) {
+    try {
+      await createAdminUser(isSuperAdmin ? form : { ...form, role: "user", adminLevel: undefined });
+      await refreshAdminUsers();
+      setMentionUsers(await listMentionUsers());
+      pushToast("成员账号已创建");
+      return true;
+    } catch (error) {
+      pushToast(error.message || "账号创建失败", "error");
+      return false;
+    }
+  }
+
+  async function handleToggleUserActive(user) {
+    try {
+      await updateAdminUser(user.id, { isActive: !user.isActive, role: user.role, adminLevel: user.adminLevel, displayName: user.displayName });
+      await refreshAdminUsers();
+      pushToast(user.isActive ? "账号已停用" : "账号已启用", "warning");
+    } catch {
+      pushToast("状态更新失败", "error");
+    }
+  }
+
+  function handleDeleteAdminUser(user) {
+    askConfirm({
+      title: "删除成员账号",
+      message: `确认删除「${user.displayName || user.username}」？该成员的工作台数据、登录会话和相关通知会一并永久删除。`,
+      confirmLabel: "确认删除",
+      confirmTone: "danger",
+      onConfirm: async () => {
+        try {
+          await deleteAdminUser(user.id);
+          const users = await refreshAdminUsers();
+          setMentionUsers(await listMentionUsers());
+          if (workspaceUser?.id === user.id) {
+            setWorkspaceUser(users.find((u) => u.id === currentUser?.id) || currentUser);
+          }
+          setConfirmState(null);
+          pushToast("账号已删除", "warning");
+        } catch (error) {
+          setConfirmState(null);
+          pushToast(error.message || "删除失败", "error");
+        }
+      }
+    });
+  }
+
+  async function handleResetUserPassword(user, password) {
+    try {
+      await resetAdminUserPassword(user.id, password);
+      await refreshAdminUsers();
+      pushToast(`已重置 ${user.displayName || user.username} 的密码`);
+      return true;
+    } catch (error) {
+      pushToast(error.message || "重置密码失败", "error");
+      return false;
+    }
+  }
+
+  function handleMoveCategory(category, direction) {
+    const idx = data.categories.indexOf(category);
+    const nextIdx = idx + direction;
+    if (idx < 0 || nextIdx < 0 || nextIdx >= data.categories.length) return;
+    recordBackup(data, "调整分类顺序前自动备份");
+    const next = [...data.categories];
+    const [item] = next.splice(idx, 1);
+    next.splice(nextIdx, 0, item);
+    dispatch({ type: "replace", data: { ...data, categories: next } });
     pushToast("分类顺序已更新");
   }
 
-  function addCategory() {
-    const input = window.prompt("输入新分类名称");
-    const nextCategory = input?.trim();
-    if (!nextCategory) return;
-    if (data.categories.includes(nextCategory)) {
-      pushToast("分类已存在", "warning");
-      return;
-    }
-
-    backupAndApply("新增分类前自动备份", (current) => ({
-      ...current,
-      categories: [...current.categories, nextCategory]
-    }));
-    pushToast("分类已新增");
-  }
-
-  function renameCategory(category) {
-    const input = window.prompt("输入新的分类名称", category);
-    const nextCategory = input?.trim();
-    if (!nextCategory || nextCategory === category) return;
-    if (data.categories.includes(nextCategory)) {
+  function handleAddCategory(name) {
+    if (data.categories.includes(name)) {
       pushToast("分类名称已存在", "warning");
-      return;
+      return false;
     }
-
-    backupAndApply("重命名分类前自动备份", (current) => ({
-      ...current,
-      categories: current.categories.map((item) => (item === category ? nextCategory : item)),
-      tasks: current.tasks.map((task) => (task.category === category ? { ...task, category: nextCategory } : task)),
-      archivedTasks: current.archivedTasks.map((task) => (task.category === category ? { ...task, category: nextCategory } : task))
-    }));
-    setCollapsedCategories((current) => {
-      if (!(category in current)) return current;
-      return { ...current, [nextCategory]: current[category] };
-    });
-    pushToast("分类已重命名");
+    recordBackup(data, "新增分类前自动备份");
+    dispatch({ type: "replace", data: { ...data, categories: [...data.categories, name] } });
+    pushToast("分类已新增");
+    return true;
   }
 
-  function removeCategory(category) {
-    if (data.categories.length <= 1) {
-      pushToast("至少保留一个分类", "warning");
-      return;
+  function handleRenameCategory(oldName, newName) {
+    if (!newName || oldName === newName) return true;
+    if (data.categories.includes(newName)) {
+      pushToast("分类名称已存在", "warning");
+      return false;
     }
-
-    const remainingCategories = data.categories.filter((item) => item !== category);
-    const target = window.prompt(`删除后要迁移到哪个分类？\n可选：${remainingCategories.join("、")}`, remainingCategories[0]);
-    const targetCategory = target?.trim();
-    if (!targetCategory) return;
-    if (!remainingCategories.includes(targetCategory)) {
-      pushToast("迁移目标无效", "warning");
-      return;
-    }
-
-    backupAndApply("删除分类前自动备份", (current) => ({
-      ...current,
-      categories: current.categories.filter((item) => item !== category),
-      tasks: current.tasks.map((task) => (task.category === category ? { ...task, category: targetCategory } : task)),
-      archivedTasks: current.archivedTasks.map((task) => (task.category === category ? { ...task, category: targetCategory } : task))
-    }));
-    setCollapsedCategories((current) => {
-      if (!(category in current)) return current;
-      const next = { ...current };
-      delete next[category];
-      return next;
-    });
-    if (filterCat === category) {
-      setFilterCat("全部");
-    }
-    pushToast("分类已删除并迁移任务", "warning");
-  }
-
-  function duplicateArchivedTask(task) {
-    const copiedTask = normalizeData({
-      categories: data.categories,
-      tasks: [{ ...task, id: genId(), status: "待启动", archivedAt: undefined }],
-      archivedTasks: []
-    }).tasks[0];
-
+    recordBackup(data, "重命名分类前自动备份");
     dispatch({
       type: "replace",
       data: {
         ...data,
-        tasks: [...data.tasks, copiedTask]
+        categories: data.categories.map((c) => (c === oldName ? newName : c)),
+        tasks: data.tasks.map((t) => (t.category === oldName ? { ...t, category: newName } : t)),
+        archivedTasks: data.archivedTasks.map((t) => (t.category === oldName ? { ...t, category: newName } : t))
       }
     });
-    setShowArchive(false);
-    pushToast("已复制为新任务");
+    pushToast("分类已重命名");
+    return true;
   }
 
-  function openArchiveDetail(task) {
-    setArchiveDetailTask(task);
-  }
-
-  function handleAddTask() {
-    if (!newTask.name.trim()) {
-      pushToast("任务名称不能为空", "warning");
-      return;
-    }
-    dispatch({ type: "addTask", task: newTask });
-    resetNewTask();
-    setShowAdd(false);
-    pushToast("任务已添加");
-  }
-
-  function handleSaveTaskEdit() {
-    if (!editTask?.name.trim()) {
-      pushToast("任务名称不能为空", "warning");
-      return;
-    }
-    dispatch({ type: "updateTask", task: editTask });
-    setEditTask(null);
-    pushToast("任务已更新");
-  }
-
-  function resetCellEditor() {
-    setEditCell(null);
-    setCellItems([makeEditorItem()]);
-    editCellInitialRef.current = "";
-  }
-
-  function requestCloseCellEditor() {
-    const currentSnapshot = JSON.stringify(normalizePlanItems(cellItems));
-    if (currentSnapshot !== editCellInitialRef.current) {
-      askConfirm({
-        title: "放弃未保存的修改？",
-        message: "当前计划编辑器中有尚未保存的改动，关闭后会丢失这些修改。",
-        confirmLabel: "放弃修改",
-        confirmTone: "danger",
-        onConfirm: () => {
-          resetCellEditor();
-          setConfirmState(null);
-        }
-      });
-      return;
-    }
-    resetCellEditor();
-  }
-
-  function handleSaveCellEdit() {
-    if (!editCell) return;
-    const validItems = normalizePlanItems(cellItems);
-
-    dispatch({ type: "saveCellItems", taskId: editCell.taskId, day: editCell.day, items: validItems });
-    resetCellEditor();
-    pushToast(validItems.length ? "计划已保存" : "计划已清空");
-  }
-
-  function appendMentionToPlan(index, user) {
-    const token = `@${user.username}`;
-    setCellItems((current) => current.map((item, itemIndex) => {
-      if (itemIndex !== index) return item;
-      const content = String(item.content || "");
-      if (content.split(/\s+/).includes(token)) return item;
-      return {
-        ...item,
-        content: content ? `${content} ${token}` : token
-      };
-    }));
-  }
-
-  function updateCellItemStatus(index, status) {
-    const handledAt = new Date().toISOString();
-    setCellItems((current) => current.map((item, itemIndex) => {
-      if (itemIndex !== index) return item;
-      return {
-        ...item,
-        done: status === "done",
-        status,
-        handledAt,
-        handledReason: status
-      };
-    }));
-  }
-
-  function moveCellItemFromEditor(index, targetDay, reason) {
-    if (!editCell) return;
-    if (targetDay === editCell.day) {
-      pushToast("目标日期不能和当前日期相同", "warning");
-      return;
-    }
-    const normalizedEntries = cellItems
-      .map((item, originalIndex) => ({ item: normalizePlanItems([item])[0], originalIndex }))
-      .filter((entry) => entry.item);
-    const normalizedIndex = normalizedEntries.findIndex((entry) => entry.originalIndex === index);
-    if (normalizedIndex < 0) {
-      pushToast("请先填写计划内容", "warning");
-      return;
-    }
+  function handleRemoveCategory(category, targetCategory) {
+    recordBackup(data, "删除分类前自动备份");
     dispatch({
-      type: "moveCellItem",
-      taskId: editCell.taskId,
-      day: editCell.day,
-      targetDay,
-      index: normalizedIndex,
-      items: normalizedEntries.map((entry) => entry.item),
-      reason
+      type: "replace",
+      data: {
+        ...data,
+        categories: data.categories.filter((c) => c !== category),
+        tasks: data.tasks.map((t) => (t.category === category ? { ...t, category: targetCategory } : t)),
+        archivedTasks: data.archivedTasks.map((t) => (t.category === category ? { ...t, category: targetCategory } : t))
+      }
     });
-    const remaining = cellItems.filter((_, itemIndex) => itemIndex !== index);
-    const nextEditorItems = remaining.length ? remaining : [makeEditorItem()];
-    editCellInitialRef.current = JSON.stringify(normalizePlanItems(nextEditorItems));
-    setCellItems(nextEditorItems);
-    pushToast(targetDay === getNextDayKey(editCell.day) ? "计划已顺延到明天" : "计划已改期");
+    if (filterCat === category) setFilterCat("全部");
+    pushToast("分类已删除，原有任务已迁移", "warning", { onUndo: handleUndo });
   }
 
-  function deferCellItemToTomorrow(index) {
-    if (!editCell) return;
-    moveCellItemFromEditor(index, getNextDayKey(editCell.day), "deferred_tomorrow");
-  }
-
-  function deferCellItemToDate(index) {
-    if (!editCell) return;
-    const targetDay = window.prompt("输入新的日期，格式为 YYYY-MM-DD", getNextDayKey(editCell.day));
-    if (!targetDay) return;
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(targetDay) || Number.isNaN(new Date(`${targetDay}T00:00:00`).getTime()) || dateKey(new Date(`${targetDay}T00:00:00`)) !== targetDay) {
-      pushToast("日期格式不正确", "warning");
-      return;
+  async function handlePullFromCloud() {
+    try {
+      await sync.pullLatest();
+      pushToast("已从服务端加载最新数据，本机版本已自动备份");
+    } catch {
+      pushToast("从服务端刷新失败", "error");
     }
-    moveCellItemFromEditor(index, targetDay, "deferred_date");
+  }
+
+  function handleExportData() {
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `work-manager-backup-${todayKey}.json`;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    pushToast("备份文件已导出");
   }
 
   function handleImportFile(event) {
     const file = event.target.files?.[0];
     if (!file) return;
-
     const reader = new FileReader();
-    reader.onload = (loadEvent) => {
+    reader.onload = (e) => {
       try {
-        const imported = normalizeData(JSON.parse(loadEvent.target.result));
+        const imported = normalizeData(JSON.parse(e.target.result));
         recordBackup(data, "导入前自动备份");
         dispatch({ type: "replace", data: imported });
         pushToast("数据导入成功");
-        setShowSettings(false);
-      } catch (error) {
-        console.error(error);
+      } catch {
         pushToast("文件格式不正确或解析失败", "error");
       }
     };
@@ -1110,813 +1016,613 @@ function App() {
     event.target.value = "";
   }
 
-  function exportData() {
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const anchor = document.createElement("a");
-    anchor.href = url;
-    anchor.download = `work-mgr-backup-${new Date().toISOString().slice(0, 10)}.json`;
-    anchor.click();
-    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-    pushToast("数据已导出");
-  }
-
-  function resetDataWithBackup() {
-    askConfirm({
-      title: "重置所有数据",
-      message: "当前任务、归档和每日计划都会被清空。系统会先保存一份本地备份。",
-      confirmLabel: "确认重置",
-      confirmTone: "danger",
-      onConfirm: () => {
-        recordBackup(data, "重置前自动备份");
-        dispatch({ type: "replace", data: defaultData() });
-        setShowSettings(false);
-        pushToast("数据已重置", "warning");
-        setConfirmState(null);
-      }
-    });
-  }
-
-  function restoreBackup() {
+  function handleRestoreBackup() {
     const backup = loadBackup(backupOwner);
     if (!backup?.data) {
-      pushToast("没有可恢复的本地备份", "warning");
+      pushToast("没有可恢复的本机备份", "warning");
       return;
     }
-
     askConfirm({
-      title: "恢复本地备份",
-      message: `将恢复 ${new Date(backup.savedAt).toLocaleString()} 的备份：${backup.reason}。当前数据会被覆盖。`,
+      title: "恢复本机备份",
+      message: `将恢复 ${new Date(backup.savedAt).toLocaleString("zh-CN")} 保存的备份（${backup.reason}），当前数据会被替换。`,
       confirmLabel: "恢复备份",
       onConfirm: () => {
         dispatch({ type: "replace", data: backup.data });
         setConfirmState(null);
-        pushToast("本地备份已恢复");
+        pushToast("本机备份已恢复", "success", { onUndo: handleUndo });
       }
     });
   }
 
-  async function pullFromCloud() {
-    try {
-      await sync.pullLatest();
-      pushToast("已从服务端加载最新数据，本地版本已备份");
-    } catch (error) {
-      console.error(error);
-      pushToast("从服务端刷新失败", "error");
-    }
+  function handleResetData() {
+    askConfirm({
+      title: "清空当前工作台",
+      message: "所有活跃任务、归档记录和每日计划都会被清空。执行前系统会自动留存一份本机备份。",
+      confirmLabel: "确认清空",
+      confirmTone: "danger",
+      onConfirm: () => {
+        recordBackup(data, "重置前自动备份");
+        dispatch({ type: "replace", data: defaultData() });
+        setConfirmState(null);
+        pushToast("工作台已重置", "warning", { onUndo: handleUndo });
+      }
+    });
   }
 
-  function keepLocalVersion() {
-    sync.keepLocal();
-    pushToast("将用本地版本覆盖云端，云端版本已备份", "warning");
-  }
-
-  function useCloudVersion() {
-    sync.useCloud();
-    pushToast("已切换到云端版本，本地版本已备份", "warning");
-  }
-
-  function renderSyncPill() {
-    if (!workspaceId) return null;
-    const map = {
-      idle: ["syncing", "同步中"],
-      loading: ["syncing", "加载中"],
-      syncing: ["syncing", "同步中"],
-      pending: ["syncing", "待同步"],
-      ok: ["ok", "已同步"],
-      error: ["error", "同步失败"],
-      conflict: ["error", "有冲突"]
-    };
-    const [tone, label] = map[sync.status] || map.idle;
-    const clickable = sync.status === "error";
-    return (
-      <span
-        className={`sync-pill ${tone}`}
-        title={sync.errorMessage || label}
-        role={clickable ? "button" : undefined}
-        tabIndex={clickable ? 0 : undefined}
-        onClick={clickable ? sync.retry : undefined}
-        onKeyDown={clickable ? (event) => { if (event.key === "Enter") sync.retry(); } : undefined}
-        style={clickable ? { cursor: "pointer" } : undefined}
-      >
-        ☁ {label}{clickable ? " · 重试" : ""}
-      </span>
-    );
-  }
-
-  function scrollToToday() {
-    if (weekOffset !== 0) {
-      setWeekOffset(0);
-      window.setTimeout(() => todayColRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" }), 100);
-      return;
-    }
-    todayColRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" });
-  }
+  // ---- Auth Gates ----
+  if (authStatus === "loading") return <LoadingScreen />;
+  if (authStatus === "unavailable") return <ServiceUnavailableScreen onRetry={() => window.location.reload()} />;
+  if (!currentUser) return <LoginView onSubmit={handleLogin} error={loginError} loading={loginBusy} />;
 
   const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
+  const planDrawerTask = planDrawer.open ? data.tasks.find((t) => t.id === planDrawer.taskId) : null;
+  const planDrawerItems = planDrawerTask && planDrawer.day
+    ? getCellItems(planDrawerTask, planDrawer.day, { includeCanceled: true })
+    : null;
 
-  if (authStatus === "loading") {
-    return (
-      <div className="auth-shell">
-        <div className="auth-panel">
-          <div className="auth-title">江苏文创 工作管理系统</div>
-          <div className="auth-note">正在检查登录状态...</div>
+  const banners = (
+    <>
+      {isWeChat ? (
+        <div className="context-banner wechat">
+          <div className="context-banner-left">请在外部浏览器中打开（点右上角 ··· → 在浏览器打开），确保数据同步稳定</div>
         </div>
-      </div>
-    );
-  }
+      ) : null}
 
-  if (authStatus === "unavailable") {
-    return (
-      <div className="auth-shell">
-        <div className="auth-panel" role="alert">
-          <div className="auth-title">江苏文创 工作管理系统</div>
-          <div className="auth-note">暂时无法连接服务器，请检查网络后重试。</div>
-          <button className="btn btn-dark btn-block" onClick={() => window.location.reload()}>重试</button>
+      {isImpersonating ? (
+        <div className="context-banner impersonating">
+          <div className="context-banner-left">
+            <Icon.Eye size={15} />
+            <span>正在查看与管理 <strong>{workspaceUser.displayName || workspaceUser.username}</strong> 的工作台</span>
+          </div>
+          <div className="context-banner-actions">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => setWorkspaceUser(currentUser)}>
+              返回我的工作台
+            </button>
+          </div>
         </div>
-      </div>
-    );
-  }
+      ) : null}
 
-  if (!currentUser) {
-    return (
-      <div className="auth-shell">
-        <form className="auth-panel" onSubmit={handleLogin}>
-          <div className="auth-title">江苏文创 工作管理系统</div>
-          <div className="auth-note">使用你的部门账号登录后进入个人工作台。</div>
-          <label className="field-label" htmlFor="login-username">账号</label>
-          <input
-            id="login-username"
-            className="field-input"
-            value={loginForm.username}
-            onChange={(event) => setLoginForm((current) => ({ ...current, username: event.target.value }))}
-            autoComplete="username"
-            autoFocus
-          />
-          <label className="field-label" htmlFor="login-password">密码</label>
-          <input
-            id="login-password"
-            className="field-input"
-            type="password"
-            value={loginForm.password}
-            onChange={(event) => setLoginForm((current) => ({ ...current, password: event.target.value }))}
-            autoComplete="current-password"
-          />
-          {loginError ? <div className="auth-error">{loginError}</div> : null}
-          <button className="btn btn-dark btn-block" type="submit">登录</button>
-        </form>
-      </div>
-    );
-  }
+      {sync.conflict ? (
+        <div className="context-banner conflict" role="alert">
+          <div className="context-banner-left">
+            <Icon.Alert size={15} />
+            <span>
+              云端发现更新版本{sync.conflict.updatedAt ? `（${new Date(sync.conflict.updatedAt).toLocaleTimeString("zh-CN")}）` : ""}，而本机有未同步修改。请选择保留哪一份（另一份会自动留存本机备份）。
+            </span>
+          </div>
+          <div className="context-banner-actions">
+            <button type="button" className="btn btn-secondary btn-sm" onClick={() => { sync.keepLocal(); pushToast("已保留本机版本并同步", "warning"); }}>
+              保留我的修改
+            </button>
+            <button type="button" className="btn btn-primary btn-sm" onClick={() => { sync.useCloud(); pushToast("已采用云端最新版本", "warning"); }}>
+              使用云端版本
+            </button>
+          </div>
+        </div>
+      ) : null}
+    </>
+  );
+
+  const renderReport = () => (
+    <ReportView
+      data={data}
+      todayKey={todayKey}
+      authorName={workspaceUser?.displayName || workspaceUser?.username}
+      onToast={pushToast}
+    />
+  );
+
+  const renderTeam = () => (
+    <TeamView
+      todayKey={todayKey}
+      weekStart={weekStart}
+      weekEnd={weekEnd}
+      currentUserId={currentUser.id}
+      onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: "today" })}
+      onToast={pushToast}
+    />
+  );
+
+  const renderArchive = () => (
+    <ArchiveView
+      archivedTasks={data.archivedTasks}
+      categories={data.categories}
+      onRestore={(id) => {
+        dispatch({ type: "restoreTask", id });
+        pushToast("任务已恢复为进行中", "success", { onUndo: handleUndo });
+      }}
+      onDuplicate={(task) => {
+        const copy = normalizeTask({ ...task, id: genId(), status: "待启动", archivedAt: undefined }, data.categories);
+        dispatch({ type: "replace", data: { ...data, tasks: [...data.tasks, copy] } });
+        pushToast("已复制为新任务");
+      }}
+      onDelete={(id) => askConfirm({
+        title: "删除归档记录",
+        message: "这条归档任务将被永久删除（可通过撤销恢复）。",
+        confirmLabel: "确认删除",
+        confirmTone: "danger",
+        onConfirm: () => {
+          dispatch({ type: "deleteArchivedTask", id });
+          setConfirmState(null);
+          pushToast("归档任务已删除", "warning", { onUndo: handleUndo });
+        }
+      })}
+    />
+  );
+
+  const renderSettings = () => (
+    <SettingsView
+      currentUser={currentUser}
+      workspaceUser={workspaceUser}
+      isAdmin={isAdmin}
+      isSuperAdmin={isSuperAdmin}
+      adminUsers={adminUsers}
+      categories={data.categories}
+      sync={sync}
+      backupInfo={backupInfo}
+      preferences={preferences}
+      onChangePassword={handleChangePassword}
+      onCreateAdminUser={handleCreateAdminUser}
+      onToggleUserActive={handleToggleUserActive}
+      onDeleteAdminUser={handleDeleteAdminUser}
+      onResetUserPassword={handleResetUserPassword}
+      onSwitchWorkspace={(u) => switchWorkspaceUser(u, { targetView: "week" })}
+      onMoveCategory={handleMoveCategory}
+      onAddCategory={handleAddCategory}
+      onRenameCategory={handleRenameCategory}
+      onRemoveCategory={handleRemoveCategory}
+      onPullFromCloud={handlePullFromCloud}
+      onExportData={handleExportData}
+      onImportFile={handleImportFile}
+      onRestoreBackup={handleRestoreBackup}
+      onResetData={handleResetData}
+      onLogout={handleLogout}
+    />
+  );
+
+  const viewTitles = {
+    today: { title: "今日聚焦", sub: `${todayKey} · 当日推进与临期提醒` },
+    week: { title: "周历排期", sub: `${fmtDate(days[0])} - ${fmtDate(days[6])}` },
+    tasks: { title: "全部任务", sub: `共 ${data.tasks.length} 项活跃任务` },
+    report: { title: "日报 / 周报", sub: "自动汇总进展，一键复制汇报" },
+    team: { title: "团队总览", sub: "实时掌握成员负荷、进展与临期风险" },
+    archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
+    settings: { title: "设置中心", sub: "账号安全、外观偏好、分类与团队管理" }
+  };
+
+  const syncMeta = {
+    idle: ["syncing", "准备中"],
+    loading: ["syncing", "加载中…"],
+    syncing: ["syncing", "同步中…"],
+    pending: ["syncing", "待同步"],
+    ok: ["ok", "已同步"],
+    error: ["error", "同步失败 · 点击重试"],
+    conflict: ["error", "存在版本冲突"]
+  }[sync.status] || ["syncing", "同步中"];
 
   return (
     <>
-      {isWeChat ? (
-        <div className="info-banner wechat">
-          <span style={{ fontSize: 20 }}>💬</span>
-          <div>
-            <div style={{ fontWeight: 600 }}>请在外部浏览器中打开</div>
-            <div style={{ opacity: 0.9, fontSize: 12 }}>点右上角 ··· → 选择「在浏览器打开」，数据同步才能正常工作</div>
-          </div>
-        </div>
-      ) : null}
-
-      <div className="header">
-        {isMobile ? (
-          <div className="header-top">
-            <h1>{workspaceUser?.displayName || currentUser.displayName || currentUser.username}</h1>
-            <div className="header-actions">
-              {renderSyncPill()}
-              <button className="btn btn-ghost notification-trigger" onClick={openNotifications}>
-                通知{unreadNotifications > 0 ? <span className="notification-badge">{unreadNotifications > 99 ? "99+" : unreadNotifications}</span> : null}
-              </button>
-              <button type="button" className="btn btn-ghost" aria-label="设置" onClick={() => setShowSettings(true)}>⚙</button>
-              <button type="button" className="btn btn-ghost" onClick={() => setMobileDay(todayKey)}>今日</button>
-            </div>
-          </div>
-        ) : (
-          <div className="header-desktop">
-            <div className="header-brand">
-              <div className="header-brand-mark">
-                <img src="./assets/jiangsu-wenchuang-mark.png" alt="江苏文创" className="header-brand-logo" />
-              </div>
-              <div className="header-brand-copy">
-                <h1>{workspaceUser?.id === currentUser?.id ? `${currentUser.displayName || currentUser.username} 的工作台` : `${workspaceUser?.displayName || workspaceUser?.username} 的工作台`}</h1>
-              </div>
-            </div>
-
-            <div className="header-center">
-              <div className="week-nav">
-                <button type="button" className="week-nav-arrow" aria-label="上一周" onClick={() => setWeekOffset((current) => current - 1)}>‹</button>
-                <div className="week-nav-core">
-                  <div className="week-info">{fmtDate(days[0])} - {fmtDate(days[6])}</div>
-                  {weekOffset === 0 ? <span className="badge-week">本周</span> : null}
-                  <button type="button" className="btn-today" onClick={scrollToToday}>今日</button>
-                </div>
-                <button type="button" className="week-nav-arrow" aria-label="下一周" onClick={() => setWeekOffset((current) => current + 1)}>›</button>
-              </div>
-            </div>
-
-            <div className="header-actions">
-              {renderSyncPill()}
-              <button className="btn btn-ghost notification-trigger" onClick={openNotifications}>
-                通知{unreadNotifications > 0 ? <span className="notification-badge">{unreadNotifications > 99 ? "99+" : unreadNotifications}</span> : null}
-              </button>
-              {isAdmin && adminUsers.length ? (
-                <select
-                  className="workspace-select"
-                  value={workspaceUser?.id || ""}
-                  onChange={(event) => switchWorkspaceUser(adminUsers.find((user) => user.id === Number(event.target.value)))}
-                >
-                  {adminUsers.map((user) => (
-                    <option key={user.id} value={user.id}>{user.displayName || user.username}</option>
-                  ))}
-                </select>
-              ) : null}
-              <button className="btn btn-ghost" onClick={handleLogout}>退出</button>
-              <button className="btn btn-ghost" onClick={() => setShowArchive(true)}>已完结</button>
-              <button type="button" className="btn btn-ghost btn-icon" aria-label="设置" onClick={() => setShowSettings(true)}>⚙</button>
-              <button className="btn btn-primary" onClick={() => setShowAdd(true)}>+ 新任务</button>
-            </div>
-          </div>
-        )}
-      </div>
-
-      {sync.conflict ? (
-        <div className="sync-banner" role="alert">
-          <span>
-            ☁️ 这个工作台在其他设备或页面上有新的保存{sync.conflict.updatedAt ? `（${new Date(sync.conflict.updatedAt).toLocaleString()}）` : ""}，而这里也有尚未同步的修改。请选择保留哪一份，另一份会自动存为本地备份。
-          </span>
-          <div className="sync-banner-actions">
-            <button className="btn btn-outline" onClick={keepLocalVersion}>保留我的修改</button>
-            <button className="btn btn-dark" onClick={useCloudVersion}>使用云端版本</button>
-          </div>
-        </div>
-      ) : null}
-
-      {sync.initialLoading ? (
-        <div className="info-banner" role="status">正在加载工作台数据…</div>
-      ) : null}
-
       {isMobile ? (
-        <MobileView
-          data={mobileTasks}
-          categories={data.categories}
-          mobileDay={mobileDay}
+        <MobileShell
+          currentUser={currentUser}
+          workspaceUser={workspaceUser}
+          isAdmin={isAdmin}
+          adminUsers={adminUsers}
+          view={view}
+          setView={setView}
+          data={data}
+          filteredTasks={filteredTasks}
           todayKey={todayKey}
+          mobileDay={mobileDay}
           setMobileDay={setMobileDay}
-          searchQuery={searchQuery}
-          setSearchQuery={setSearchQuery}
           filterCat={filterCat}
           setFilterCat={setFilterCat}
-          getCellItems={getCellItems}
+          searchQuery={searchQuery}
+          setSearchQuery={setSearchQuery}
+          sync={sync}
+          unreadNotifications={unreadNotifications}
+          onOpenNotifications={handleOpenNotifications}
+          onOpenCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+          onOpenTask={handleOpenTask}
+          onOpenPlanDrawer={handleOpenPlanDrawer}
           onToggleItemDone={handleToggleItemDone}
-          onEditTask={handleOpenEditTask}
-          onOpenCellEditor={handleOpenCellEditor}
+          onQuickAddPlan={handleQuickAddPlan}
+          onSwitchWorkspace={(u) => switchWorkspaceUser(u, { targetView: "today" })}
+          onLoadSample={handleLoadSample}
+          renderReport={renderReport}
+          renderTeam={renderTeam}
+          renderArchive={renderArchive}
+          renderSettings={renderSettings}
+          banners={banners}
         />
       ) : (
-        <div className="desktop-shell">
-          <div className="filter-bar">
-            {["全部", ...data.categories].map((category) => (
+        <div className="app-layout">
+          {/* Collapsible Left Sidebar */}
+          <aside className={`sidebar ${sidebarCollapsed ? "collapsed" : ""}`}>
+            <div className="sidebar-brand">
+              <div className="brand-mark">
+                <img src="./assets/jiangsu-wenchuang-mark.png" alt="江苏文创" />
+              </div>
+              {!sidebarCollapsed ? (
+                <div className="brand-text">
+                  <div className="brand-name">江苏文创</div>
+                  <div className="brand-sub">部门协作工作台</div>
+                </div>
+              ) : null}
               <button
-                key={category}
                 type="button"
-                className={`filter-btn ${filterCat === category ? "active" : ""}`}
-                style={filterCat === category ? { background: category === "全部" ? "#1a1a2e" : catColor(category), borderColor: "transparent" } : {}}
-                onClick={() => setFilterCat(category)}
+                className="btn btn-ghost btn-icon btn-sm"
+                title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+                aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+                onClick={() => setSidebarCollapsed((v) => !v)}
               >
-                {category}
+                <Icon.PanelLeft size={15} />
               </button>
-            ))}
-            <div className="desktop-visibility-switch">
-              <button type="button" className={`filter-btn visibility-toggle-btn ${desktopVisibility === "active" ? "active" : ""}`} onClick={() => changeDesktopVisibility("active")}>
-                仅活跃
-              </button>
-              <button type="button" className={`filter-btn visibility-toggle-btn ${desktopVisibility === "all" ? "active" : ""}`} onClick={() => changeDesktopVisibility("all")}>
-                含静默
-              </button>
-            </div>
-            <div className="filter-search-wrap">
-              <input className="search-input" aria-label="搜索任务" value={searchQuery} onChange={(event) => setSearchQuery(event.target.value)} placeholder="🔍 搜索任务…" />
-            </div>
-          </div>
-
-          <div className="main-area">
-            <div className="day-header-row">
-              <div className="corner-cell">事项 ({filteredTasks.length})</div>
-              {days.map((date) => {
-                const isTodayCol = dateKey(date) === todayKey;
-                return (
-                  <div key={dateKey(date)} ref={isTodayCol ? todayColRef : null} className={`day-cell ${isTodayCol ? "today" : ""}`}>
-                    <div className="day-label">{dayLabel(date)}</div>
-                    <div className="day-num">{date.getDate()}</div>
-                  </div>
-                );
-              })}
             </div>
 
-            {desktopSections.map(({ category, activeTasks, silentTasks, total }) => {
-              const silentExpanded = isSilentCategoryExpanded(category);
-              return (
-                <React.Fragment key={category}>
-                  <div className="grid-container">
-                    <div className="cat-header" style={{ background: `${catColor(category)}12`, borderLeft: `3px solid ${catColor(category)}`, color: catColor(category) }}>
-                      <div className="cat-header-row">
-                        <span>{category}（{total}）</span>
-                        {silentTasks.length && !query ? (
-                          <button type="button" className="cat-toggle-btn" onClick={() => toggleSilentCategory(category)}>
-                            {silentExpanded ? `收起静默任务（${silentTasks.length}）` : `展开静默任务（${silentTasks.length}）`}
-                          </button>
-                        ) : null}
-                      </div>
-                    </div>
-                  </div>
-                  {activeTasks.map((task) => (
-                    <DesktopTaskRow
-                      key={task.id}
-                      task={task}
-                      days={days}
-                      todayKey={todayKey}
-                      expandedDay={expandedCell?.taskId === task.id ? expandedCell.day : null}
-                      onEditTask={handleOpenEditTask}
-                      onToggleItemDone={handleToggleItemDone}
-                      onOpenCellEditor={handleOpenCellEditor}
-                      onToggleExpand={handleToggleExpand}
-                    />
+            <button
+              type="button"
+              className="cmd-trigger"
+              title="搜索或快捷命令 (Ctrl/⌘ + K)"
+              onClick={() => setShowCommandPalette(true)}
+            >
+              <Icon.Search size={14} />
+              {!sidebarCollapsed ? (
+                <>
+                  <span className="cmd-trigger-label">搜索或跳转…</span>
+                  <span className="kbd">⌘K</span>
+                </>
+              ) : null}
+            </button>
+
+            <div className="nav-group">
+              <button type="button" className={`nav-item ${view === "today" ? "active" : ""}`} title="今日聚焦 (1)" onClick={() => setView("today")}>
+                <Icon.Target size={16} />
+                {!sidebarCollapsed ? (
+                  <>
+                    <span className="nav-item-label">今日聚焦</span>
+                    {todayPendingCount > 0 ? <span className="nav-badge tabular">{todayPendingCount}</span> : null}
+                  </>
+                ) : null}
+              </button>
+
+              <button type="button" className={`nav-item ${view === "week" ? "active" : ""}`} title="周历排期 (2)" onClick={() => setView("week")}>
+                <Icon.Calendar size={16} />
+                {!sidebarCollapsed ? <span className="nav-item-label">周历排期</span> : null}
+              </button>
+
+              <button type="button" className={`nav-item ${view === "tasks" ? "active" : ""}`} title="全部任务 (3)" onClick={() => setView("tasks")}>
+                <Icon.ListTodo size={16} />
+                {!sidebarCollapsed ? (
+                  <>
+                    <span className="nav-item-label">全部任务</span>
+                    <span className="nav-badge tabular">{data.tasks.length}</span>
+                  </>
+                ) : null}
+              </button>
+
+              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="日报 / 周报 (4)" onClick={() => setView("report")}>
+                <Icon.FileText size={16} />
+                {!sidebarCollapsed ? <span className="nav-item-label">日报 / 周报</span> : null}
+              </button>
+
+              {isAdmin ? (
+                <button type="button" className={`nav-item ${view === "team" ? "active" : ""}`} title="团队总览" onClick={() => setView("team")}>
+                  <Icon.Users size={16} />
+                  {!sidebarCollapsed ? <span className="nav-item-label">团队总览</span> : null}
+                </button>
+              ) : null}
+            </div>
+
+            {!sidebarCollapsed ? <div className="nav-section-label">工作空间</div> : <div style={{ height: 12 }} />}
+
+            <div className="nav-group">
+              <button type="button" className={`nav-item ${view === "archive" ? "active" : ""}`} title="已完结归档" onClick={() => setView("archive")}>
+                <Icon.Archive size={16} />
+                {!sidebarCollapsed ? (
+                  <>
+                    <span className="nav-item-label">已完结归档</span>
+                    {data.archivedTasks.length > 0 ? <span className="nav-badge tabular">{data.archivedTasks.length}</span> : null}
+                  </>
+                ) : null}
+              </button>
+
+              <button type="button" className="nav-item" title="通知中心" onClick={handleOpenNotifications}>
+                <Icon.Bell size={16} />
+                {!sidebarCollapsed ? (
+                  <>
+                    <span className="nav-item-label">通知中心</span>
+                    {unreadNotifications > 0 ? <span className="nav-badge alert tabular">{unreadNotifications > 99 ? "99+" : unreadNotifications}</span> : null}
+                  </>
+                ) : null}
+              </button>
+
+              <button type="button" className={`nav-item ${view === "settings" ? "active" : ""}`} title="设置中心" onClick={() => setView("settings")}>
+                <Icon.Settings size={16} />
+                {!sidebarCollapsed ? <span className="nav-item-label">设置中心</span> : null}
+              </button>
+            </div>
+
+            <div className="sidebar-spacer" />
+
+            <div className="sidebar-footer">
+              <button
+                type="button"
+                className={`sync-chip ${sync.status === "error" ? "clickable" : ""}`}
+                title={sync.errorMessage || syncMeta[1]}
+                onClick={sync.status === "error" ? sync.retry : undefined}
+              >
+                <span className={`sync-dot ${syncMeta[0]}`} />
+                {!sidebarCollapsed ? <span>{syncMeta[1]}</span> : null}
+              </button>
+
+              {!sidebarCollapsed ? (
+                <div className="segmented full">
+                  {[
+                    { key: "light", label: "浅色", icon: <Icon.Sun size={13} /> },
+                    { key: "dark", label: "深色", icon: <Icon.Moon size={13} /> },
+                    { key: "system", label: "自动", icon: <Icon.Monitor size={13} /> }
+                  ].map((t) => (
+                    <button
+                      key={t.key}
+                      type="button"
+                      className={`segmented-item ${preferences.themeMode === t.key ? "active" : ""}`}
+                      style={{ height: 26, fontSize: 11.5 }}
+                      onClick={() => preferences.setThemeMode(t.key)}
+                    >
+                      {t.icon}
+                    </button>
                   ))}
-                  {silentExpanded ? (
-                    silentTasks.map((task) => (
-                      <DesktopTaskRow
-                        key={task.id}
-                        task={task}
-                        days={days}
-                        todayKey={todayKey}
-                        muted
-                        expandedDay={expandedCell?.taskId === task.id ? expandedCell.day : null}
-                        onEditTask={handleOpenEditTask}
-                        onToggleItemDone={handleToggleItemDone}
-                        onOpenCellEditor={handleOpenCellEditor}
-                        onToggleExpand={handleToggleExpand}
-                      />
-                    ))
-                  ) : null}
-                </React.Fragment>
-              );
-            })}
+                </div>
+              ) : null}
 
-            {filteredTasks.length === 0 ? <div className="empty-grid-state">暂无匹配任务，点击右上角“+ 新任务”添加</div> : null}
-          </div>
+              <div className="sidebar-user">
+                <Avatar name={currentUser.displayName || currentUser.username} seed={currentUser.username} size={30} />
+                {!sidebarCollapsed ? (
+                  <>
+                    <div className="sidebar-user-meta">
+                      <div className="sidebar-user-name">{currentUser.displayName || currentUser.username}</div>
+                      <div className="sidebar-user-role">{isAdmin ? "管理员" : "团队成员"}</div>
+                    </div>
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" title="退出登录" aria-label="退出登录" onClick={handleLogout}>
+                      <Icon.LogOut size={15} />
+                    </button>
+                  </>
+                ) : null}
+              </div>
+            </div>
+          </aside>
+
+          {/* Right Main Stage */}
+          <main className="main-stage">
+            {banners}
+
+            <header className="topbar">
+              <div className="topbar-left">
+                <h1 className="topbar-title">{viewTitles[view]?.title}</h1>
+                <span className="topbar-sub">{viewTitles[view]?.sub}</span>
+              </div>
+
+              {view === "week" ? (
+                <div className="topbar-center">
+                  <div className="week-stepper">
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一周" onClick={() => setWeekOffset((v) => v - 1)}>
+                      <Icon.ChevronLeft size={16} />
+                    </button>
+                    <span className="week-range-label tabular">{fmtDate(days[0])} - {fmtDate(days[6])}</span>
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一周" onClick={() => setWeekOffset((v) => v + 1)}>
+                      <Icon.ChevronRight size={16} />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setWeekOffset(0);
+                      window.setTimeout(() => todayColRef.current?.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "center" }), 60);
+                    }}
+                  >
+                    本周
+                  </button>
+                </div>
+              ) : null}
+
+              <div className="topbar-right">
+                {view === "week" || view === "tasks" ? (
+                  <div className="search-box">
+                    <Icon.Search size={14} className="search-box-icon" />
+                    <input
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="筛选任务或计划…"
+                      aria-label="筛选任务"
+                    />
+                    {searchQuery ? (
+                      <button type="button" className="search-box-clear" aria-label="清空搜索" onClick={() => setSearchQuery("")}>
+                        <Icon.X size={13} />
+                      </button>
+                    ) : null}
+                  </div>
+                ) : null}
+
+                {isAdmin && adminUsers.length > 0 && view !== "team" ? (
+                  <select
+                    className="workspace-switcher"
+                    aria-label="切换成员工作台"
+                    value={workspaceUser?.id || ""}
+                    onChange={(e) => switchWorkspaceUser(adminUsers.find((u) => u.id === Number(e.target.value)), { targetView: null })}
+                  >
+                    {adminUsers.map((user) => (
+                      <option key={user.id} value={user.id}>
+                        {user.id === currentUser.id ? `我的工作台 (${user.displayName || user.username})` : `${user.displayName || user.username} 的工作台`}
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
+
+                <button type="button" className="btn btn-ghost btn-icon notif-btn" title="通知中心" aria-label="通知中心" onClick={handleOpenNotifications}>
+                  <Icon.Bell size={17} />
+                  {unreadNotifications > 0 ? <span className="notif-dot" /> : null}
+                </button>
+
+                <button type="button" className="btn btn-primary" onClick={() => setTaskDrawer({ open: true, mode: "create", task: null })}>
+                  <Icon.Plus size={15} /> 新建任务
+                </button>
+              </div>
+            </header>
+
+            {view === "today" ? (
+              <TodayView
+                user={currentUser}
+                workspaceUser={workspaceUser}
+                tasks={data.tasks}
+                todayKey={todayKey}
+                notifications={notifications}
+                onToggleItemDone={handleToggleItemDone}
+                onQuickAddPlan={handleQuickAddPlan}
+                onDeferItemToDay={handleDeferItemToDay}
+                onCarryOverAll={handleCarryOverAll}
+                onOpenTask={handleOpenTask}
+                onOpenPlanDrawer={handleOpenPlanDrawer}
+                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+                onLoadSample={handleLoadSample}
+                onJumpToNotification={handleJumpToNotification}
+                onCompleteNotification={handleCompleteNotification}
+                onGoToReport={() => setView("report")}
+              />
+            ) : null}
+
+            {view === "week" ? (
+              <WeekView
+                categories={data.categories}
+                filteredTasks={filteredTasks}
+                allTasksCount={data.tasks.length}
+                days={days}
+                todayKey={todayKey}
+                filterCat={filterCat}
+                setFilterCat={setFilterCat}
+                desktopVisibility={desktopVisibility}
+                onChangeVisibility={(mode) => { setDesktopVisibility(mode); setCollapsedCategories({}); }}
+                collapsedCategories={collapsedCategories}
+                onToggleSilentCategory={(cat, currentlyExpanded) => setCollapsedCategories((c) => ({ ...c, [cat]: currentlyExpanded }))}
+                searchQuery={searchQuery}
+                highlightedTaskId={highlightedTaskId}
+                todayColRef={todayColRef}
+                onOpenTask={handleOpenTask}
+                onOpenPlanDrawer={handleOpenPlanDrawer}
+                onToggleItemDone={handleToggleItemDone}
+                onQuickAddPlan={handleQuickAddPlan}
+                onDropMovePlan={handleDropMovePlan}
+                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+                onLoadSample={handleLoadSample}
+              />
+            ) : null}
+
+            {view === "tasks" ? (
+              <TasksView
+                categories={data.categories}
+                filteredTasks={filteredTasks}
+                todayKey={todayKey}
+                weekStart={weekStart}
+                weekEnd={weekEnd}
+                filterCat={filterCat}
+                setFilterCat={setFilterCat}
+                onOpenTask={handleOpenTask}
+                onOpenPlanDrawer={handleOpenPlanDrawer}
+                onQuickUpdateTask={(updated) => dispatch({ type: "updateTask", task: updated })}
+                onArchiveTask={handleArchiveTask}
+                onCreateTask={() => setTaskDrawer({ open: true, mode: "create", task: null })}
+              />
+            ) : null}
+
+            {view === "report" ? renderReport() : null}
+            {view === "team" && isAdmin ? renderTeam() : null}
+            {view === "archive" ? renderArchive() : null}
+            {view === "settings" ? renderSettings() : null}
+          </main>
         </div>
       )}
 
-      {isMobile ? (
-        <div className="mobile-bottom-bar">
-          <button type="button" className="mobile-bottom-btn" onClick={() => setMobileDay(todayKey)}>
-            <span className="mobile-bottom-icon">◉</span>
-            <span>今天</span>
-          </button>
-          <button className="mobile-bottom-btn" onClick={() => setShowArchive(true)}>
-            <span className="mobile-bottom-icon">✓</span>
-            <span>归档</span>
-          </button>
-          <button className="mobile-bottom-btn" onClick={openNotifications}>
-            <span className="mobile-bottom-icon">＠</span>
-            <span>通知{unreadNotifications > 0 ? `(${unreadNotifications > 99 ? "99+" : unreadNotifications})` : ""}</span>
-          </button>
-          <button className="mobile-bottom-btn mobile-bottom-btn-primary" onClick={() => setShowAdd(true)}>
-            <span className="mobile-bottom-icon">＋</span>
-            <span>新任务</span>
-          </button>
-          <button className="mobile-bottom-btn" onClick={() => setShowSettings(true)}>
-            <span className="mobile-bottom-icon">⚙</span>
-            <span>设置</span>
-          </button>
-        </div>
-      ) : null}
+      {/* Shared Drawers, Modals, Command Palette & Toasts */}
+      <TaskDrawer
+        open={taskDrawer.open}
+        mode={taskDrawer.mode}
+        initialTask={taskDrawer.task}
+        categories={data.categories}
+        mentionUsers={mentionUsers}
+        onClose={() => setTaskDrawer({ open: false, mode: "create", task: null })}
+        onSave={(draft) => {
+          if (taskDrawer.mode === "edit") {
+            dispatch({ type: "updateTask", task: draft });
+            pushToast("任务已更新");
+          } else {
+            dispatch({ type: "addTask", task: draft });
+            pushToast("任务已创建", "success", { onUndo: handleUndo });
+          }
+          setTaskDrawer({ open: false, mode: "create", task: null });
+        }}
+        onArchive={handleArchiveTask}
+        onDelete={handleDeleteTask}
+        onCompleteMentionTask={handleCompleteMentionTask}
+        onOpenPlanDay={(taskId, day) => {
+          setTaskDrawer({ open: false, mode: "create", task: null });
+          setPlanDrawer({ open: true, taskId, day });
+        }}
+      />
 
-      <Modal open={showAdd} onClose={() => setShowAdd(false)} title="添加新任务">
-        <TaskForm task={newTask} setTask={setNewTask} categories={data.categories} mentionUsers={mentionUsers} />
-        <button className="btn btn-dark btn-block" onClick={handleAddTask}>添加</button>
-      </Modal>
+      <PlanDrawer
+        open={planDrawer.open}
+        task={planDrawerTask}
+        day={planDrawer.day}
+        initialItems={planDrawerItems}
+        mentionUsers={mentionUsers}
+        onClose={() => setPlanDrawer({ open: false, taskId: null, day: null })}
+        onRequestCloseWithDirty={(proceed) => askConfirm({
+          title: "放弃未保存的计划改动？",
+          message: "当前编辑器中有尚未保存的修改，关闭后会丢失这些改动。",
+          confirmLabel: "放弃修改",
+          confirmTone: "danger",
+          onConfirm: () => {
+            setConfirmState(null);
+            proceed();
+          }
+        })}
+        onSave={(taskId, day, validItems) => {
+          dispatch({ type: "saveCellItems", taskId, day, items: validItems });
+          setPlanDrawer({ open: false, taskId: null, day: null });
+          pushToast(validItems.length ? "计划已保存" : "当日计划已清空", "success", { onUndo: handleUndo });
+        }}
+        onClear={(taskId, day) => {
+          dispatch({ type: "saveCellItems", taskId, day, items: [] });
+          setPlanDrawer({ open: false, taskId: null, day: null });
+          pushToast("当日计划已清空", "warning", { onUndo: handleUndo });
+        }}
+        onMoveItem={(movePayload) => {
+          dispatch({ type: "moveCellItem", ...movePayload });
+          pushToast(`已移至 ${movePayload.targetDay}`, "success", { onUndo: handleUndo });
+        }}
+        onCompleteMentionPlan={handleCompleteMentionPlan}
+      />
 
-      <Modal open={Boolean(editTask)} onClose={() => setEditTask(null)} title="编辑任务">
-        {editTask ? (
-          <>
-            <TaskForm task={editTask} setTask={setEditTask} categories={data.categories} mentionUsers={mentionUsers} />
-            <div style={{ display: "flex", gap: 10, marginTop: 10 }}>
-              <button className="btn btn-dark" style={{ flex: 1, padding: 11, borderRadius: 10, fontSize: 14 }} onClick={handleSaveTaskEdit}>保存</button>
-              {taskHasMentions(editTask) ? (
-                <button className="btn btn-outline" style={{ padding: "11px 16px", borderRadius: 10, fontSize: 14 }} onClick={() => handleCompleteMentionTask(editTask)}>任务已完成</button>
-              ) : null}
-              <button className="btn btn-success" style={{ padding: "11px 16px", borderRadius: 10, fontSize: 14 }} onClick={() => { dispatch({ type: "archiveTask", id: editTask.id }); setEditTask(null); pushToast("任务已完结归档"); }}>完结归档</button>
-              <button
-                className="btn btn-danger"
-                style={{ padding: "11px 16px", borderRadius: 10, fontSize: 14 }}
-                onClick={() => askConfirm({
-                  title: "删除任务",
-                  message: "任务本体和所有每日计划都会被删除。",
-                  confirmLabel: "确认删除",
-                  confirmTone: "danger",
-                  onConfirm: () => {
-                    dispatch({ type: "deleteTask", id: editTask.id });
-                    setEditTask(null);
-                    setConfirmState(null);
-                    pushToast("任务已删除", "warning");
-                  }
-                })}
-              >
-                删除
-              </button>
-            </div>
-          </>
-        ) : null}
-      </Modal>
+      <NotificationsDrawer
+        open={showNotifications}
+        notifications={notifications}
+        unreadCount={unreadNotifications}
+        onClose={() => setShowNotifications(false)}
+        onMarkAllRead={async () => {
+          await markNotificationsRead();
+          await refreshNotifications();
+          pushToast("已全部标为已读");
+        }}
+        onCompleteNotification={handleCompleteNotification}
+        onJumpToNotification={handleJumpToNotification}
+      />
 
-      <Modal open={Boolean(editCell)} onClose={requestCloseCellEditor} title="编辑当日计划" width={420}>
-        {editCell ? (
-          <>
-            <div style={{ fontSize: 12, color: "#999", marginBottom: 12 }}>
-              {data.tasks.find((task) => task.id === editCell.taskId)?.name} · {editCell.day}
-            </div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {cellItems.map((item, index) => (
-                <div key={item._editorKey || `editor-${index}`} className="plan-editor-card" style={item.status === "canceled" ? { opacity: 0.65 } : undefined}>
-                  <div className="plan-editor-head">
-                    <span className="plan-editor-title">计划 {index + 1} · {planItemStatusLabel(item)}</span>
-                    {cellItems.length > 1 ? (
-                      <button type="button" className="ghost-icon-btn" aria-label="删除此条计划" onClick={() => setCellItems((current) => current.filter((_, itemIndex) => itemIndex !== index))}>×</button>
-                    ) : null}
-                  </div>
-                  <input
-                    className="field-input"
-                    style={{ marginBottom: 6 }}
-                    placeholder="标题（显示在日历格中）"
-                    value={item.title}
-                    onChange={(event) => setCellItems((current) => current.map((it, itemIndex) => (itemIndex === index ? { ...it, title: event.target.value } : it)))}
-                  />
-                  <textarea
-                    className="field-textarea"
-                    rows={2}
-                    placeholder="详细内容（可选）"
-                    value={item.content}
-                    onChange={(event) => setCellItems((current) => current.map((it, itemIndex) => (itemIndex === index ? { ...it, content: event.target.value } : it)))}
-                  />
-                  <MentionPicker users={mentionUsers} onMention={(user) => appendMentionToPlan(index, user)} />
-                  {planHasMentions(item) ? (
-                    <div className="plan-editor-actions">
-                      <button className="btn btn-outline" onClick={() => handleCompleteMentionPlan(index)}>任务已完成</button>
-                    </div>
-                  ) : null}
-                  <div className="plan-editor-actions">
-                    <button className="btn btn-outline" onClick={() => updateCellItemStatus(index, item.status === "done" || item.done ? "pending" : "done")}>
-                      {item.status === "done" || item.done ? "恢复待办" : "标记完成"}
-                    </button>
-                    <button className="btn btn-outline" onClick={() => deferCellItemToTomorrow(index)}>顺延到明天</button>
-                    <button className="btn btn-outline" onClick={() => deferCellItemToDate(index)}>改到指定日期</button>
-                    <button className="btn btn-outline" onClick={() => updateCellItemStatus(index, item.status === "waiting" ? "pending" : "waiting")}>
-                      {item.status === "waiting" ? "恢复待办" : "设为待跟进"}
-                    </button>
-                    <button className="btn btn-danger" onClick={() => updateCellItemStatus(index, item.status === "canceled" ? "pending" : "canceled")}>
-                      {item.status === "canceled" ? "恢复待办" : "取消此项"}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-            <button type="button" className="plan-add-btn" onClick={() => setCellItems((current) => [...current, makeEditorItem()])}>+ 添加计划</button>
-            <div style={{ display: "flex", gap: 10, marginTop: 12 }}>
-              <button type="button" className="btn btn-dark" style={{ flex: 1, padding: 11, borderRadius: 10, fontSize: 14 }} onClick={handleSaveCellEdit}>保存</button>
-              <button
-                type="button"
-                className="btn btn-danger"
-                style={{ padding: "11px 16px", borderRadius: 10, fontSize: 14 }}
-                onClick={() => {
-                  dispatch({ type: "saveCellItems", taskId: editCell.taskId, day: editCell.day, items: [] });
-                  resetCellEditor();
-                  pushToast("计划已清除", "warning");
-                }}
-              >
-                清除
-              </button>
-            </div>
-          </>
-        ) : null}
-      </Modal>
-
-      <Modal open={showArchive} onClose={() => setShowArchive(false)} title={`已完结任务 (${data.archivedTasks.length})`} width={440}>
-        {data.archivedTasks.length === 0 ? (
-          <div style={{ padding: 20, textAlign: "center", color: "#bbb" }}>暂无已完结任务</div>
-        ) : (
-          <>
-            <div className="archive-toolbar">
-              <input
-                className="archive-search-input"
-                value={archiveQuery}
-                onChange={(event) => setArchiveQuery(event.target.value)}
-                placeholder="搜索已完成任务…"
-              />
-              <select className="archive-filter-select" value={archiveCategory} onChange={(event) => setArchiveCategory(event.target.value)}>
-                {["全部", ...data.categories].map((category) => (
-                  <option key={category} value={category}>{category}</option>
-                ))}
-              </select>
-              <select className="archive-filter-select" value={archiveSort} onChange={(event) => setArchiveSort(event.target.value)}>
-                <option value="latest">最近归档</option>
-                <option value="earliest">最早归档</option>
-                <option value="category">按分类</option>
-              </select>
-            </div>
-            <div style={{ maxHeight: "60vh", overflow: "auto" }}>
-            {archiveTasks.length === 0 ? (
-              <div style={{ padding: 20, textAlign: "center", color: "#bbb" }}>没有匹配的已完成任务</div>
-            ) : archiveTasks.map((task) => (
-              <div key={task.id} className="archive-item">
-                <div className="archive-main">
-                  <div className="archive-name">{task.name}</div>
-                  <div className="archive-meta">{task.category} · 归档于 {task.archivedAt ? new Date(task.archivedAt).toLocaleDateString() : ""}</div>
-                  <div className="archive-meta">
-                    {task.responsible ? `负责人：${task.responsible}` : "负责人：未填写"}
-                    {formatDeadline(task) ? ` · 截止：${formatDeadline(task)}` : ""}
-                  </div>
-                  {getLatestPlanSummary(task) ? <div className="archive-summary">最近计划：{getLatestPlanSummary(task)}</div> : null}
-                </div>
-                <div className="archive-actions">
-                  <button className="btn btn-outline" style={{ fontSize: 12, padding: "4px 10px", borderRadius: 6 }} onClick={() => openArchiveDetail(task)}>历史计划</button>
-                  <button className="btn btn-outline" style={{ fontSize: 12, padding: "4px 10px", borderRadius: 6 }} onClick={() => dispatch({ type: "restoreTask", id: task.id })}>恢复</button>
-                  <button className="btn btn-outline" style={{ fontSize: 12, padding: "4px 10px", borderRadius: 6 }} onClick={() => duplicateArchivedTask(task)}>复制</button>
-                  <button
-                    className="btn btn-danger"
-                    style={{ fontSize: 12, padding: "4px 10px", borderRadius: 6 }}
-                    onClick={() => askConfirm({
-                      title: "删除归档任务",
-                      message: "归档记录将被永久删除。",
-                      confirmLabel: "确认删除",
-                      confirmTone: "danger",
-                      onConfirm: () => {
-                        dispatch({ type: "deleteArchivedTask", id: task.id });
-                        setConfirmState(null);
-                        pushToast("归档任务已删除", "warning");
-                      }
-                    })}
-                  >
-                    删除
-                  </button>
-                </div>
-              </div>
-            ))}
-            </div>
-          </>
-        )}
-      </Modal>
-
-      <Modal open={Boolean(archiveDetailTask)} onClose={() => setArchiveDetailTask(null)} title={archiveDetailTask ? `${archiveDetailTask.name} · 历史计划` : "历史计划"} width={520}>
-        {archiveDetailTask ? (
-          <>
-            <div className="archive-detail-meta">
-              <div><strong>分类：</strong>{archiveDetailTask.category}</div>
-              <div><strong>归档时间：</strong>{archiveDetailTask.archivedAt ? new Date(archiveDetailTask.archivedAt).toLocaleString() : "未记录"}</div>
-              <div><strong>截止日期：</strong>{formatDeadline(archiveDetailTask) || "未设置"}</div>
-            </div>
-            {getArchivePlanDays(archiveDetailTask).length === 0 ? (
-              <div style={{ padding: 20, textAlign: "center", color: "#bbb" }}>这个任务没有历史计划记录</div>
-            ) : (
-              <div className="archive-plan-list">
-                {getArchivePlanDays(archiveDetailTask).map(([day, items]) => (
-                  <div key={`${archiveDetailTask.id}-${day}`} className="archive-plan-day">
-                    <div className="archive-plan-day-label">{formatDateInput(day)}</div>
-                    <div className="archive-plan-items">
-                      {items.map((item, index) => (
-                        <div key={`${archiveDetailTask.id}-${day}-${index}`} className="archive-plan-item">
-                          <div className={`archive-plan-check ${item.done ? "done" : ""}`}>{item.done ? "✓" : item.status === "canceled" ? "×" : ""}</div>
-                          <div className="archive-plan-copy">
-                            <div className={`archive-plan-title ${item.done || item.status === "canceled" ? "done" : ""}`}>
-                              {item.title || item.content.split("\n")[0]}{item.status === "waiting" ? " · 待跟进" : item.status === "canceled" ? " · 已取消" : ""}
-                            </div>
-                            {item.title && item.content ? <div className={`archive-plan-detail ${item.done || item.status === "canceled" ? "done" : ""}`}>{item.content}</div> : null}
-                          </div>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </>
-        ) : null}
-      </Modal>
-
-      <Modal open={showSettings} onClose={() => setShowSettings(false)} title="设置" width={420}>
-        <div className="data-section" style={{ marginTop: 0, paddingTop: 0, borderTop: "none" }}>
-          <div className="data-section-title">☁️ 服务端同步</div>
-          <div className="status-box">
-            <div><strong>同步方式：</strong>Alibaba Cloud API + MySQL</div>
-            <div><strong>当前工作台：</strong>{workspaceUser?.displayName || workspaceUser?.username}</div>
-            <div><strong>同步状态：</strong>{{ ok: "已同步", syncing: "同步中", pending: "待同步", loading: "加载中", error: "同步失败", conflict: "有冲突待处理" }[sync.status] || "同步中"}</div>
-            {sync.errorMessage ? <div><strong>说明：</strong>{sync.errorMessage}</div> : null}
-          </div>
-          <p className="settings-note" style={{ marginTop: 10 }}>
-            服务端数据库是唯一真实数据源。修改会先保存在本机，再自动同步到服务端；网络中断时不会丢失，恢复后自动补传。
-          </p>
-          <div className="inline-actions">
-            <button className="btn btn-outline" onClick={pullFromCloud}>↓ 从服务端刷新</button>
-            <button className="btn btn-outline" onClick={handleLogout}>退出登录</button>
-          </div>
-        </div>
-
-        <div className="data-section">
-          <div className="data-section-title">修改密码</div>
-          <form className="admin-user-form" onSubmit={handleChangePassword}>
-            <input
-              className="field-input"
-              type="password"
-              autoComplete="current-password"
-              aria-label="当前密码"
-              value={passwordForm.currentPassword}
-              onChange={(event) => setPasswordForm((current) => ({ ...current, currentPassword: event.target.value }))}
-              placeholder="当前密码"
-            />
-            <input
-              className="field-input"
-              type="password"
-              autoComplete="new-password"
-              aria-label="新密码"
-              value={passwordForm.newPassword}
-              onChange={(event) => setPasswordForm((current) => ({ ...current, newPassword: event.target.value }))}
-              placeholder="新密码，至少 8 位"
-            />
-            <input
-              className="field-input"
-              type="password"
-              autoComplete="new-password"
-              aria-label="确认新密码"
-              value={passwordForm.confirmPassword}
-              onChange={(event) => setPasswordForm((current) => ({ ...current, confirmPassword: event.target.value }))}
-              placeholder="再次输入新密码"
-            />
-            <button className="btn btn-dark" type="submit">修改密码</button>
-          </form>
-        </div>
-
-        {isAdmin ? (
-          <div className="data-section">
-            <div className="data-section-title">账号管理</div>
-            <form className="admin-user-form" onSubmit={handleCreateAdminUser}>
-              <input
-                className="field-input"
-                value={adminUserForm.username}
-                onChange={(event) => setAdminUserForm((current) => ({ ...current, username: event.target.value }))}
-                placeholder="账号，如 zhangsan"
-              />
-              <input
-                className="field-input"
-                value={adminUserForm.displayName}
-                onChange={(event) => setAdminUserForm((current) => ({ ...current, displayName: event.target.value }))}
-                placeholder="显示名"
-              />
-              <input
-                className="field-input"
-                type="password"
-                value={adminUserForm.password}
-                onChange={(event) => setAdminUserForm((current) => ({ ...current, password: event.target.value }))}
-                placeholder="初始密码，至少 8 位"
-              />
-              {isSuperAdmin ? (
-                <select
-                  className="field-select"
-                  value={adminUserForm.role}
-                  onChange={(event) => setAdminUserForm((current) => ({ ...current, role: event.target.value }))}
-                >
-                  <option value="user">普通用户</option>
-                  <option value="admin">管理员</option>
-                </select>
-              ) : null}
-              {isSuperAdmin && adminUserForm.role === "admin" ? (
-                <select
-                  className="field-select"
-                  value={adminUserForm.adminLevel}
-                  onChange={(event) => setAdminUserForm((current) => ({ ...current, adminLevel: Number(event.target.value) }))}
-                >
-                  <option value={1}>一级管理员</option>
-                  <option value={2}>二级管理员</option>
-                  <option value={3}>三级管理员</option>
-                </select>
-              ) : null}
-              <button className="btn btn-dark" type="submit">创建账号</button>
-            </form>
-            <div className="admin-user-list">
-              {adminUsers.map((user) => (
-                <div key={user.id} className="admin-user-row">
-                  <div className="admin-user-main">
-                    <div className="admin-user-name">{user.displayName || user.username}</div>
-                    <div className="admin-user-meta">
-                      {user.username} · {adminRoleLabel(user)} · {user.isActive ? "启用" : "停用"}
-                    </div>
-                  </div>
-                  <div className="admin-user-actions">
-                    <button className="btn btn-outline" onClick={() => switchWorkspaceUser(user)}>工作台</button>
-                    {canManageListedUser(user) ? (
-                      <>
-                        <button className="btn btn-outline" onClick={() => handleResetUserPassword(user)}>重置密码</button>
-                        <button className="btn btn-danger" onClick={() => handleToggleUserActive(user)} disabled={user.id === currentUser?.id}>
-                          {user.isActive ? "停用" : "启用"}
-                        </button>
-                        <button className="btn btn-danger" onClick={() => handleDeleteAdminUser(user)} disabled={user.id === currentUser?.id}>
-                          删除
-                        </button>
-                      </>
-                    ) : null}
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        ) : null}
-
-        <div className="data-section">
-          <div className="data-section-title">本地数据</div>
-          <div className="data-actions">
-            <button className="btn btn-primary" onClick={exportData}>📤 导出</button>
-            <button className="btn btn-outline" onClick={() => fileRef.current?.click()}>📥 导入</button>
-            <button className="btn btn-danger" onClick={resetDataWithBackup}>🗑 重置</button>
-          </div>
-        </div>
-
-        <div className="data-section">
-          <div className="data-section-title">本地备份</div>
-          <div className="status-box">
-            {backupInfo ? (
-              <>
-                <div><strong>最近备份：</strong>{new Date(backupInfo.savedAt).toLocaleString()}</div>
-                <div><strong>原因：</strong>{backupInfo.reason}</div>
-              </>
-            ) : (
-              <div>当前没有本地备份。</div>
-            )}
-          </div>
-          <div className="inline-actions">
-            <button className="btn btn-outline" onClick={restoreBackup}>恢复最近备份</button>
-          </div>
-        </div>
-
-        <div className="data-section">
-          <div className="data-section-title">分类管理</div>
-          <div className="settings-note">分类顺序会同步到顶部标签栏和新增任务表单。删除分类时，系统会先要求你把现有任务迁移到其他分类，不会直接丢失任务。</div>
-          <div className="category-admin-list">
-            {data.categories.map((category, index) => (
-              <div key={category} className="category-admin-row">
-                <div className="category-admin-name">
-                  <span className="category-admin-dot" style={{ background: catColor(category) }} />
-                  <span>{category}</span>
-                </div>
-                <div className="category-admin-actions">
-                  <button className="btn btn-outline" onClick={() => moveCategory(category, -1)} disabled={index === 0}>上移</button>
-                  <button className="btn btn-outline" onClick={() => moveCategory(category, 1)} disabled={index === data.categories.length - 1}>下移</button>
-                  <button className="btn btn-outline" onClick={() => renameCategory(category)}>重命名</button>
-                  <button className="btn btn-danger" onClick={() => removeCategory(category)}>删除</button>
-                </div>
-              </div>
-            ))}
-          </div>
-          <div className="inline-actions">
-            <button className="btn btn-dark" onClick={addCategory}>新增分类</button>
-          </div>
-        </div>
-
-        <div className="data-section">
-          <div className="data-section-title">使用说明</div>
-          <div className="settings-note">
-            <p>1. 数据会优先写入服务端，再同步到其他设备，跨端一致性会比 Gist 方案稳定。</p>
-            <p>2. 如果其他设备已经写入了新版本，顶部仍会提示你决定保留本地还是采用服务端版本。</p>
-            <p>3. 导入、重置、覆盖服务端版本之前，系统仍会自动保留一份本地备份。</p>
-          </div>
-        </div>
-      </Modal>
-
-      <Modal open={showNotifications} onClose={() => setShowNotifications(false)} title="通知" width={460}>
-        <div className="notification-panel">
-          {notifications.length === 0 ? (
-            <div className="notification-empty">暂无通知</div>
-          ) : notifications.map((notification) => (
-            <div key={notification.id} className={`notification-item ${notification.readAt ? "" : "unread"} ${notification.completedAt ? "completed" : ""}`}>
-              <div className="notification-item-head">
-                <span>{notification.completedAt ? `${notificationCompletedByLabel(notification)} 标记任务已完成` : `${notificationActorLabel(notification)} 提到了你`}</span>
-                <time>{notification.createdAt ? new Date(notification.createdAt).toLocaleString() : ""}</time>
-              </div>
-              <div className="notification-item-title">{notification.sourceTitle}</div>
-              {notification.sourceContent ? <div className="notification-item-content">{notification.sourceContent}</div> : null}
-              <div className="notification-item-meta">
-                {notificationMeta(notification)}
-                {notification.completedAt ? ` · 已完成 ${new Date(notification.completedAt).toLocaleString()}` : ""}
-              </div>
-              {!notification.completedAt ? (
-                <div className="notification-item-actions">
-                  <button className="btn btn-outline" onClick={() => handleCompleteNotification(notification)}>任务已完成</button>
-                </div>
-              ) : null}
-            </div>
-          ))}
-        </div>
-      </Modal>
+      <CommandPalette
+        open={showCommandPalette}
+        onClose={() => setShowCommandPalette(false)}
+        items={commandItems}
+      />
 
       <ConfirmDialog
         open={Boolean(confirmState)}
@@ -1928,8 +1634,7 @@ function App() {
         onConfirm={confirmState?.onConfirm}
       />
 
-      <ToastStack toasts={toasts} />
-      <input ref={fileRef} type="file" accept=".json" style={{ display: "none" }} onChange={handleImportFile} />
+      <ToastStack toasts={toasts} onDismiss={dismissToast} />
     </>
   );
 }
