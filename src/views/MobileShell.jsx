@@ -8,6 +8,7 @@ export function MobileShell({
   currentUser,
   workspaceUser,
   isAdmin,
+  canAccessTeam,
   readOnly = false,
   adminUsers,
   projects = [],
@@ -32,6 +33,7 @@ export function MobileShell({
   onToggleItemDone,
   onQuickAddPlan,
   onAddInboxItem,
+  onEditInboxItem,
   onToggleInboxItem,
   onDeleteInboxItem,
   onConvertInboxToTask,
@@ -48,6 +50,17 @@ export function MobileShell({
   const [showSearch, setShowSearch] = useState(false);
   const [quickTaskId, setQuickTaskId] = useState("__inbox__");
   const [quickText, setQuickText] = useState("");
+  const [editingInboxId, setEditingInboxId] = useState(null);
+  const [editingInboxText, setEditingInboxText] = useState("");
+  const hasTeamAccess = Boolean(canAccessTeam ?? isAdmin);
+
+  function commitMobileInboxEdit() {
+    if (!editingInboxId) return;
+    const trimmed = editingInboxText.trim();
+    if (trimmed) onEditInboxItem?.(editingInboxId, trimmed);
+    setEditingInboxId(null);
+    setEditingInboxText("");
+  }
 
   const mobileDayObj = new Date(`${mobileDay}T00:00:00`);
   const monday = getMonday(mobileDayObj);
@@ -181,6 +194,18 @@ export function MobileShell({
           ) : null}
           {isDayView && !isSelectedToday ? (
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setMobileDay(todayKey)}>回今日</button>
+          ) : null}
+          {projects.length > 0 ? (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              style={view === "projects" ? { color: "var(--accent)", background: "var(--accent-soft)" } : undefined}
+              aria-label="项目空间"
+              title={`项目空间 (${projects.length})`}
+              onClick={() => setView("projects")}
+            >
+              <Icon.Briefcase size={17} />
+            </button>
           ) : null}
           {!readOnly ? (
             <button
@@ -320,34 +345,77 @@ export function MobileShell({
                   <Icon.Inbox size={13} /> 临时待办 ({activeInbox.filter((i) => !i.done).length} 待完成)
                   <span className="badge badge-neutral" style={{ fontWeight: 500, fontSize: 10 }}>自动进汇报</span>
                 </div>
-                {activeInbox.map((item) => (
-                  <div key={item.id} className="plan-check-row">
-                    <button
-                      type="button"
-                      disabled={readOnly}
-                      className={`check-circle ${item.done ? "done" : ""}`}
-                      aria-label={item.done ? "取消完成" : "标记完成"}
-                      onClick={() => onToggleInboxItem?.(item.id)}
-                    >
-                      {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
-                    </button>
-                    <div className="plan-row-copy">
-                      <div className={`plan-row-title ${item.done ? "done" : ""}`}>{item.text}</div>
-                    </div>
-                    {!readOnly ? (
-                      <div style={{ display: "flex", gap: 2 }}>
-                        {!item.done ? (
-                          <button type="button" className="btn btn-ghost btn-sm" style={{ padding: "0 6px" }} onClick={() => onConvertInboxToTask?.(item)}>
-                            转任务
-                          </button>
-                        ) : null}
-                        <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="删除" onClick={() => onDeleteInboxItem?.(item.id)}>
-                          <Icon.X size={13} />
-                        </button>
+                {activeInbox.map((item) => {
+                  const isEditing = editingInboxId === item.id;
+                  return (
+                    <div key={item.id} className="plan-check-row">
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        className={`check-circle ${item.done ? "done" : ""}`}
+                        aria-label={item.done ? "取消完成" : "标记完成"}
+                        onClick={() => onToggleInboxItem?.(item.id)}
+                      >
+                        {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                      </button>
+                      <div className="plan-row-copy">
+                        {isEditing ? (
+                          <input
+                            className="field-input"
+                            style={{ padding: "4px 8px", fontSize: 13 }}
+                            value={editingInboxText}
+                            autoFocus
+                            onChange={(e) => setEditingInboxText(e.target.value)}
+                            onBlur={commitMobileInboxEdit}
+                            onKeyDown={(e) => {
+                              if (e.nativeEvent?.isComposing) return;
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                commitMobileInboxEdit();
+                              } else if (e.key === "Escape") {
+                                setEditingInboxId(null);
+                                setEditingInboxText("");
+                              }
+                            }}
+                          />
+                        ) : (
+                          <div
+                            className={`plan-row-title ${item.done ? "done" : ""} ${!readOnly ? "clickable-text" : ""}`}
+                            role={!readOnly ? "button" : undefined}
+                            tabIndex={!readOnly ? 0 : undefined}
+                            onClick={() => {
+                              if (readOnly) return;
+                              setEditingInboxId(item.id);
+                              setEditingInboxText(item.text || "");
+                            }}
+                            onKeyDown={(e) => {
+                              if (readOnly) return;
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setEditingInboxId(item.id);
+                                setEditingInboxText(item.text || "");
+                              }
+                            }}
+                          >
+                            {item.text}
+                          </div>
+                        )}
                       </div>
-                    ) : null}
-                  </div>
-                ))}
+                      {!readOnly && !isEditing ? (
+                        <div style={{ display: "flex", gap: 2 }}>
+                          {!item.done ? (
+                            <button type="button" className="btn btn-ghost btn-sm" style={{ padding: "0 6px" }} onClick={() => onConvertInboxToTask?.(item)}>
+                              转任务
+                            </button>
+                          ) : null}
+                          <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="删除" onClick={() => onDeleteInboxItem?.(item.id)}>
+                            <Icon.X size={13} />
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  );
+                })}
               </div>
             ) : null}
 
@@ -365,43 +433,91 @@ export function MobileShell({
                   ) : null}
                 />
               </div>
-            ) : dayGroups.map(({ task, items }) => (
-              <div key={task.id} className="card" style={{ marginBottom: 10, padding: "12px 14px", borderLeft: `3px solid ${catColor(task.category, data.categoryColors)}` }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
-                  <button
-                    type="button"
-                    className="today-task-title-btn"
-                    onClick={() => onOpenTask(task)}
-                  >
-                    <span className="today-task-name">{task.name}</span>
-                  </button>
-                  {!readOnly ? (
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>编辑</button>
-                  ) : null}
-                </div>
-                {items.map((item, idx) => (
-                  <div key={`${task.id}-${mobileDay}-${idx}`} className="plan-check-row">
-                    <button
-                      type="button"
-                      disabled={readOnly}
-                      className={`check-circle ${item.done ? "done" : ""}`}
-                      aria-label={item.done ? "取消完成" : "标记完成"}
-                      aria-pressed={item.done}
-                      onClick={() => onToggleItemDone(task.id, mobileDay, idx)}
-                    >
-                      {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
-                    </button>
-                    <div className="plan-row-copy">
-                      <div className={`plan-row-title ${item.done ? "done" : ""}`}>
-                        {item.title || item.content}
-                        {item.status === "waiting" ? <span className="badge badge-hold" style={{ marginLeft: 6 }}>待跟进</span> : null}
-                      </div>
-                      {item.title && item.content ? <div className="plan-row-detail">{item.content}</div> : null}
+            ) : dayGroups.map(({ task, items }) => {
+              const singleSameTitle =
+                items.length === 1 &&
+                (items[0].title || "").trim() === (task.name || "").trim() &&
+                !(items[0].content || "").trim();
+              if (singleSameTitle) {
+                const only = items[0];
+                return (
+                  <div key={task.id} className="card" style={{ marginBottom: 10, padding: "10px 14px", borderLeft: `3px solid ${catColor(task.category, data.categoryColors)}` }}>
+                    <div className="plan-check-row" style={{ padding: 0 }}>
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        className={`check-circle ${only.done ? "done" : ""}`}
+                        aria-label={only.done ? "取消完成" : "标记完成"}
+                        aria-pressed={only.done}
+                        onClick={() => onToggleItemDone(task.id, mobileDay, 0)}
+                      >
+                        {only.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                      </button>
+                      <button
+                        type="button"
+                        className="today-task-title-btn"
+                        style={{ flex: 1, minWidth: 0, textAlign: "left" }}
+                        onClick={() => onOpenTask(task)}
+                      >
+                        <span className={`today-task-name ${only.done ? "done" : ""}`}>{task.name}</span>
+                        {only.status === "waiting" ? <span className="badge badge-hold" style={{ marginLeft: 6 }}>待跟进</span> : null}
+                      </button>
+                      {!readOnly ? (
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>编辑</button>
+                      ) : null}
                     </div>
                   </div>
-                ))}
-              </div>
-            ))}
+                );
+              }
+              return (
+                <div key={task.id} className="card" style={{ marginBottom: 10, padding: "12px 14px", borderLeft: `3px solid ${catColor(task.category, data.categoryColors)}` }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
+                    <button
+                      type="button"
+                      className="today-task-title-btn"
+                      onClick={() => onOpenTask(task)}
+                    >
+                      <span className="today-task-name">{task.name}</span>
+                    </button>
+                    {!readOnly ? (
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>编辑</button>
+                    ) : null}
+                  </div>
+                  {items.map((item, idx) => (
+                    <div key={`${task.id}-${mobileDay}-${idx}`} className="plan-check-row">
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        className={`check-circle ${item.done ? "done" : ""}`}
+                        aria-label={item.done ? "取消完成" : "标记完成"}
+                        aria-pressed={item.done}
+                        onClick={() => onToggleItemDone(task.id, mobileDay, idx)}
+                      >
+                        {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                      </button>
+                      <div
+                        className={`plan-row-copy ${!readOnly ? "clickable-text" : ""}`}
+                        role={!readOnly ? "button" : undefined}
+                        tabIndex={!readOnly ? 0 : undefined}
+                        onClick={() => { if (!readOnly) onOpenPlanDrawer(task.id, mobileDay); }}
+                        onKeyDown={(e) => {
+                          if (!readOnly && (e.key === "Enter" || e.key === " ")) {
+                            e.preventDefault();
+                            onOpenPlanDrawer(task.id, mobileDay);
+                          }
+                        }}
+                      >
+                        <div className={`plan-row-title ${item.done ? "done" : ""}`}>
+                          {item.title || item.content}
+                          {item.status === "waiting" ? <span className="badge badge-hold" style={{ marginLeft: 6 }}>待跟进</span> : null}
+                        </div>
+                        {item.title && item.content ? <div className="plan-row-detail">{item.content}</div> : null}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
           </div>
         </>
       ) : null}
@@ -471,7 +587,7 @@ export function MobileShell({
       {view === "settings" ? (
         <div className="mobile-content" style={{ padding: 0 }}>
           <div style={{ padding: "12px 14px 0", display: "flex", flexDirection: "column", gap: 10 }}>
-            {isAdmin && adminUsers.length > 0 ? (
+            {hasTeamAccess && adminUsers.length > 0 ? (
               <div className="card" style={{ padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <span style={{ fontSize: 13, fontWeight: 600 }}>切换工作台</span>
                 <CustomSelect
@@ -490,7 +606,7 @@ export function MobileShell({
               <button type="button" className="btn btn-secondary" onClick={() => setView("archive")}>
                 <Icon.Archive size={14} /> 已完结 ({data.archivedTasks.length})
               </button>
-              {isAdmin ? (
+              {hasTeamAccess ? (
                 <button type="button" className="btn btn-secondary" style={{ gridColumn: "1 / -1" }} onClick={() => setView("team")}>
                   <Icon.Users size={14} /> 团队总览
                 </button>

@@ -404,7 +404,12 @@ export async function resetAdminUserPassword(userId, password) {
   return json.user;
 }
 
-export async function listNotifications(limit = 50, offset = 0) {
+export async function listNotifications(limitOrOptions = 50, offsetArg = 0) {
+  const opts = limitOrOptions && typeof limitOrOptions === "object"
+    ? limitOrOptions
+    : { limit: limitOrOptions, offset: offsetArg };
+  const limit = Number.isFinite(Number(opts.limit)) ? Number(opts.limit) : 50;
+  const offset = Number.isFinite(Number(opts.offset)) ? Number(opts.offset) : 0;
   const params = new URLSearchParams({ limit: String(limit) });
   if (offset > 0) params.set("offset", String(offset));
   const json = await request(`/notifications?${params.toString()}`);

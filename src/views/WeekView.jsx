@@ -265,10 +265,24 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
   );
 });
 
+const WORKDAYS_PREF_KEY = "wm_week_workdays_only_v1";
+
+function loadWorkdaysPref() {
+  try {
+    const saved = localStorage.getItem(WORKDAYS_PREF_KEY);
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+  } catch {
+    // ignore
+  }
+  return typeof window !== "undefined" && window.innerWidth <= 1366;
+}
+
 export function WeekView({
   categories,
   categoryColors,
   projects = [],
+  inbox = [],
   mentionUsers = [],
   currentUser = null,
   readOnly = false,
@@ -289,6 +303,7 @@ export function WeekView({
   onOpenTask,
   onOpenPlanDrawer,
   onToggleItemDone,
+  onToggleInboxItem,
   onQuickAddPlan,
   onDropMovePlan,
   onCreateTask,
@@ -297,7 +312,19 @@ export function WeekView({
   const [inlineCell, setInlineCell] = useState(null);
   const [dragSource, setDragSource] = useState(null);
   const [dragTarget, setDragTarget] = useState(null);
-  const [workdaysOnly, setWorkdaysOnly] = useState(false);
+  const [workdaysOnly, setWorkdaysOnly] = useState(() => loadWorkdaysPref());
+
+  function toggleWorkdaysOnly() {
+    setWorkdaysOnly((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(WORKDAYS_PREF_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
 
   const visibleDays = useMemo(() => (workdaysOnly ? days.slice(0, 5) : days), [days, workdaysOnly]);
 
@@ -341,6 +368,26 @@ export function WeekView({
       .filter((sec) => sec.total > 0);
   }, [categories, filteredTasks, nearbyDayKeys, days, weekStart, weekEnd]);
 
+  const weekInboxByDay = useMemo(() => {
+    const map = {};
+    const daySet = new Set(days.map((d) => dateKey(d)));
+    for (const item of Array.isArray(inbox) ? inbox : []) {
+      const text = String(item?.text || "").trim();
+      if (!text) continue;
+      if (query && !text.toLowerCase().includes(query)) continue;
+      const effectiveDay = (item.done && item.doneDay) ? item.doneDay : (item.day || "");
+      if (!effectiveDay || !daySet.has(effectiveDay)) continue;
+      if (!map[effectiveDay]) map[effectiveDay] = [];
+      map[effectiveDay].push(item);
+    }
+    return map;
+  }, [inbox, days, query]);
+
+  const weekInboxTotal = useMemo(
+    () => Object.values(weekInboxByDay).reduce((sum, arr) => sum + arr.length, 0),
+    [weekInboxByDay]
+  );
+
   const dayTotals = useMemo(() => {
     const map = {};
     days.forEach((date) => {
@@ -354,10 +401,13 @@ export function WeekView({
           done += items.filter((i) => i.done).length;
         }
       });
+      const dayInbox = weekInboxByDay[key] || [];
+      count += dayInbox.length;
+      done += dayInbox.filter((i) => i.done).length;
       map[key] = { count, done, pending: count - done };
     });
     return map;
-  }, [days, filteredTasks]);
+  }, [days, filteredTasks, weekInboxByDay]);
 
   function isSilentExpanded(category) {
     if (query) return true;
@@ -408,7 +458,8 @@ export function WeekView({
           <button
             type="button"
             className={`filter-pill ${workdaysOnly ? "active" : ""}`}
-            onClick={() => setWorkdaysOnly((v) => !v)}
+            title="自动记住你的周历列数偏好"
+            onClick={toggleWorkdaysOnly}
           >
             {workdaysOnly ? "仅工作日（周一–五）" : "完整 7 天"}
           </button>
@@ -434,7 +485,7 @@ export function WeekView({
       <div className="week-stage" style={{ "--week-cols": visibleDays.length }}>
         <div className="week-grid-row week-header">
           <div className="week-corner">
-            <span>事项</span>
+            <span>事项 <small style={{ fontWeight: 400, color: "var(--ink-faint)" }}>· 点空格速记</small></span>
             <span className="badge badge-neutral tabular">{filteredTasks.length}</span>
           </div>
           {visibleDays.map((date) => {
@@ -460,7 +511,44 @@ export function WeekView({
           })}
         </div>
 
-        {!sections.length ? (
+        {weekInboxTotal > 0 ? (
+          <div className="week-grid-row week-task-row" style={{ background: "var(--surface-subtle)" }}>
+            <div className="week-task-cell" style={{ borderLeftColor: "var(--accent)", cursor: "default" }}>
+              <div className="week-task-name" style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Icon.Inbox size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                <span>本周临时待办</span>
+              </div>
+              <div className="week-task-meta">
+                <span className="badge badge-neutral tabular">{weekInboxTotal} 项</span>
+                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>勾完自动进周报</span>
+              </div>
+            </div>
+            {visibleDays.map((date) => {
+              const day = dateKey(date);
+              const items = weekInboxByDay[day] || [];
+              return (
+                <div key={day} className={`week-day-cell ${day === todayKey ? "today" : ""}`} style={{ cursor: "default" }}>
+                  {items.map((item) => (
+                    <div key={item.id} className={`week-plan-pill ${item.done ? "done" : ""}`} style={{ cursor: "default" }}>
+                      <button
+                        type="button"
+                        disabled={readOnly}
+                        className={`check-circle sm ${item.done ? "done" : ""}`}
+                        aria-label={item.done ? "取消完成" : "标记完成"}
+                        onClick={() => onToggleInboxItem?.(item.id)}
+                      >
+                        {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
+                      </button>
+                      <span className="week-plan-text">{item.text}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+
+        {!sections.length && weekInboxTotal === 0 ? (
           <EmptyState
             icon={<Icon.Calendar size={22} />}
             title={allTasksCount ? "没有匹配当前筛选的任务" : "还没有创建任务"}

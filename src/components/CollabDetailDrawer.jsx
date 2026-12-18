@@ -27,6 +27,7 @@ export function CollabDetailDrawer({
   onClaimToMyToday,
   onCompleteNotification,
   onOpenOwnerWorkspace,
+  onOpenFullEdit,
   onTaskMutated,
   onToast
 }) {
@@ -86,6 +87,11 @@ export function CollabDetailDrawer({
     })
       .then((res) => {
         if (!active || targetKeyRef.current !== reqKey) return;
+        if (!res?.task) {
+          setDetail(null);
+          setError("未找到该协同任务详情，可能已被删除或无权访问");
+          return;
+        }
         setDetail(res);
         setBlockerInput(res?.task?.blockerReason || "");
         setEditingMeta(false);
@@ -363,18 +369,41 @@ export function CollabDetailDrawer({
                 <Icon.CheckCircle size={14} /> 标记完成并回执
               </button>
             ) : null}
+            {detail?.canEditWorkspace && !detail?.archived ? (
+              <button
+                type="button"
+                className="btn btn-success btn-sm"
+                disabled={coEditBlocked}
+                onClick={async () => {
+                  const ok = await applyPatch({ isArchived: true, status: "已完成" }, "任务已完结归档");
+                  if (ok) onClose?.();
+                }}
+              >
+                <Icon.Archive size={13} /> 完结归档
+              </button>
+            ) : null}
           </div>
-          {detail?.canEditWorkspace ? (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => onOpenOwnerWorkspace?.(owner, task, target?.day)}
-            >
-              {isOwnTask ? "在我的工作台编辑" : "进入工作台"} <Icon.ArrowRight size={13} />
-            </button>
-          ) : (
-            <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>关闭</button>
-          )}
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            {isOwnTask && !detail?.archived && onOpenFullEdit ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => onOpenFullEdit(task)}
+              >
+                <Icon.Edit size={13} /> 完整编辑 / AI 拆解
+              </button>
+            ) : detail?.canEditWorkspace ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => onOpenOwnerWorkspace?.(owner, task, target?.day)}
+              >
+                进入工作台 <Icon.ArrowRight size={13} />
+              </button>
+            ) : (
+              <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>关闭</button>
+            )}
+          </div>
         </>
       ) : (
         error && notification && !notification.completedAt ? (
@@ -603,7 +632,7 @@ export function CollabDetailDrawer({
                 ) : null}
               </div>
               <div className="field">
-                <span className="field-label">参与人</span>
+                <span className="field-label">协作者</span>
                 <MentionInput
                   className="field-input"
                   users={mentionUsers}
@@ -616,7 +645,7 @@ export function CollabDetailDrawer({
                   users={mentionUsers}
                   mentionedUsers={mentionedDraftUsers}
                   currentUser={currentUser}
-                  triggerLabel="选择参与人"
+                  triggerLabel="选择协作者"
                   onAdd={(u) => setMetaDraft((d) => ({ ...d, participants: appendUserMention(d.participants, u, mentionUsers) }))}
                   onRemove={(u) => setMetaDraft((d) => ({ ...d, participants: removeUserMention(d.participants, u, mentionUsers) }))}
                 />
@@ -645,7 +674,7 @@ export function CollabDetailDrawer({
               {(task.responsible || task.participants) ? (
                 <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 12, display: "flex", gap: 14, flexWrap: "wrap" }}>
                   {task.responsible ? <span><strong>负责人：</strong>{task.responsible}</span> : null}
-                  {task.participants ? <span><strong>参与人：</strong>{task.participants}</span> : null}
+                  {task.participants ? <span><strong>协作者：</strong>{task.participants}</span> : null}
                 </div>
               ) : null}
 

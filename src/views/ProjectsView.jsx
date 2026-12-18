@@ -8,7 +8,7 @@ import {
   setProjectMembers,
   updateProject
 } from "../sync.js";
-import { CATEGORIES, PRIORITY_OPTIONS } from "../data.js";
+import { CATEGORIES, PRIORITY_OPTIONS, shiftDayKey } from "../data.js";
 import { Checkbox, CustomDatePicker, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { MentionInput } from "../components/MentionInput.jsx";
@@ -71,13 +71,15 @@ export function ProjectsView({
   // Blocker reason prompt when moving card to blocked column
   const [blockerPrompt, setBlockerPrompt] = useState({ open: false, task: null, reason: "" });
 
-  // Quick-create project task modal
+  // Quick-create project task modal (progressive disclosure matching TaskDrawer)
   const [newTaskOpen, setNewTaskOpen] = useState(false);
+  const [newTaskMoreOpen, setNewTaskMoreOpen] = useState(false);
   const [newTaskForm, setNewTaskForm] = useState({
     name: "",
-    category: categories[0] || "日常任务",
-    priority: "高",
+    category: categories[0] || "项目推进",
+    priority: "中",
     status: "进行中",
+    planTiming: "today", // "today" | "tomorrow" | "none"
     assigneeUserId: "",
     deadlineDate: "",
     participants: "",
@@ -145,23 +147,33 @@ export function ProjectsView({
     if (!activeProject || isArchivedProject || !newTaskForm.name.trim() || saving) return;
     setSaving(true);
     try {
+      const cleanName = newTaskForm.name.trim();
+      let dailyActions = {};
+      if (newTaskForm.planTiming !== "none" && todayKey) {
+        const planDay = newTaskForm.planTiming === "tomorrow" ? shiftDayKey(todayKey, 1) : todayKey;
+        dailyActions = { [planDay]: [{ title: cleanName, content: "", done: false, status: "pending" }] };
+      }
+      const nextStatus = newTaskForm.planTiming === "none" && !newTaskMoreOpen ? "待启动" : (newTaskForm.status || "进行中");
       const created = await createProjectTask(activeProject.id, {
-        name: newTaskForm.name.trim(),
+        name: cleanName,
         category: newTaskForm.category,
         priority: newTaskForm.priority,
-        status: newTaskForm.status || "进行中",
+        status: nextStatus,
         assigneeUserId: newTaskForm.assigneeUserId ? Number(newTaskForm.assigneeUserId) : undefined,
         deadlineMode: newTaskForm.deadlineDate ? "date" : "none",
         deadlineDate: newTaskForm.deadlineDate || "",
         participants: newTaskForm.participants,
-        description: newTaskForm.description
+        description: newTaskForm.description,
+        dailyActions
       });
       setNewTaskOpen(false);
+      setNewTaskMoreOpen(false);
       setNewTaskForm({
         name: "",
-        category: categories[0] || "日常任务",
-        priority: "高",
+        category: categories[0] || "项目推进",
+        priority: "中",
         status: "进行中",
+        planTiming: "today",
         assigneeUserId: currentUser?.id ? String(currentUser.id) : "",
         deadlineDate: "",
         participants: "",
@@ -419,169 +431,156 @@ export function ProjectsView({
             />
           </div>
         ) : (
-          <div className="project-layout">
-            {/* Project Switcher Rail */}
-            <div className="card project-list-card">
-              <div className="card-header">
-                <div className="card-title">
-                  <Icon.Briefcase size={15} /> {isImpersonating ? `${viewerOwnerName} 的项目组` : "我的项目组"} ({projects.length})
-                </div>
-                {!isImpersonating && canCreateProject ? (
-                  <button type="button" className="btn btn-primary btn-sm" onClick={openCreateModal}>
-                    <Icon.Plus size={13} /> 新建
-                  </button>
-                ) : null}
+          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            {/* Top Horizontal Project Switcher Bar (frees full stage width for the Kanban board) */}
+            <div className="project-switcher-bar">
+              <div className="project-switcher-pills" role="tablist" aria-label={isImpersonating ? `${viewerOwnerName} 的项目组` : "切换项目组"}>
+                {projects.map((p) => {
+                  const isActive = p.id === effectiveProjectId;
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={isActive}
+                      className={`project-pill-tab ${isActive ? "active" : ""}`}
+                      onClick={() => {
+                        setSelectedId(p.id);
+                        setMemberFilter("all");
+                        setStatusFilter("all");
+                        setPriorityFilter("all");
+                        setOnlyOverdue(false);
+                        setBoardSearch("");
+                        setShowAllMembers(false);
+                      }}
+                    >
+                      <span className="pill-dot" style={{ background: p.color, width: 9, height: 9 }} />
+                      <span className="project-pill-name">{p.name}</span>
+                      <span className="project-pill-meta tabular">{p.memberCount}人{p.status === "archived" ? " · 归档" : ""}</span>
+                    </button>
+                  );
+                })}
               </div>
-              <div>
-                {projects.map((p) => (
-                  <button
-                    key={p.id}
-                    type="button"
-                    className={`project-nav-item ${p.id === effectiveProjectId ? "active" : ""}`}
-                    onClick={() => {
-                      setSelectedId(p.id);
-                      setMemberFilter("all");
-                      setStatusFilter("all");
-                      setPriorityFilter("all");
-                      setOnlyOverdue(false);
-                      setBoardSearch("");
-                      setShowAllMembers(false);
-                    }}
-                  >
-                    <span className="pill-dot" style={{ background: p.color, width: 10, height: 10 }} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {p.name}
-                      </div>
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                        {p.memberCount} 名成员{p.code ? ` · ${p.code}` : ""}{p.status === "archived" ? " · 已归档" : ""}
-                      </div>
-                    </div>
-                  </button>
-                ))}
-              </div>
+              {!isImpersonating && canCreateProject ? (
+                <button type="button" className="btn btn-secondary btn-sm" style={{ flexShrink: 0 }} onClick={openCreateModal}>
+                  <Icon.Plus size={13} /> 新建项目组
+                </button>
+              ) : null}
             </div>
 
-            {/* Project Board Main Stage */}
-            <div style={{ display: "flex", flexDirection: "column", gap: 14, minWidth: 0 }}>
+            {/* Project Board Main Stage (Full Width) */}
+            <div style={{ display: "flex", flexDirection: "column", gap: 12, minWidth: 0 }}>
               {activeProject ? (
                 <>
-                  <div className="card" style={{ padding: "16px 20px" }}>
-                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
-                      <div>
-                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                          <span className="pill-dot" style={{ background: activeProject.color, width: 11, height: 11 }} />
-                          <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{activeProject.name}</h2>
-                          {activeProject.code ? <span className="badge badge-neutral">{activeProject.code}</span> : null}
-                          {isArchivedProject ? (
-                            <span className="badge badge-hold">已归档（只读）</span>
-                          ) : (
-                            <span className="badge badge-active">跨部门项目</span>
-                          )}
+                  <div className="card" style={{ overflow: "hidden" }}>
+                    <div style={{ padding: "14px 18px" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                            <span className="pill-dot" style={{ background: activeProject.color, width: 11, height: 11 }} />
+                            <h2 style={{ margin: 0, fontSize: 17, fontWeight: 700 }}>{activeProject.name}</h2>
+                            {activeProject.code ? <span className="badge badge-neutral">{activeProject.code}</span> : null}
+                            {isArchivedProject ? (
+                              <span className="badge badge-hold">已归档（只读）</span>
+                            ) : (
+                              <span className="badge badge-active">跨部门项目</span>
+                            )}
+                          </div>
+                          {activeProject.description ? (
+                            <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginTop: 4 }}>{activeProject.description}</div>
+                          ) : null}
+                          <div style={{ display: "flex", alignItems: "center", gap: 5, flexWrap: "wrap", marginTop: 8 }}>
+                            {visibleMembers.map((m) => (
+                              <span key={m.userId} className="badge badge-neutral" style={{ gap: 4 }}>
+                                <Avatar name={m.displayName || m.username} seed={m.username} size={17} />
+                                <span>{m.displayName || m.username}</span>
+                                {m.departmentName ? <span style={{ color: "var(--ink-muted)" }}>({m.departmentName})</span> : null}
+                                {m.memberRole === "lead" ? <span style={{ color: "var(--accent)", fontWeight: 700 }}>负责人</span> : null}
+                              </span>
+                            ))}
+                            {activeMembers.length > 8 ? (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                style={{ height: 22, fontSize: 11.5 }}
+                                onClick={() => setShowAllMembers((v) => !v)}
+                              >
+                                {showAllMembers ? "收起成员" : `+${activeMembers.length - 8} 名成员`}
+                              </button>
+                            ) : null}
+                          </div>
                         </div>
-                        {activeProject.description ? (
-                          <div style={{ fontSize: 13, color: "var(--ink-secondary)", marginTop: 6 }}>{activeProject.description}</div>
-                        ) : null}
-                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
-                          {visibleMembers.map((m) => (
-                            <span key={m.userId} className="badge badge-neutral" style={{ gap: 5 }}>
-                              <Avatar name={m.displayName || m.username} seed={m.username} size={18} />
-                              <span>{m.displayName || m.username}</span>
-                              {m.departmentName ? <span style={{ color: "var(--ink-muted)" }}>({m.departmentName})</span> : null}
-                              {m.memberRole === "lead" ? <span style={{ color: "var(--accent)", fontWeight: 700 }}>负责人</span> : null}
-                            </span>
-                          ))}
-                          {activeMembers.length > 8 ? (
+
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                          {!isArchivedProject && !readOnly ? (
                             <button
                               type="button"
-                              className="btn btn-ghost btn-sm"
-                              style={{ height: 24, fontSize: 11.5 }}
-                              onClick={() => setShowAllMembers((v) => !v)}
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                setNewTaskMoreOpen(false);
+                                setNewTaskForm({
+                                  name: "",
+                                  category: categories[0] || "项目推进",
+                                  priority: "中",
+                                  status: "进行中",
+                                  planTiming: "today",
+                                  assigneeUserId: viewerOwnerId ? String(viewerOwnerId) : "",
+                                  deadlineDate: "",
+                                  participants: "",
+                                  description: ""
+                                });
+                                setNewTaskOpen(true);
+                              }}
                             >
-                              {showAllMembers ? "收起成员" : `+${activeMembers.length - 8} 名成员`}
+                              <Icon.Plus size={13} /> 新建项目任务
                             </button>
                           ) : null}
+                          <button type="button" className="btn btn-secondary btn-sm" onClick={() => onGoToProjectReport?.(activeProject.id)}>
+                            <Icon.FileText size={13} /> 项目周报
+                          </button>
+                          {canManageActive ? (
+                            <>
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => openMemberModal(activeProject)}>
+                                <Icon.Users size={13} /> 成员管理
+                              </button>
+                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditModal(activeProject)}>
+                                <Icon.Edit size={13} /> 编辑
+                              </button>
+                              <button type="button" className="btn btn-danger btn-sm" aria-label="删除项目组" onClick={() => handleDeleteProject(activeProject)}>
+                                <Icon.Trash size={13} />
+                              </button>
+                            </>
+                          ) : null}
+                          <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="刷新" onClick={refreshBoard}>
+                            <Icon.Refresh size={14} />
+                          </button>
                         </div>
                       </div>
-
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        {!isArchivedProject && !readOnly ? (
-                          <button
-                            type="button"
-                            className="btn btn-primary btn-sm"
-                            onClick={() => {
-                              setNewTaskForm({
-                                name: "",
-                                category: categories[0] || "日常事务",
-                                priority: "中",
-                                status: "进行中",
-                                assigneeUserId: viewerOwnerId ? String(viewerOwnerId) : "",
-                                deadlineDate: "",
-                                participants: "",
-                                description: ""
-                              });
-                              setNewTaskOpen(true);
-                            }}
-                          >
-                            <Icon.Plus size={13} /> 新建项目任务
-                          </button>
-                        ) : null}
-                        <button type="button" className="btn btn-secondary btn-sm" onClick={() => onGoToProjectReport?.(activeProject.id)}>
-                          <Icon.FileText size={13} /> 生成项目周报
-                        </button>
-                        {canManageActive ? (
-                          <>
-                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => openMemberModal(activeProject)}>
-                              <Icon.Users size={13} /> 成员管理
-                            </button>
-                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditModal(activeProject)}>
-                              <Icon.Edit size={13} /> 编辑
-                            </button>
-                            <button type="button" className="btn btn-danger btn-sm" aria-label="删除项目组" onClick={() => handleDeleteProject(activeProject)}>
-                              <Icon.Trash size={13} />
-                            </button>
-                          </>
-                        ) : null}
-                        <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="刷新" onClick={refreshBoard}>
-                          <Icon.Refresh size={14} />
-                        </button>
-                      </div>
                     </div>
+
+                    {/* Compact Inline Project KPI Strip (keeps Kanban board prominent above the fold) */}
+                    {board?.stats ? (
+                      <div className="report-stats-strip tabular" style={{ borderTop: "1px solid var(--border-subtle)", borderBottom: "none" }}>
+                        <span className="report-stat-chip">
+                          推进中 <strong>{board.stats.activeTasks}</strong>
+                          <span style={{ color: "var(--ink-muted)" }}>/ 共 {board.stats.totalTasks}</span>
+                        </span>
+                        <span className="report-stat-chip">
+                          本周计划
+                          <strong style={{ color: "var(--accent)" }}>
+                            {board.stats.weekPlanTotal ? `${Math.round((board.stats.weekPlanDone / board.stats.weekPlanTotal) * 100)}%` : "—"}
+                          </strong>
+                          <span style={{ color: "var(--ink-muted)" }}>({board.stats.weekPlanDone}/{board.stats.weekPlanTotal})</span>
+                        </span>
+                        <span className="report-stat-chip">
+                          阻塞 <strong style={{ color: board.stats.blockedTasks > 0 ? "var(--danger-text)" : "var(--success-text)" }}>{board.stats.blockedTasks}</strong>
+                        </span>
+                        <span className="report-stat-chip">
+                          逾期 <strong style={{ color: board.stats.overdueTasks > 0 ? "var(--danger-text)" : "var(--success-text)" }}>{board.stats.overdueTasks}</strong>
+                        </span>
+                      </div>
+                    ) : null}
                   </div>
-
-                  {/* Project KPIs */}
-                  {board?.stats ? (
-                    <div className="kpi-grid">
-                      <div className="card kpi-card">
-                        <span className="kpi-label"><Icon.ListTodo size={14} /> 项目任务</span>
-                        <span className="kpi-value tabular">
-                          {board.stats.activeTasks}
-                          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 6 }}>推进中 / 共 {board.stats.totalTasks}</span>
-                        </span>
-                      </div>
-                      <div className="card kpi-card">
-                        <span className="kpi-label"><Icon.CheckCircle size={14} /> 本周计划完成</span>
-                        <span className="kpi-value tabular" style={{ color: "var(--accent)" }}>
-                          {board.stats.weekPlanTotal ? `${Math.round((board.stats.weekPlanDone / board.stats.weekPlanTotal) * 100)}%` : "—"}
-                          <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 6 }}>
-                            {board.stats.weekPlanDone}/{board.stats.weekPlanTotal}
-                          </span>
-                        </span>
-                      </div>
-                      <div className="card kpi-card">
-                        <span className="kpi-label"><Icon.AlertOctagon size={14} /> 阻塞任务</span>
-                        <span className="kpi-value tabular" style={{ color: board.stats.blockedTasks > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
-                          {board.stats.blockedTasks}
-                        </span>
-                      </div>
-                      <div className="card kpi-card">
-                        <span className="kpi-label"><Icon.Alert size={14} /> 逾期任务</span>
-                        <span className="kpi-value tabular" style={{ color: board.stats.overdueTasks > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
-                          {board.stats.overdueTasks}
-                        </span>
-                      </div>
-                    </div>
-                  ) : null}
 
                   {/* Project Tasks Board (Kanban + List Co-Edit View) */}
                   <div className="card">
@@ -993,107 +992,155 @@ export function ProjectsView({
               autoFocus
               value={newTaskForm.name}
               onChange={(e) => setNewTaskForm((f) => ({ ...f, name: e.target.value }))}
-              placeholder="如：现场点位采集方案评审"
+              placeholder="写下要推进的项目任务，如：现场点位采集方案评审"
             />
           </div>
-          <div className="field-row">
-            <div className="field">
-              <span className="field-label">负责人（同步到其个人工作台）</span>
-              <CustomSelect
-                value={newTaskForm.assigneeUserId}
-                onChange={(val) => setNewTaskForm((f) => ({ ...f, assigneeUserId: val }))}
-                options={activeMembers.map((m) => ({
-                  value: String(m.userId),
-                  label: m.userId === currentUser?.id ? `${m.displayName || m.username}（我）` : (m.displayName || m.username),
-                  sub: m.departmentName || undefined
-                }))}
-                ariaLabel="选择任务归属成员"
-              />
-            </div>
-            <div className="field">
-              <span className="field-label">初始状态</span>
-              <div className="segmented full">
-                {["待启动", "进行中"].map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    className={`segmented-item ${newTaskForm.status === st ? "active" : ""}`}
-                    onClick={() => setNewTaskForm((f) => ({ ...f, status: st }))}
-                  >
-                    {st}
-                  </button>
-                ))}
-              </div>
-            </div>
-          </div>
-          <div className="field-row">
-            <div className="field">
-              <span className="field-label">优先级</span>
-              <div className="segmented full">
-                {PRIORITY_OPTIONS.map((p) => (
-                  <button
-                    key={p}
-                    type="button"
-                    className={`segmented-item ${newTaskForm.priority === p ? "active" : ""}`}
-                    onClick={() => setNewTaskForm((f) => ({ ...f, priority: p }))}
-                  >
-                    {p}
-                  </button>
-                ))}
-              </div>
-            </div>
-            <div className="field">
-              <span className="field-label">截止日期（可选）</span>
-              <CustomDatePicker
-                value={newTaskForm.deadlineDate}
-                onChange={(val) => setNewTaskForm((f) => ({ ...f, deadlineDate: val || "" }))}
-                placeholder="选择日期"
-                clearable
-                ariaLabel="项目任务截止日期"
-              />
-            </div>
-          </div>
           <div className="field">
-            <span className="field-label">分类</span>
+            <span className="field-label">负责人（同步到其个人工作台）</span>
             <CustomSelect
-              value={newTaskForm.category}
-              onChange={(val) => setNewTaskForm((f) => ({ ...f, category: val }))}
-              options={categories}
-              ariaLabel="项目任务分类"
+              value={newTaskForm.assigneeUserId}
+              onChange={(val) => setNewTaskForm((f) => ({
+                ...f,
+                assigneeUserId: val,
+                planTiming: Number(val) === Number(currentUser?.id) ? "today" : f.planTiming
+              }))}
+              options={activeMembers.map((m) => ({
+                value: String(m.userId),
+                label: m.userId === currentUser?.id ? `${m.displayName || m.username}（我）` : (m.displayName || m.username),
+                sub: m.departmentName || undefined
+              }))}
+              ariaLabel="选择任务归属成员"
             />
           </div>
           <div className="field">
-            <span className="field-label">协同参与人（打 @ 选人）</span>
-            <MentionInput
-              className="field-input"
-              users={mentionUsers}
-              currentUser={currentUser}
-              value={newTaskForm.participants}
-              onChange={(val) => setNewTaskForm((f) => ({ ...f, participants: val }))}
-              placeholder="输入 @ 提及项目成员"
-            />
-            <MentionPicker
-              users={mentionUsers}
-              mentionedUsers={newTaskMentionedUsers}
-              currentUser={currentUser}
-              triggerLabel="选择参与人"
-              onAdd={(u) => setNewTaskForm((f) => ({ ...f, participants: appendUserMention(f.participants, u, mentionUsers) }))}
-              onRemove={(u) => setNewTaskForm((f) => ({ ...f, participants: removeUserMention(f.participants, u, mentionUsers) }))}
-            />
+            <span className="field-label">什么时候开始做</span>
+            <div className="segmented full">
+              {[
+                { key: "today", label: "今天（加入今日待办）" },
+                { key: "tomorrow", label: "明天" },
+                { key: "none", label: "暂不排期" }
+              ].map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  className={`segmented-item ${newTaskForm.planTiming === opt.key ? "active" : ""}`}
+                  onClick={() => setNewTaskForm((f) => ({ ...f, planTiming: opt.key }))}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
           </div>
-          <div className="field">
-            <span className="field-label">任务说明（可选）</span>
-            <MentionInput
-              as="textarea"
-              rows={2}
-              className="field-textarea"
-              users={mentionUsers}
-              currentUser={currentUser}
-              value={newTaskForm.description}
-              onChange={(val) => setNewTaskForm((f) => ({ ...f, description: val }))}
-              placeholder="简述交付目标与协作要求…"
-            />
+
+          <div style={{ marginBottom: newTaskMoreOpen ? 12 : 4 }}>
+            <button
+              type="button"
+              className="drawer-more-toggle"
+              aria-expanded={newTaskMoreOpen}
+              onClick={() => setNewTaskMoreOpen((v) => !v)}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
+                <Icon.Sliders size={13} />
+                {newTaskMoreOpen ? "收起更多设置" : "更多设置（优先级、截止日、分类、协作者、说明）"}
+              </span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-muted)" }}>
+                {!newTaskMoreOpen ? (
+                  <span>{newTaskForm.priority}优 · {newTaskForm.category}{newTaskForm.deadlineDate ? ` · ${newTaskForm.deadlineDate}` : ""}</span>
+                ) : null}
+                <Icon.ChevronDown size={14} style={{ transform: newTaskMoreOpen ? "rotate(180deg)" : "none", transition: "transform 0.15s ease" }} />
+              </span>
+            </button>
           </div>
+
+          {newTaskMoreOpen ? (
+            <>
+              <div className="field-row">
+                <div className="field">
+                  <span className="field-label">优先级</span>
+                  <div className="segmented full">
+                    {PRIORITY_OPTIONS.map((p) => (
+                      <button
+                        key={p}
+                        type="button"
+                        className={`segmented-item ${newTaskForm.priority === p ? "active" : ""}`}
+                        onClick={() => setNewTaskForm((f) => ({ ...f, priority: p }))}
+                      >
+                        {p}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="field">
+                  <span className="field-label">初始状态</span>
+                  <div className="segmented full">
+                    {["待启动", "进行中"].map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        className={`segmented-item ${newTaskForm.status === st ? "active" : ""}`}
+                        onClick={() => setNewTaskForm((f) => ({ ...f, status: st }))}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+              <div className="field-row">
+                <div className="field">
+                  <span className="field-label">分类</span>
+                  <CustomSelect
+                    value={newTaskForm.category}
+                    onChange={(val) => setNewTaskForm((f) => ({ ...f, category: val }))}
+                    options={categories}
+                    ariaLabel="项目任务分类"
+                  />
+                </div>
+                <div className="field">
+                  <span className="field-label">截止日期（可选）</span>
+                  <CustomDatePicker
+                    value={newTaskForm.deadlineDate}
+                    onChange={(val) => setNewTaskForm((f) => ({ ...f, deadlineDate: val || "" }))}
+                    placeholder="选择日期"
+                    clearable
+                    ariaLabel="项目任务截止日期"
+                  />
+                </div>
+              </div>
+              <div className="field">
+                <span className="field-label">协作者（打 @ 选人）</span>
+                <MentionInput
+                  className="field-input"
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={newTaskForm.participants}
+                  onChange={(val) => setNewTaskForm((f) => ({ ...f, participants: val }))}
+                  placeholder="输入 @ 提及项目成员"
+                />
+                <MentionPicker
+                  users={mentionUsers}
+                  mentionedUsers={newTaskMentionedUsers}
+                  currentUser={currentUser}
+                  triggerLabel="选择协作者"
+                  onAdd={(u) => setNewTaskForm((f) => ({ ...f, participants: appendUserMention(f.participants, u, mentionUsers) }))}
+                  onRemove={(u) => setNewTaskForm((f) => ({ ...f, participants: removeUserMention(f.participants, u, mentionUsers) }))}
+                />
+              </div>
+              <div className="field">
+                <span className="field-label">任务说明（可选）</span>
+                <MentionInput
+                  as="textarea"
+                  rows={2}
+                  className="field-textarea"
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={newTaskForm.description}
+                  onChange={(val) => setNewTaskForm((f) => ({ ...f, description: val }))}
+                  placeholder="简述交付目标与协作要求…"
+                />
+              </div>
+            </>
+          ) : null}
         </form>
       </Modal>
 

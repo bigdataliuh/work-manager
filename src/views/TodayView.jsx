@@ -48,6 +48,7 @@ export function TodayView({
   onQuickAddPlan,
   onAddInboxItem,
   onToggleInboxItem,
+  onEditInboxItem,
   onClearCompletedInbox,
   onDeleteInboxItem,
   onConvertInboxToTask,
@@ -70,7 +71,22 @@ export function TodayView({
   const [showCarryOver, setShowCarryOver] = useState(true);
   const [showAllCarryOver, setShowAllCarryOver] = useState(false);
   const [showOldCompletedInbox, setShowOldCompletedInbox] = useState(false);
+  const [editingInboxId, setEditingInboxId] = useState(null);
+  const [editingInboxText, setEditingInboxText] = useState("");
   const [guideDismissed, setGuideDismissed] = useState(() => loadOnboardingDismissed(user?.id));
+
+  function startEditInbox(item) {
+    if (readOnly || !item?.id) return;
+    setEditingInboxId(item.id);
+    setEditingInboxText(item.text || "");
+  }
+
+  function commitEditInbox(item) {
+    const trimmed = editingInboxText.trim();
+    setEditingInboxId(null);
+    if (!trimmed || trimmed === item.text) return;
+    onEditInboxItem?.(item.id, trimmed);
+  }
 
   function dismissGuide() {
     setGuideDismissed(true);
@@ -451,44 +467,82 @@ export function TodayView({
                       ) : null}
                     </div>
                   </div>
-                  {[...activeInbox, ...(showOldCompletedInbox ? olderCompletedInbox : [])].map((item) => (
-                    <div key={item.id} className="inbox-row">
-                      <button
-                        type="button"
-                        disabled={readOnly}
-                        className={`check-circle ${item.done ? "done" : ""}`}
-                        aria-label={item.done ? "取消完成" : "标记完成"}
-                        onClick={() => onToggleInboxItem?.(item.id)}
-                      >
-                        {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
-                      </button>
-                      <div className="plan-row-copy">
-                        <div className={`plan-row-title ${item.done ? "done" : ""}`}>{item.text}</div>
-                      </div>
-                      {!readOnly ? (
-                        <div className="inbox-row-actions">
-                          {!item.done ? (
+                  {[...activeInbox, ...(showOldCompletedInbox ? olderCompletedInbox : [])].map((item) => {
+                    const isEditing = editingInboxId === item.id;
+                    return (
+                      <div key={item.id} className="inbox-row">
+                        <button
+                          type="button"
+                          disabled={readOnly}
+                          className={`check-circle ${item.done ? "done" : ""}`}
+                          aria-label={item.done ? "取消完成" : "标记完成"}
+                          onClick={() => onToggleInboxItem?.(item.id)}
+                        >
+                          {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                        </button>
+                        <div className="plan-row-copy">
+                          {isEditing ? (
+                            <input
+                              className="inline-add-input"
+                              autoFocus
+                              value={editingInboxText}
+                              onChange={(e) => setEditingInboxText(e.target.value)}
+                              onBlur={() => commitEditInbox(item)}
+                              onKeyDown={(e) => {
+                                if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitEditInbox(item);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setEditingInboxId(null);
+                                }
+                              }}
+                            />
+                          ) : (
+                            <div
+                              className={`plan-row-title ${item.done ? "done" : ""} ${!readOnly ? "clickable-text" : ""}`}
+                              title={!readOnly ? "点击直接修改文字" : undefined}
+                              onClick={() => !readOnly && startEditInbox(item)}
+                            >
+                              {item.text}
+                            </div>
+                          )}
+                        </div>
+                        {!readOnly && !isEditing ? (
+                          <div className="inbox-row-actions">
                             <button
                               type="button"
-                              className="btn btn-ghost btn-sm"
-                              title="升级为可跨天排期的正式任务"
-                              onClick={() => onConvertInboxToTask?.(item)}
+                              className="btn btn-ghost btn-icon btn-sm"
+                              title="修改文字"
+                              aria-label="修改临时待办"
+                              onClick={() => startEditInbox(item)}
                             >
-                              转正式任务
+                              <Icon.Edit size={13} />
                             </button>
-                          ) : null}
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-icon btn-sm"
-                            aria-label="删除临时待办"
-                            onClick={() => onDeleteInboxItem?.(item.id)}
-                          >
-                            <Icon.X size={13} />
-                          </button>
-                        </div>
-                      ) : null}
-                    </div>
-                  ))}
+                            {!item.done ? (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                title="升级为可跨天排期的正式任务"
+                                onClick={() => onConvertInboxToTask?.(item)}
+                              >
+                                转正式任务
+                              </button>
+                            ) : null}
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon btn-sm"
+                              aria-label="删除临时待办"
+                              onClick={() => onDeleteInboxItem?.(item.id)}
+                            >
+                              <Icon.X size={13} />
+                            </button>
+                          </div>
+                        ) : null}
+                      </div>
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -524,6 +578,87 @@ export function TodayView({
                   {todayGroups.map(({ task, items }) => {
                     const project = task.projectId ? projectById.get(Number(task.projectId)) : null;
                     const allTodayDone = items.length > 0 && items.every((i) => i.done);
+                    const firstTitle = items.length === 1 ? String(items[0].title || items[0].content.split("\n")[0] || "").trim() : "";
+                    const isCompactSingle = items.length === 1 && firstTitle === String(task.name || "").trim();
+
+                    if (isCompactSingle) {
+                      const onlyItem = items[0];
+                      return (
+                        <div key={task.id} className="today-task-group compact-single">
+                          <div className="plan-check-row">
+                            <button
+                              type="button"
+                              disabled={readOnly}
+                              className={`check-circle ${onlyItem.done ? "done" : ""}`}
+                              aria-label={onlyItem.done ? "取消完成" : "标记完成"}
+                              aria-pressed={onlyItem.done}
+                              onClick={() => onToggleItemDone(task.id, todayKey, 0)}
+                            >
+                              {onlyItem.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                            </button>
+                            <div className="plan-row-copy">
+                              <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                <span className="pill-dot" style={{ background: catColor(task.category, categoryColors) }} />
+                                <button
+                                  type="button"
+                                  className={`today-single-title ${onlyItem.done ? "done" : ""}`}
+                                  onClick={() => onOpenTask(task)}
+                                >
+                                  {task.name}
+                                </button>
+                                <PriorityBadge priority={task.priority} />
+                                {task.blocked ? <span className="badge badge-blocked"><Icon.AlertOctagon size={11} /> 阻塞</span> : null}
+                                {onlyItem.status === "waiting" ? <span className="badge badge-hold">待跟进</span> : null}
+                                {project ? (
+                                  <span className="badge-project">
+                                    <span className="pill-dot" style={{ background: project.color }} />
+                                    {project.name}
+                                  </span>
+                                ) : null}
+                                <DeadlineChip task={task} todayKey={todayKey} />
+                              </div>
+                              {onlyItem.title && onlyItem.content ? (
+                                <div className="plan-row-detail" style={{ cursor: readOnly ? "default" : "pointer" }} onClick={() => !readOnly && onOpenPlanDrawer(task.id, todayKey)}>
+                                  {onlyItem.content}
+                                </div>
+                              ) : null}
+                            </div>
+                            {!readOnly ? (
+                              <div className="plan-row-actions always-subtle">
+                                {allTodayDone && task.status !== "已完成" ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-success btn-sm"
+                                    title="今日已完成，一键完结归档该任务"
+                                    onClick={() => onArchiveTask?.(task.id)}
+                                  >
+                                    <Icon.Archive size={12} /> 完结归档
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    title="顺延到明天"
+                                    onClick={() => onDeferItemToDay(task.id, todayKey, 0, shiftDayKey(todayKey, 1), "deferred_tomorrow", { visibleIndex: true })}
+                                  >
+                                    <Icon.ArrowRight size={13} /> 明天
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  className="btn btn-ghost btn-sm"
+                                  title="拆分今日步骤或编辑备注"
+                                  onClick={() => onOpenPlanDrawer(task.id, todayKey)}
+                                >
+                                  <Icon.Edit size={13} />
+                                </button>
+                              </div>
+                            ) : null}
+                          </div>
+                        </div>
+                      );
+                    }
+
                     return (
                       <div key={task.id} className="today-task-group">
                         <div className="today-task-head">
@@ -575,7 +710,11 @@ export function TodayView({
                             >
                               {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
                             </button>
-                            <div className="plan-row-copy">
+                            <div
+                              className={`plan-row-copy ${!readOnly ? "clickable-text" : ""}`}
+                              title={!readOnly ? "点击编辑今日计划与备注" : undefined}
+                              onClick={() => !readOnly && onOpenPlanDrawer(task.id, todayKey)}
+                            >
                               <div className={`plan-row-title ${item.done ? "done" : ""}`}>
                                 {item.title || item.content.split("\n")[0]}
                                 {item.status === "waiting" ? (

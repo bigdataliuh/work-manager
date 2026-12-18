@@ -222,6 +222,15 @@ function dataReducer(state, action) {
       return updateTimestamp({ ...state, inbox: [item, ...(state.inbox || [])] });
     }
 
+    case "editInboxItem": {
+      const text = String(action.text || "").trim();
+      if (!text) return state;
+      return updateTimestamp({
+        ...state,
+        inbox: (state.inbox || []).map((item) => (item.id === action.id ? { ...item, text } : item))
+      });
+    }
+
     case "toggleInboxItem":
       return updateTimestamp({
         ...state,
@@ -2168,6 +2177,7 @@ function App() {
           currentUser={currentUser}
           workspaceUser={workspaceUser}
           isAdmin={canAccessTeam}
+          canAccessTeam={canAccessTeam}
           readOnly={isReadOnlyWorkspace}
           adminUsers={adminUsers}
           projects={projects}
@@ -2203,6 +2213,11 @@ function App() {
           onToggleInboxItem={(id) => {
             if (isReadOnlyWorkspace) return;
             dispatch({ type: "toggleInboxItem", id, todayKey });
+          }}
+          onEditInboxItem={(id, text) => {
+            if (isReadOnlyWorkspace) return;
+            dispatch({ type: "editInboxItem", id, text });
+            pushToast("临时待办已更新", "success", { onUndo: makeBoundUndo() });
           }}
           onDeleteInboxItem={(id) => {
             if (isReadOnlyWorkspace) return;
@@ -2322,16 +2337,6 @@ function App() {
                   <>
                     <span className="nav-item-label">已完结归档</span>
                     {data.archivedTasks.length > 0 ? <span className="nav-badge tabular">{data.archivedTasks.length}</span> : null}
-                  </>
-                ) : null}
-              </button>
-
-              <button type="button" className="nav-item" title="通知中心" onClick={handleOpenNotifications}>
-                <Icon.Bell size={16} />
-                {!sidebarCollapsed ? (
-                  <>
-                    <span className="nav-item-label">通知中心</span>
-                    {unreadNotifications > 0 ? <span className="nav-badge alert tabular">{unreadNotifications > 99 ? "99+" : unreadNotifications}</span> : null}
                   </>
                 ) : null}
               </button>
@@ -2519,6 +2524,11 @@ function App() {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "toggleInboxItem", id, todayKey });
                 }}
+                onEditInboxItem={(id, text) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "editInboxItem", id, text });
+                  pushToast("临时待办已更新", "success", { onUndo: makeBoundUndo() });
+                }}
                 onClearCompletedInbox={() => {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "clearCompletedInbox" });
@@ -2555,6 +2565,7 @@ function App() {
                 categories={data.categories}
                 categoryColors={data.categoryColors}
                 projects={projects}
+                inbox={data.inbox}
                 mentionUsers={mentionUsers}
                 currentUser={currentUser}
                 readOnly={isReadOnlyWorkspace}
@@ -2575,6 +2586,10 @@ function App() {
                 onOpenTask={handleOpenTask}
                 onOpenPlanDrawer={handleOpenPlanDrawer}
                 onToggleItemDone={handleToggleItemDone}
+                onToggleInboxItem={(id) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "toggleInboxItem", id, todayKey });
+                }}
                 onQuickAddPlan={handleQuickAddPlan}
                 onDropMovePlan={handleDropMovePlan}
                 onCreateTask={() => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null })}
@@ -2697,6 +2712,11 @@ function App() {
           const targetUser = adminUsers.find((u) => u.id === owner.id) || owner;
           pendingJumpRef.current = { taskId: task.id, day };
           await switchWorkspaceUser(targetUser, { targetView: "week" });
+        }}
+        onOpenFullEdit={(task) => {
+          setCollabDrawer({ open: false, target: null });
+          const found = dataRef.current.tasks.find((t) => t.id === task?.id) || task;
+          if (found) setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
         }}
         onTaskMutated={({ workspaceUserId }) => {
           setProjectBoardRefreshKey((k) => k + 1);

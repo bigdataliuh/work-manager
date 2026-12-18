@@ -1775,7 +1775,7 @@ textarea:focus-visible,
 
 .week-cell-add-hint {
   margin: auto;
-  opacity: 0;
+  opacity: 0.28;
   color: var(--ink-muted);
   display: inline-flex;
   align-items: center;
@@ -1783,10 +1783,11 @@ textarea:focus-visible,
   font-size: 11.5px;
   padding: 4px 8px;
   border-radius: 6px;
-  transition: opacity 0.12s ease;
+  transition: opacity 0.14s ease, background 0.14s ease;
 }
 .week-day-cell:hover .week-cell-add-hint {
   opacity: 1;
+  background: var(--surface);
 }
 
 .week-cell-footer-add {
@@ -2716,7 +2717,7 @@ textarea:focus-visible,
 }
 
 @keyframes slideInRight {
-  from { transform: translateX(28px); opacity: 0.7; }
+  from { transform: translateX(28px); opacity: 1; }
   to { transform: translateX(0); opacity: 1; }
 }
 
@@ -5205,6 +5206,180 @@ textarea:focus-visible,
     grid-template-columns: 1fr;
     gap: 8px;
   }
+}
+
+/* ==========================================================================
+   V3.3 — UX Polish: Compact Today Single-Row, Project Top Bar, Pill Selects, AI Inline Edit
+   ========================================================================== */
+
+.clickable-text {
+  cursor: pointer;
+  border-radius: 4px;
+  transition: color 0.12s ease;
+}
+.clickable-text:hover {
+  color: var(--accent);
+}
+
+.today-task-group.compact-single {
+  padding: 8px 14px;
+}
+.today-task-group.compact-single .plan-check-row {
+  margin: 0;
+  padding: 4px 2px;
+}
+
+.today-single-title {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  cursor: pointer;
+  text-align: left;
+  transition: color 0.12s ease;
+}
+.today-single-title:hover {
+  color: var(--accent);
+}
+.today-single-title.done {
+  color: var(--ink-muted);
+  text-decoration: line-through;
+}
+
+.plan-row-actions.always-subtle {
+  opacity: 0.72;
+}
+.plan-check-row:hover .plan-row-actions.always-subtle,
+.plan-check-row:focus-within .plan-row-actions.always-subtle {
+  opacity: 1;
+}
+
+/* Full-width Horizontal Project Switcher */
+.project-switcher-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  border: 1px solid var(--border);
+}
+
+.project-switcher-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  flex: 1;
+  min-width: 0;
+  scrollbar-width: thin;
+}
+
+.project-pill-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+.project-pill-tab:hover {
+  background: var(--surface-hover);
+  color: var(--ink-primary);
+}
+.project-pill-tab.active {
+  background: var(--accent-soft);
+  border-color: rgba(37, 99, 235, 0.25);
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
+  color: var(--accent);
+  font-weight: 600;
+}
+.project-pill-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.project-pill-meta {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-weight: 500;
+}
+
+/* TasksView Secondary Collapsible Filters & Linear-style Pill Selects */
+.subbar-extra-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 20px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+}
+
+.cselect-pill {
+  height: 24px !important;
+  padding: 0 7px 0 9px !important;
+  border-radius: 999px !important;
+  border-color: transparent !important;
+  font-size: 11.5px !important;
+  font-weight: 600 !important;
+  gap: 4px !important;
+  width: auto !important;
+}
+.cselect-pill .cselect-chevron {
+  opacity: 0.45;
+  width: 12px;
+  height: 12px;
+}
+.cselect-pill:hover .cselect-chevron,
+.cselect-pill.open .cselect-chevron {
+  opacity: 1;
+}
+.cselect-pill.tone-high { background: var(--danger-soft); color: var(--danger-text); }
+.cselect-pill.tone-mid { background: var(--warning-soft); color: var(--warning-text); }
+.cselect-pill.tone-low { background: var(--success-soft); color: var(--success-text); }
+.cselect-pill.tone-active { background: var(--accent-soft); color: var(--accent); }
+.cselect-pill.tone-pending { background: var(--surface-subtle); color: var(--ink-secondary); }
+.cselect-pill.tone-hold { background: var(--warning-soft); color: var(--warning-text); }
+.cselect-pill.tone-done { background: var(--success-soft); color: var(--success-text); }
+.cselect-pill:hover {
+  border-color: var(--border-strong) !important;
+}
+
+/* AI Preview Inline Editable Title */
+.ai-inline-title-input {
+  flex: 1;
+  min-width: 160px;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 6px;
+  padding: 3px 6px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  transition: border-color 0.14s ease, background 0.14s ease;
+}
+.ai-inline-title-input:hover {
+  border-color: var(--border);
+  background: var(--surface);
+}
+.ai-inline-title-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  background: var(--surface);
+  box-shadow: 0 0 0 2px var(--accent-ring);
 }
 
 @media (prefers-reduced-motion: reduce) {

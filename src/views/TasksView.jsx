@@ -5,6 +5,8 @@ import { Icon } from "../components/Icons.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
 
 const PRIO_RANK = { 高: 0, 中: 1, 低: 2 };
+const PRIO_PILL_CLASS = { 高: "tone-high", 中: "tone-mid", 低: "tone-low" };
+const STATUS_PILL_CLASS = { 进行中: "tone-active", 待启动: "tone-pending", 已搁置: "tone-hold", 已完成: "tone-done" };
 
 export function TasksView({
   categories,
@@ -30,6 +32,7 @@ export function TasksView({
   const [onlyBlocked, setOnlyBlocked] = useState(false);
   const [onlyOverdue, setOnlyOverdue] = useState(false);
   const [sortBy, setSortBy] = useState("default"); // default | deadline | priority | progress | name
+  const [showMoreFilters, setShowMoreFilters] = useState(false);
   const [selectedIds, setSelectedIds] = useState(() => new Set());
 
   const projectById = useMemo(
@@ -88,7 +91,8 @@ export function TasksView({
     });
   }, [filteredTasks, statusFilter, priorityFilter, projectFilter, onlyBlocked, onlyOverdue, todayKey, sortBy, getWeekProgress]);
 
-  const hasActiveFilter = filterCat !== "全部" || statusFilter !== "全部" || priorityFilter !== "全部" || projectFilter !== "全部" || onlyBlocked || onlyOverdue || sortBy !== "default";
+  const advancedFilterCount = (statusFilter !== "全部" ? 1 : 0) + (priorityFilter !== "全部" ? 1 : 0) + (projectFilter !== "全部" ? 1 : 0);
+  const hasActiveFilter = filterCat !== "全部" || advancedFilterCount > 0 || onlyBlocked || onlyOverdue || sortBy !== "default";
 
   function resetAllFilters() {
     setFilterCat("全部");
@@ -169,6 +173,37 @@ export function TasksView({
           >
             <Icon.Clock size={12} /> 逾期
           </button>
+          <button
+            type="button"
+            className={`filter-pill ${showMoreFilters || advancedFilterCount > 0 ? "active" : ""}`}
+            aria-expanded={showMoreFilters}
+            onClick={() => setShowMoreFilters((v) => !v)}
+          >
+            <Icon.Sliders size={12} /> 筛选{advancedFilterCount > 0 ? ` (${advancedFilterCount})` : ""}
+          </button>
+          <CustomSelect
+            variant="compact"
+            value={sortBy}
+            onChange={setSortBy}
+            options={[
+              { value: "default", label: "默认排序" },
+              { value: "deadline", label: "按截止日期" },
+              { value: "priority", label: "按优先级" },
+              { value: "progress", label: "按本周进度" },
+              { value: "name", label: "按任务名称" }
+            ]}
+            ariaLabel="排序方式"
+          />
+          {hasActiveFilter ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={resetAllFilters}>
+              <Icon.RotateCcw size={12} /> 重置
+            </button>
+          ) : null}
+        </div>
+      </div>
+
+      {showMoreFilters ? (
+        <div className="subbar-extra-filters">
           <CustomSelect
             variant="compact"
             value={statusFilter}
@@ -195,26 +230,8 @@ export function TasksView({
               ariaLabel="按项目筛选"
             />
           ) : null}
-          <CustomSelect
-            variant="compact"
-            value={sortBy}
-            onChange={setSortBy}
-            options={[
-              { value: "default", label: "默认排序" },
-              { value: "deadline", label: "按截止日期" },
-              { value: "priority", label: "按优先级" },
-              { value: "progress", label: "按本周进度" },
-              { value: "name", label: "按任务名称" }
-            ]}
-            ariaLabel="排序方式"
-          />
-          {hasActiveFilter ? (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={resetAllFilters}>
-              <Icon.RotateCcw size={12} /> 重置
-            </button>
-          ) : null}
         </div>
-      </div>
+      ) : null}
 
       <div className="stage-scroll">
         <div className="stage-container">
@@ -356,8 +373,8 @@ export function TasksView({
                       <PriorityBadge priority={task.priority} />
                     ) : (
                       <CustomSelect
-                        variant="compact"
-                        style={{ minWidth: 68 }}
+                        variant="sm"
+                        className={`cselect-pill ${PRIO_PILL_CLASS[task.priority] || "tone-mid"}`}
                         value={task.priority}
                         options={PRIORITY_OPTIONS.map((p) => ({ value: p, label: p }))}
                         onChange={(val) => onQuickUpdateTask({ ...task, priority: val }, `优先级已设为「${val}」`)}
@@ -371,8 +388,8 @@ export function TasksView({
                       <StatusBadge status={task.status} />
                     ) : (
                       <CustomSelect
-                        variant="compact"
-                        style={{ minWidth: 88 }}
+                        variant="sm"
+                        className={`cselect-pill ${STATUS_PILL_CLASS[task.status] || "tone-pending"}`}
                         value={task.status}
                         options={STATUS_OPTIONS.map((s) => ({ value: s, label: s }))}
                         onChange={(val) => onQuickUpdateTask({ ...task, status: val }, `状态已更新为「${val}」`)}

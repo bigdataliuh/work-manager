@@ -1,15 +1,24 @@
 import React, { useEffect, useRef, useState } from "react";
 import { collectUnfinishedPastPlans } from "../data.js";
 import { aiExtractMeeting, aiParseInput, aiPlanToday } from "../sync.js";
-import { Checkbox } from "./FormControls.jsx";
+import { Checkbox, CustomDatePicker } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { Modal, PriorityBadge } from "./UI.jsx";
 
 const SAMPLE_PROMPTS = [
-  "下周三前完成朝天宫项目方案终稿，高优先级，明天先核对预算表，周五找领导评审",
-  "明天上午整理行政报销单找财务盖章，后天下午提交季度盘点表",
-  "本周五前完成客户合同审核，紧急，@张三 一起确认条款"
+  {
+    label: "项目方案评审",
+    text: "下周三前完成大报恩寺项目方案终稿，高优先级，明天先核对预算表，周五找领导评审"
+  },
+  {
+    label: "商务报销审批",
+    text: "明天上午整理行政报销单找财务盖章，后天下午提交季度盘点表"
+  },
+  {
+    label: "跨部门合同协同",
+    text: "本周五前完成客户合同审核，紧急，@张三 一起确认条款"
+  }
 ];
 
 export function AiAssistantModal({
@@ -221,6 +230,26 @@ export function AiAssistantModal({
     });
   }
 
+  function updateCaptureTask(idx, patch) {
+    setCaptureResult((prev) => {
+      if (!prev?.tasks) return prev;
+      return {
+        ...prev,
+        tasks: prev.tasks.map((t, i) => (i === idx ? { ...t, ...patch } : t))
+      };
+    });
+  }
+
+  function updateMeetingItem(idx, patch) {
+    setMeetingResult((prev) => {
+      if (!prev?.actionItems) return prev;
+      return {
+        ...prev,
+        actionItems: prev.actionItems.map((item, i) => (i === idx ? { ...item, ...patch } : item))
+      };
+    });
+  }
+
   function confirmImportCapture() {
     if (confirmingRef.current) return;
     const picked = (captureResult?.tasks || []).filter((_, idx) => selectedCaptureIdx.has(idx));
@@ -316,9 +345,9 @@ export function AiAssistantModal({
                   key={idx}
                   type="button"
                   className="mention-chip"
-                  onClick={() => setCaptureText(sample)}
+                  onClick={() => setCaptureText(sample.text)}
                 >
-                  示例 {idx + 1}
+                  示例：{sample.label}
                 </button>
               ))}
             </div>
@@ -362,14 +391,29 @@ export function AiAssistantModal({
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6, flexWrap: "wrap" }}>
                       <Checkbox checked={checked} readOnly />
-                      <strong style={{ fontSize: 13.5 }}>{t.name}</strong>
+                      <input
+                        className="ai-inline-title-input"
+                        value={t.name || ""}
+                        aria-label="微调任务名称"
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => updateCaptureTask(idx, { name: e.target.value })}
+                      />
                       <PriorityBadge priority={t.priority} />
                       <span className="badge badge-neutral">{t.category}</span>
                       {t.projectId ? <span className="badge-project">{projectNameById(t.projectId)}</span> : null}
-                      {t.deadlineDate ? <span className="badge badge-mid tabular">截止 {t.deadlineDate}</span> : null}
+                      <span onClick={(e) => e.stopPropagation()} style={{ width: 134 }}>
+                        <CustomDatePicker
+                          variant="sm"
+                          value={t.deadlineDate || ""}
+                          onChange={(val) => updateCaptureTask(idx, { deadlineMode: val ? "date" : "none", deadlineDate: val || "" })}
+                          placeholder="截止日期"
+                          clearable
+                          ariaLabel="微调截止日期"
+                        />
+                      </span>
                     </div>
                     {t.participants ? (
-                      <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginBottom: 4 }}>参与人：{t.participants}</div>
+                      <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginBottom: 4 }}>协作者：{t.participants}</div>
                     ) : null}
                     {t.checklist?.length ? (
                       <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginBottom: 4 }}>
@@ -469,9 +513,24 @@ export function AiAssistantModal({
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4, flexWrap: "wrap" }}>
                       <Checkbox checked={checked} readOnly />
-                      <strong style={{ fontSize: 13.5 }}>{item.name}</strong>
+                      <input
+                        className="ai-inline-title-input"
+                        value={item.name || ""}
+                        aria-label="微调行动项名称"
+                        onClick={(e) => e.stopPropagation()}
+                        onChange={(e) => updateMeetingItem(idx, { name: e.target.value })}
+                      />
                       <PriorityBadge priority={item.priority} />
-                      {item.deadlineDate ? <span className="badge badge-mid tabular">截止 {item.deadlineDate}</span> : null}
+                      <span onClick={(e) => e.stopPropagation()} style={{ width: 134 }}>
+                        <CustomDatePicker
+                          variant="sm"
+                          value={item.deadlineDate || ""}
+                          onChange={(val) => updateMeetingItem(idx, { deadlineMode: val ? "date" : "none", deadlineDate: val || "" })}
+                          placeholder="截止日期"
+                          clearable
+                          ariaLabel="微调行动项截止日期"
+                        />
+                      </span>
                     </div>
                     <div style={{ fontSize: 12, color: "var(--ink-secondary)" }}>
                       负责人：{item.responsible}{item.participants ? ` · ${item.participants}` : ""}
