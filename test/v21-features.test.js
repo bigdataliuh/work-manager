@@ -144,6 +144,80 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     assert.equal(canManageUserAccount(rootAdmin, chenhong), true);
   });
 
+  test("strict peer isolation: peers and superiors are NEVER visible across or within departments", () => {
+    const chenhong = { id: 2, username: "chenhong", jobTitle: "董事长", role: "admin", adminLevel: 1, isSuperAdmin: true, departmentId: null, deptRole: "member" };
+    const lvshufei = { id: 3, username: "lvshufei", jobTitle: "总经理", role: "admin", adminLevel: 1, isSuperAdmin: true, departmentId: null, deptRole: "member" };
+    const liuhaiqing = { id: 10, username: "liuhaiqing", jobTitle: "副总经理", role: "user", departmentId: 50, deptRole: "manager" };
+    const tanglinchao = { id: 11, username: "tanglinchao", jobTitle: "数智产品部部长", role: "user", departmentId: 50, deptRole: "manager" };
+    const rootLiuhao = { id: 1, username: "admin", jobTitle: "数智拓展总监", role: "admin", adminLevel: 1, isSuperAdmin: true, departmentId: 51, deptRole: "manager" };
+    const xuqin = { id: 12, username: "xuqin", jobTitle: "总监", role: "user", departmentId: 52, deptRole: "manager" };
+    const zhangchangjian = { id: 20, username: "zhangchangjian", jobTitle: "副总经理", role: "user", departmentId: 40, deptRole: "manager" };
+    const zhangxiaoyue = { id: 21, username: "zhangxiaoyue", jobTitle: "文旅事业部副部长", role: "user", departmentId: 41, deptRole: "manager" };
+    const chaiyu = { id: 22, username: "chaiyu", jobTitle: "展览设计研究院院长", role: "user", departmentId: 42, deptRole: "manager" };
+    const miaocencen = { id: 30, username: "miaocencen", jobTitle: "副总经理", role: "user", departmentId: 30, deptRole: "manager" };
+    const jiangyizhen = { id: 31, username: "jiangyizhen", jobTitle: "会展事业部部长", role: "user", departmentId: 30, deptRole: "manager" };
+    const liyong = { id: 32, username: "liyong", jobTitle: "会展事业部副部长", role: "user", departmentId: 30, deptRole: "manager" };
+    const chenchen = { id: 33, username: "chenchen", jobTitle: "", role: "user", departmentId: 30, deptRole: "member" };
+    const zhaoyue = { id: 34, username: "zhaoyue", jobTitle: "", role: "user", departmentId: 30, deptRole: "member" };
+    const zhangyingbo = { id: 40, username: "zhangyingbo", jobTitle: "财务总监", role: "user", departmentId: 20, deptRole: "manager" };
+    const lvhui = { id: 41, username: "lvhui", jobTitle: "财务部部长", role: "user", departmentId: 20, deptRole: "manager" };
+    const luliqing = { id: 42, username: "luliqing", jobTitle: "财务主管", role: "user", departmentId: 20, deptRole: "member" };
+    const zhangli = { id: 50, username: "zhangli", jobTitle: "市场总监", role: "user", departmentId: 70, deptRole: "manager" };
+    const peerMgrA = { id: 60, username: "peera", jobTitle: "副部长", role: "user", departmentId: 90, deptRole: "manager" };
+    const peerMgrB = { id: 61, username: "peerb", jobTitle: "副部长", role: "user", departmentId: 90, deptRole: "manager" };
+
+    // 1. Chairman > GM (GM cannot view or manage Chairman)
+    assert.equal(canAccessUserWorkspace(chenhong, lvshufei), true);
+    assert.equal(canAccessUserWorkspace(lvshufei, chenhong), false);
+    assert.equal(canManageUserAccount(lvshufei, chenhong), false);
+
+    // 2. Sibling VPs / Level-1 heads NEVER see each other
+    const szSubtree = new Set([50, 51, 52, 53, 54]);
+    const wlSubtree = new Set([40, 41, 42]);
+    const hzSubtree = new Set([30]);
+    const cwSubtree = new Set([20]);
+    const scSubtree = new Set([70]);
+    assert.equal(canAccessUserWorkspace(liuhaiqing, zhangchangjian, { allowedDeptIds: szSubtree }), false);
+    assert.equal(canAccessUserWorkspace(liuhaiqing, miaocencen, { allowedDeptIds: szSubtree }), false);
+    assert.equal(canAccessUserWorkspace(zhangchangjian, liuhaiqing, { allowedDeptIds: wlSubtree }), false);
+    assert.equal(canAccessUserWorkspace(miaocencen, zhangyingbo, { allowedDeptIds: hzSubtree }), false);
+    assert.equal(canAccessUserWorkspace(zhangli, miaocencen, { allowedDeptIds: scSubtree }), false);
+    assert.equal(canAccessUserWorkspace(zhangli, zhangli, { allowedDeptIds: scSubtree }), true);
+
+    // 3. Sibling Level-2 heads NEVER see each other
+    assert.equal(canAccessUserWorkspace(zhangxiaoyue, chaiyu, { allowedDeptIds: new Set([41]) }), false);
+    assert.equal(canAccessUserWorkspace(chaiyu, zhangxiaoyue, { allowedDeptIds: new Set([42]) }), false);
+    assert.equal(canAccessUserWorkspace(xuqin, rootLiuhao, { allowedDeptIds: new Set([52, 53, 54]) }), false);
+
+    // 4. Same-department vertical hierarchy: strictly top-down ONLY
+    // 数智产品部: 副总 刘海庆 > 部长 汤林超 > 下属二级总监 刘昊/徐秦
+    assert.equal(canAccessUserWorkspace(liuhaiqing, tanglinchao, { allowedDeptIds: szSubtree }), true);
+    assert.equal(canAccessUserWorkspace(tanglinchao, liuhaiqing, { allowedDeptIds: szSubtree }), false);
+    assert.equal(canAccessUserWorkspace(tanglinchao, rootLiuhao, { allowedDeptIds: szSubtree }), true);
+    assert.equal(canAccessUserWorkspace(tanglinchao, xuqin, { allowedDeptIds: szSubtree }), true);
+
+    // 会展事业部: 副总 缪岑岑 > 部长 姜懿珍 > 副部长 李勇 > 成员
+    assert.equal(canAccessUserWorkspace(miaocencen, jiangyizhen, { allowedDeptIds: hzSubtree }), true);
+    assert.equal(canAccessUserWorkspace(miaocencen, liyong, { allowedDeptIds: hzSubtree }), true);
+    assert.equal(canAccessUserWorkspace(jiangyizhen, miaocencen, { allowedDeptIds: hzSubtree }), false);
+    assert.equal(canAccessUserWorkspace(jiangyizhen, liyong, { allowedDeptIds: hzSubtree }), true);
+    assert.equal(canAccessUserWorkspace(jiangyizhen, chenchen, { allowedDeptIds: hzSubtree }), true);
+    assert.equal(canAccessUserWorkspace(liyong, miaocencen, { allowedDeptIds: hzSubtree }), false);
+    assert.equal(canAccessUserWorkspace(liyong, jiangyizhen, { allowedDeptIds: hzSubtree }), false);
+    assert.equal(canAccessUserWorkspace(liyong, chenchen, { allowedDeptIds: hzSubtree }), true);
+
+    // 财务部: 财务总监 张颖波 > 财务部部长 吕慧 > 成员
+    assert.equal(canAccessUserWorkspace(zhangyingbo, lvhui, { allowedDeptIds: cwSubtree }), true);
+    assert.equal(canAccessUserWorkspace(lvhui, zhangyingbo, { allowedDeptIds: cwSubtree }), false);
+    assert.equal(canAccessUserWorkspace(lvhui, luliqing, { allowedDeptIds: cwSubtree }), true);
+
+    // 5. Same-department equal-rank co-managers & regular peers NEVER see each other
+    assert.equal(canAccessUserWorkspace(peerMgrA, peerMgrB, { allowedDeptIds: new Set([90]) }), false);
+    assert.equal(canAccessUserWorkspace(peerMgrB, peerMgrA, { allowedDeptIds: new Set([90]) }), false);
+    assert.equal(canAccessUserWorkspace(chenchen, zhaoyue), false);
+    assert.equal(canAccessUserWorkspace(zhaoyue, chenchen), false);
+  });
+
   test("company org roster has 13 valid departments, 49 unique users with job titles, and retired cleanup", () => {
     assert.equal(COMPANY_DEPARTMENTS.length, 13);
     const seenDepts = new Set();

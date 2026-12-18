@@ -103,7 +103,8 @@ function canViewAdminTargetByLevel(actor, target) {
   const actorLevel = normalizeAdminLevel(actor.adminLevel);
   const targetLevel = normalizeAdminLevel(target.adminLevel);
 
-  if (actorLevel === 1) return true;
+  // Strictly superior admin level only — peer admins cannot see each other.
+  if (actorLevel === 1) return targetLevel > 1;
   if (actorLevel === 2) return targetLevel > 2;
   return false;
 }
@@ -128,6 +129,24 @@ export function isDepartmentManager(user) {
   return Boolean(user && normalizeDeptRole(user.deptRole) === "manager" && user.departmentId);
 }
 
+// Smaller rank number = strictly higher organizational authority.
+// Peers (equal rank in the same department, or managers of sibling departments) NEVER see each other.
+export function getHierarchyRank(user) {
+  if (!user) return 99;
+  const title = String(user.jobTitle ?? user.job_title ?? "").trim();
+  const isTopExec = Boolean(user.role === "admin" && isSuperAdmin(user) && !user.departmentId);
+  if (title.includes("董事长")) return 10;
+  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 20;
+  if (isTopExec) return 25;
+  if (title.includes("副总经理")) return 30;
+  if (isDepartmentManager(user) && (title.includes("财务总监") || title.includes("市场总监"))) return 35;
+  if (isDepartmentManager(user) && title.includes("部长") && !title.includes("副")) return 40;
+  if (isDepartmentManager(user) && (title.includes("院长") || title.includes("主任") || title.includes("总监"))) return 45;
+  if (isDepartmentManager(user) && title.includes("副部长")) return 50;
+  if (isDepartmentManager(user)) return 60;
+  return 100;
+}
+
 export function canAccessTeamOverview(user) {
   return Boolean(user && (user.role === "admin" || isDepartmentManager(user)));
 }
@@ -142,21 +161,38 @@ function isInAllowedDepartment(actor, target, allowedDeptIds) {
 export function canAccessUserWorkspace(actor, target, { allowedDeptIds } = {}) {
   if (!actor || !target) return false;
   if (actor.id === target.id) return true;
-  if (isSuperAdmin(actor)) return true;
+  if (isRootAdmin(actor)) return true;
+
+  if (isSuperAdmin(actor)) {
+    // Company top admins see all department staff (including hidden root in its assigned department),
+    // but between top admins only strictly higher rank (e.g. 董事长 -> 总经理) can view the other.
+    if (isSuperAdmin(target) && !isRootAdmin(target)) {
+      return getHierarchyRank(actor) < getHierarchyRank(target);
+    }
+    return true;
+  }
+
   if (isSuperAdmin(target)) {
-    // Allow direct parent-department managers (e.g. dept head above root's assigned sub-dept)
-    // to view root's workspace naturally as a department member, preserving stealth.
+    // Allow strictly superior parent-department managers (e.g. 数智产品部 VP / 部长 above 数智拓展)
+    // to view hidden root naturally as a subordinate, never same-level peers.
     if (isRootAdmin(target) && target.departmentId && isDepartmentManager(actor) && isInAllowedDepartment(actor, target, allowedDeptIds)) {
-      return true;
+      const sameDept = Number(actor.departmentId) === Number(target.departmentId);
+      if (!sameDept) return true;
+      return getHierarchyRank(actor) < getHierarchyRank(target);
     }
     return false;
   }
 
   // Department managers (whether role='user' or role='admin') are strictly scoped to their department subtree.
+  // Sibling departments are isolated, and within the same department peers & superiors are NEVER visible.
   if (isDepartmentManager(actor)) {
     if (!isInAllowedDepartment(actor, target, allowedDeptIds)) return false;
     if (target.role === "admin") {
       return actor.role === "admin" && canViewAdminTargetByLevel(actor, target);
+    }
+    const sameDept = Number(actor.departmentId) === Number(target.departmentId);
+    if (sameDept && isDepartmentManager(target)) {
+      return getHierarchyRank(actor) < getHierarchyRank(target);
     }
     return true;
   }
@@ -173,7 +209,13 @@ export function canManageUserAccount(actor, target, { allowedDeptIds } = {}) {
   if (actor.role !== "admin") return false;
   // Protect the hidden root admin account from being modified/deleted by non-root admins.
   if (isRootAdmin(target) && !isRootAdmin(actor)) return false;
-  if (isSuperAdmin(actor)) return true;
+  if (isRootAdmin(actor)) return true;
+  if (isSuperAdmin(actor)) {
+    if (isSuperAdmin(target)) {
+      return getHierarchyRank(actor) < getHierarchyRank(target);
+    }
+    return true;
+  }
   if (target.role === "admin") return false;
   return canAccessUserWorkspace(actor, target, { allowedDeptIds });
 }
