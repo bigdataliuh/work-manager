@@ -183,8 +183,16 @@ rollback() {
   log "rollback complete: $(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
 }
 
+seed_org() {
+  [ -f "$APP_DIR/server/seed-company-org.js" ] || fail "seed script not found: $APP_DIR/server/seed-company-org.js"
+  log "running idempotent company org seed"
+  (cd "$APP_DIR" && node server/seed-company-org.js)
+  log "company org seed complete"
+}
+
 case "${1:-deploy}" in
   deploy) deploy ;;
   rollback) rollback ;;
-  *) fail "unknown command: $1 (expected: deploy | rollback)" ;;
+  seed-org) seed_org ;;
+  *) fail "unknown command: $1 (expected: deploy | rollback | seed-org)" ;;
 esac

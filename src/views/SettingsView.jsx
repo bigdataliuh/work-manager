@@ -7,6 +7,7 @@ import { SettingsDingTalkPanel } from "../components/SettingsDingTalkPanel.jsx";
 import { SettingsHistoryPanel } from "../components/SettingsHistoryPanel.jsx";
 import { SettingsOrgPanel } from "../components/SettingsOrgPanel.jsx";
 import { Avatar, Modal } from "../components/UI.jsx";
+import { PasswordStrengthChecklist, checkStrongPassword } from "./LoginView.jsx";
 
 const SHORTCUTS = [
   { keys: "Ctrl / ⌘ + K", label: "打开命令面板 / 全局搜索" },
@@ -98,7 +99,9 @@ export function SettingsView({
     if (user.departmentName) {
       parts.push(`${user.departmentName}${user.deptRole === "manager" ? "（主管）" : ""}`);
     }
-    if (user.role === "admin") {
+    if (user.isSuperAdmin) {
+      parts.push("公司最高权限");
+    } else if (user.role === "admin") {
       if (!isSuperAdmin) parts.push("管理员");
       else parts.push({ 1: "一级管理员", 2: "二级管理员", 3: "三级管理员" }[user.adminLevel] || "三级管理员");
     } else if (!parts.length) {
@@ -149,7 +152,7 @@ export function SettingsView({
 
   async function submitResetPassword(event) {
     event.preventDefault();
-    if (!resetTarget || resetPasswordVal.length < 8) return;
+    if (!resetTarget || resetPasswordVal.length < 4) return;
     setResetBusy(true);
     try {
       const ok = await onResetUserPassword(resetTarget, resetPasswordVal);
@@ -161,6 +164,8 @@ export function SettingsView({
       setResetBusy(false);
     }
   }
+
+  const pwStrength = checkStrongPassword(pwForm.newPassword, pwForm.currentPassword);
 
   const tabs = [
     { key: "account", label: "账号与安全", icon: <Icon.Shield size={15} /> },
@@ -236,14 +241,19 @@ export function SettingsView({
                     <div className="field-row">
                       <div className="field">
                         <label className="field-label" htmlFor="pw-new">新密码</label>
-                        <input id="pw-new" type="password" className="field-input" autoComplete="new-password" placeholder="至少 8 位" value={pwForm.newPassword} onChange={(e) => setPwForm((p) => ({ ...p, newPassword: e.target.value }))} />
+                        <input id="pw-new" type="password" className="field-input" autoComplete="new-password" placeholder="至少 8 位，含大小写字母与数字" value={pwForm.newPassword} onChange={(e) => setPwForm((p) => ({ ...p, newPassword: e.target.value }))} />
                       </div>
                       <div className="field">
                         <label className="field-label" htmlFor="pw-confirm">确认新密码</label>
-                        <input id="pw-confirm" type="password" className="field-input" autoComplete="new-password" placeholder="再次输入" value={pwForm.confirmPassword} onChange={(e) => setPwForm((p) => ({ ...p, confirmPassword: e.target.value }))} />
+                        <input id="pw-confirm" type="password" className="field-input" autoComplete="new-password" placeholder="再次输入新密码" value={pwForm.confirmPassword} onChange={(e) => setPwForm((p) => ({ ...p, confirmPassword: e.target.value }))} />
                       </div>
                     </div>
-                    <button type="submit" className="btn btn-primary" disabled={pwBusy || !pwForm.currentPassword || !pwForm.newPassword}>
+                    <PasswordStrengthChecklist password={pwForm.newPassword} currentPassword={pwForm.currentPassword} />
+                    <button
+                      type="submit"
+                      className="btn btn-primary"
+                      disabled={pwBusy || !pwForm.currentPassword || !pwStrength.ok || pwForm.confirmPassword !== pwForm.newPassword}
+                    >
                       {pwBusy ? "保存中…" : "更新密码"}
                     </button>
                     <div className="field-help">修改密码后，你在其他设备上的登录会话会自动失效。</div>
@@ -448,7 +458,7 @@ export function SettingsView({
                     <div className="field-row">
                       <div className="field">
                         <label className="field-label" htmlFor="new-u-pass">初始密码</label>
-                        <input id="new-u-pass" type="password" className="field-input" placeholder="至少 8 位" value={createForm.password} onChange={(e) => setCreateForm((c) => ({ ...c, password: e.target.value }))} />
+                        <input id="new-u-pass" type="password" className="field-input" placeholder="至少 4 位（如姓名全拼）" value={createForm.password} onChange={(e) => setCreateForm((c) => ({ ...c, password: e.target.value }))} />
                       </div>
                       <div className="field">
                         <label className="field-label" htmlFor="new-u-dept">所属部门</label>
@@ -510,9 +520,10 @@ export function SettingsView({
                         </div>
                       </div>
                     ) : null}
-                    <button type="submit" className="btn btn-primary" disabled={!createForm.username.trim() || createForm.password.length < 8}>
+                    <button type="submit" className="btn btn-primary" disabled={!createForm.username.trim() || createForm.password.length < 4}>
                       创建账号
                     </button>
+                    <div className="field-help">新创建的账号在首次登录时会被强制要求修改为至少 8 位且包含大小写字母与数字的新密码。</div>
                   </form>
                 </div>
 
@@ -547,6 +558,7 @@ export function SettingsView({
                           <div>
                             <div style={{ fontWeight: 600, fontSize: 13.5 }}>
                               {user.displayName || user.username}
+                              {user.mustChangePassword ? <span className="badge badge-neutral" style={{ marginLeft: 6 }}>待改初密</span> : null}
                               {!user.isActive ? <span className="badge badge-hold" style={{ marginLeft: 6 }}>已停用</span> : null}
                             </div>
                             <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
@@ -750,14 +762,14 @@ export function SettingsView({
         open={Boolean(resetTarget)}
         onClose={() => setResetTarget(null)}
         title={`重置「${resetTarget?.displayName || resetTarget?.username || ""}」的密码`}
-        subtitle="重置后该账号在所有设备上的现有登录会立即失效"
+        subtitle="重置后该账号在所有设备上的现有登录会立即失效，且下次登录必须修改为强密码"
         width={400}
         footer={(
           <>
             <span />
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn btn-secondary" onClick={() => setResetTarget(null)} disabled={resetBusy}>取消</button>
-              <button type="button" className="btn btn-primary" disabled={resetBusy || resetPasswordVal.length < 8} onClick={submitResetPassword}>
+              <button type="button" className="btn btn-primary" disabled={resetBusy || resetPasswordVal.length < 4} onClick={submitResetPassword}>
                 {resetBusy ? "重置中…" : "确认重置"}
               </button>
             </div>
@@ -766,8 +778,8 @@ export function SettingsView({
       >
         <form onSubmit={submitResetPassword}>
           <div className="field">
-            <label className="field-label" htmlFor="admin-reset-pw">新密码（至少 8 位）</label>
-            <input id="admin-reset-pw" type="password" className="field-input" autoFocus placeholder="输入新密码" value={resetPasswordVal} onChange={(e) => setResetPasswordVal(e.target.value)} />
+            <label className="field-label" htmlFor="admin-reset-pw">临时重置密码（至少 4 位）</label>
+            <input id="admin-reset-pw" type="password" className="field-input" autoFocus placeholder="输入临时密码，用户登录后需强制改密" value={resetPasswordVal} onChange={(e) => setResetPasswordVal(e.target.value)} />
           </div>
         </form>
       </Modal>

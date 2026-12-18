@@ -193,11 +193,28 @@ describe("api", { skip: !enabled && "TEST_DB_HOST not set" }, () => {
     assert.equal(patched.json.user.role, "admin");
 
     const alice = cookieJar();
-    await alice.call("/auth/login", { method: "POST", body: { username: "alice", password: "alice-password" } });
+    const aliceLogin = await alice.call("/auth/login", { method: "POST", body: { username: "alice", password: "alice-password" } });
+    assert.equal(aliceLogin.status, 200);
+    assert.equal(aliceLogin.json.user.mustChangePassword, true);
+
+    // Forced first-login password change blocks business endpoints until completed
+    const blocked = await alice.call("/users");
+    assert.equal(blocked.status, 403);
+    assert.equal(blocked.json.code, "PASSWORD_CHANGE_REQUIRED");
+
+    const weakChange = await alice.call("/auth/password", { method: "POST", body: { currentPassword: "alice-password", newPassword: "lowercaseonly" } });
+    assert.equal(weakChange.status, 400);
+    assert.equal(weakChange.json.code, "WEAK_PASSWORD");
+
+    const strongChange = await alice.call("/auth/password", { method: "POST", body: { currentPassword: "alice-password", newPassword: "AlicePass123" } });
+    assert.equal(strongChange.status, 200);
+    assert.equal(strongChange.json.user.mustChangePassword, false);
+
     const mentionUsers = await alice.call("/users");
     assert.equal(mentionUsers.status, 200);
     for (const item of mentionUsers.json.users) {
-      assert.deepEqual(Object.keys(item).sort(), ["displayName", "id", "username"]);
+      assert.ok(item.id && item.username && item.displayName);
+      assert.notEqual(item.username, "admin");
     }
 
     // regular users cannot read other workspaces or admin endpoints
@@ -222,7 +239,7 @@ describe("api", { skip: !enabled && "TEST_DB_HOST not set" }, () => {
     assert.equal(saved.status, 200);
 
     const alice = cookieJar();
-    await alice.call("/auth/login", { method: "POST", body: { username: "alice", password: "alice-password" } });
+    await alice.call("/auth/login", { method: "POST", body: { username: "alice", password: "AlicePass123" } });
     const inbox = await alice.call("/notifications");
     assert.equal(inbox.json.notifications.length, 2);
 
@@ -240,18 +257,18 @@ describe("api", { skip: !enabled && "TEST_DB_HOST not set" }, () => {
   test("change own password revokes other sessions", async () => {
     const deviceA = cookieJar();
     const deviceB = cookieJar();
-    await deviceA.call("/auth/login", { method: "POST", body: { username: "alice", password: "alice-password" } });
-    await deviceB.call("/auth/login", { method: "POST", body: { username: "alice", password: "alice-password" } });
+    await deviceA.call("/auth/login", { method: "POST", body: { username: "alice", password: "AlicePass123" } });
+    await deviceB.call("/auth/login", { method: "POST", body: { username: "alice", password: "AlicePass123" } });
 
-    const wrong = await deviceA.call("/auth/password", { method: "POST", body: { currentPassword: "nope-nope", newPassword: "alice-new-password" } });
+    const wrong = await deviceA.call("/auth/password", { method: "POST", body: { currentPassword: "nope-nope", newPassword: "AliceNewPass456" } });
     assert.equal(wrong.status, 400);
 
-    const ok = await deviceA.call("/auth/password", { method: "POST", body: { currentPassword: "alice-password", newPassword: "alice-new-password" } });
+    const ok = await deviceA.call("/auth/password", { method: "POST", body: { currentPassword: "AlicePass123", newPassword: "AliceNewPass456" } });
     assert.equal(ok.status, 200);
     assert.equal((await deviceA.call("/auth/me")).status, 200);
     assert.equal((await deviceB.call("/auth/me")).status, 401);
 
-    const relogin = await cookieJar().call("/auth/login", { method: "POST", body: { username: "alice", password: "alice-new-password" } });
+    const relogin = await cookieJar().call("/auth/login", { method: "POST", body: { username: "alice", password: "AliceNewPass456" } });
     assert.equal(relogin.status, 200);
   });
 

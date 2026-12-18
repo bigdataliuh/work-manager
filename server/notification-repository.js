@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 
+import { maskUsernameForActor } from "./auth-repository.js";
 import { getDbPool } from "./db.js";
+
+const SUPER_ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
+const ROOT_STEALTH_ALIAS = String(process.env.ROOT_ADMIN_ALIAS || "liuhao").trim().toLowerCase();
 
 function parseSourceLocation(sourceType, sourceKey) {
   const parts = String(sourceKey || "").split(":");
@@ -17,7 +21,7 @@ function parseSourceLocation(sourceType, sourceKey) {
   return { sourceTaskId: null, sourceDay: null };
 }
 
-function normalizeNotification(row) {
+function normalizeNotification(row, actor = null) {
   if (!row) return null;
   const location = parseSourceLocation(row.source_type, row.source_key);
   return {
@@ -31,17 +35,17 @@ function normalizeNotification(row) {
     sourceMeta: row.source_meta,
     actorUser: {
       id: row.actor_user_id ? Number(row.actor_user_id) : null,
-      username: row.actor_username || "",
+      username: maskUsernameForActor(actor, row.actor_username || ""),
       displayName: row.actor_display_name || ""
     },
     workspaceUser: {
       id: row.workspace_user_id ? Number(row.workspace_user_id) : null,
-      username: row.workspace_username || "",
+      username: maskUsernameForActor(actor, row.workspace_username || ""),
       displayName: row.workspace_display_name || ""
     },
     completedByUser: {
       id: row.completed_by_user_id ? Number(row.completed_by_user_id) : null,
-      username: row.completed_by_username || "",
+      username: maskUsernameForActor(actor, row.completed_by_username || ""),
       displayName: row.completed_by_display_name || ""
     },
     completedAt: row.completed_at ? new Date(row.completed_at).toISOString() : null,
@@ -98,6 +102,7 @@ function buildUserMentionMap(users) {
     const username = normalizeMentionIdentifier(user.username);
     const displayName = normalizeMentionIdentifier(user.display_name);
     if (username) map.set(username, user);
+    if (username === SUPER_ADMIN_USERNAME && ROOT_STEALTH_ALIAS) map.set(ROOT_STEALTH_ALIAS, user);
     if (displayName) map.set(displayName, user);
   });
   return map;
@@ -348,7 +353,7 @@ export async function hasNotificationForTask(userId, workspaceUserId, taskId) {
   return rows.length > 0;
 }
 
-export async function listNotifications(userId, { limit = 50 } = {}) {
+export async function listNotifications(userId, { limit = 50, actor = null } = {}) {
   const pool = getDbPool();
   const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 100));
   const [rows] = await pool.query(
@@ -375,7 +380,7 @@ export async function listNotifications(userId, { limit = 50 } = {}) {
   );
 
   return {
-    notifications: rows.map(normalizeNotification),
+    notifications: rows.map((row) => normalizeNotification(row, actor)),
     unreadCount: Number(countRows[0]?.total || 0)
   };
 }

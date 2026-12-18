@@ -52,7 +52,7 @@ import { PlanDrawer } from "./components/PlanDrawer.jsx";
 import { TaskDrawer } from "./components/TaskDrawer.jsx";
 import { Avatar, CommandPalette, ConfirmDialog, ToastStack } from "./components/UI.jsx";
 import { ArchiveView } from "./views/ArchiveView.jsx";
-import { LoadingScreen, LoginView, ServiceUnavailableScreen } from "./views/LoginView.jsx";
+import { ForcePasswordChangeView, LoadingScreen, LoginView, ServiceUnavailableScreen, checkStrongPassword } from "./views/LoginView.jsx";
 import { MobileShell } from "./views/MobileShell.jsx";
 import { ProjectsView } from "./views/ProjectsView.jsx";
 import { ReportView } from "./views/ReportView.jsx";
@@ -386,6 +386,8 @@ function App() {
   const [workspaceUser, setWorkspaceUser] = useState(null);
   const [loginError, setLoginError] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
+  const [forcePwError, setForcePwError] = useState("");
+  const [forcePwBusy, setForcePwBusy] = useState(false);
   const [adminUsers, setAdminUsers] = useState([]);
   const [mentionUsers, setMentionUsers] = useState([]);
   const [departments, setDepartments] = useState([]);
@@ -414,7 +416,8 @@ function App() {
   const pendingJumpRef = useRef(null);
 
   const isAdmin = currentUser?.role === "admin";
-  const isSuperAdmin = currentUser?.role === "admin" && currentUser?.username === "admin";
+  const isSuperAdmin = Boolean(currentUser?.isSuperAdmin || (currentUser?.role === "admin" && currentUser?.username === "admin"));
+  const mustChangePassword = Boolean(currentUser?.mustChangePassword);
   const isDeptManager = Boolean(currentUser?.deptRole === "manager" && currentUser?.departmentId);
   const canAccessTeam = isAdmin || isDeptManager;
   const workspaceId = workspaceUser ? String(workspaceUser.id) : null;
@@ -434,8 +437,8 @@ function App() {
   }, []);
 
   const sync = useWorkspaceSync({
-    userId: currentUser ? String(currentUser.id) : null,
-    workspaceId,
+    userId: currentUser && !mustChangePassword ? String(currentUser.id) : null,
+    workspaceId: !mustChangePassword ? workspaceId : null,
     data,
     loadRemote: (next) => {
       rawDispatch({ type: "loadRemote", data: next });
@@ -568,7 +571,9 @@ function App() {
       .then(async (user) => {
         if (!active) return;
         activateUserSession(user);
-        await loadAuxiliaryData(user, () => active);
+        if (!user.mustChangePassword) {
+          await loadAuxiliaryData(user, () => active);
+        }
       })
       .catch((error) => {
         if (active) setAuthStatus(error?.status === 401 ? "anonymous" : "unavailable");
@@ -584,7 +589,7 @@ function App() {
   // Polling notifications while tab is visible
   const currentUserId = currentUser?.id || null;
   useEffect(() => {
-    if (!currentUserId) return undefined;
+    if (!currentUserId || mustChangePassword) return undefined;
     const tick = () => {
       if (!document.hidden) refreshNotifications().catch(() => {});
     };
@@ -594,7 +599,7 @@ function App() {
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", tick);
     };
-  }, [currentUserId, refreshNotifications]);
+  }, [currentUserId, mustChangePassword, refreshNotifications]);
 
   // Responsive listener
   useEffect(() => {
@@ -681,12 +686,15 @@ function App() {
 
   async function handleLogin(username, password) {
     setLoginError("");
+    setForcePwError("");
     setLoginBusy(true);
     try {
       const user = await login(username, password);
       activateUserSession(user);
       setView(preferences.homeView || "today");
-      await loadAuxiliaryData(user);
+      if (!user.mustChangePassword) {
+        await loadAuxiliaryData(user);
+      }
     } catch (error) {
       setLoginError(
         error?.status === 401
@@ -700,9 +708,36 @@ function App() {
     }
   }
 
+  async function handleForcePasswordChange(currentPassword, newPassword) {
+    setForcePwError("");
+    setForcePwBusy(true);
+    try {
+      const updated = await changePassword(currentPassword, newPassword);
+      const nextUser = updated ? { ...updated, mustChangePassword: false } : { ...currentUser, mustChangePassword: false };
+      activateUserSession(nextUser);
+      await loadAuxiliaryData(nextUser);
+      pushToast("密码修改成功，欢迎进入工作台！");
+    } catch (error) {
+      const code = error?.payload?.code;
+      setForcePwError(
+        code === "INVALID_CURRENT_PASSWORD"
+          ? "当前初始密码不正确，请核对后重试"
+          : code === "WEAK_PASSWORD"
+            ? "新密码需至少 8 位，且同时包含大写字母、小写字母和数字"
+            : code === "SAME_PASSWORD"
+              ? "新密码不能与初始密码相同"
+              : error.message || "修改密码失败，请稍后重试"
+      );
+    } finally {
+      setForcePwBusy(false);
+    }
+  }
+
   async function handleLogout() {
-    const synced = await sync.flushNow();
-    if (!synced) pushToast("仍有未同步修改，已保存在本机，下次登录自动补传", "warning");
+    if (!mustChangePassword) {
+      const synced = await sync.flushNow();
+      if (!synced) pushToast("仍有未同步修改，已保存在本机，下次登录自动补传", "warning");
+    }
     try { await logout(); } catch { /* ignore */ }
     if (currentUser) clearUserCaches(String(currentUser.id), { keepDirty: true });
     setCurrentUser(null);
@@ -914,7 +949,7 @@ function App() {
 
   // ---- Global Keyboard Shortcuts ----
   useEffect(() => {
-    if (!currentUser) return undefined;
+    if (!currentUser || mustChangePassword) return undefined;
     function onKeyDown(event) {
       const mod = event.metaKey || event.ctrlKey;
       if (mod && event.key.toLowerCase() === "k") {
@@ -965,7 +1000,7 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentUser, view, todayKey, taskDrawer.open, planDrawer.open, collabDrawer.open, aiModal.open, showNotifications, showCommandPalette, confirmState, handleUndo]);
+  }, [currentUser, mustChangePassword, view, todayKey, taskDrawer.open, planDrawer.open, collabDrawer.open, aiModal.open, showNotifications, showCommandPalette, confirmState, handleUndo]);
 
   // ---- Command Palette Items (Full Search: Active Tasks, Daily Plans, Archived Tasks, Projects, AI) ----
   const commandItems = useMemo(() => {
@@ -1046,8 +1081,13 @@ function App() {
   // ---- Settings Handlers ----
 
   async function handleChangePassword(form) {
-    if (form.newPassword.length < 8) {
-      pushToast("新密码至少 8 位", "warning");
+    const strength = checkStrongPassword(form.newPassword, form.currentPassword);
+    if (!strength.minLength || !strength.hasUpper || !strength.hasLower || !strength.hasDigit) {
+      pushToast("新密码需至少 8 位，且同时包含大写字母、小写字母和数字", "warning");
+      return false;
+    }
+    if (!strength.notSame) {
+      pushToast("新密码不能与当前密码相同", "warning");
       return false;
     }
     if (form.newPassword !== form.confirmPassword) {
@@ -1055,11 +1095,25 @@ function App() {
       return false;
     }
     try {
-      await changePassword(form.currentPassword, form.newPassword);
+      const updated = await changePassword(form.currentPassword, form.newPassword);
+      if (updated) {
+        setCurrentUser(updated);
+        if (workspaceUser?.id === updated.id) setWorkspaceUser(updated);
+      }
       pushToast("密码已修改，其他设备登录已自动退出");
       return true;
     } catch (error) {
-      pushToast(error?.payload?.code === "INVALID_CURRENT_PASSWORD" ? "当前密码不正确" : error.message || "修改失败", "error");
+      const code = error?.payload?.code;
+      pushToast(
+        code === "INVALID_CURRENT_PASSWORD"
+          ? "当前密码不正确"
+          : code === "WEAK_PASSWORD"
+            ? "新密码需至少 8 位，且同时包含大写字母、小写字母和数字"
+            : code === "SAME_PASSWORD"
+              ? "新密码不能与当前密码相同"
+              : error.message || "修改失败",
+        "error"
+      );
       return false;
     }
   }
@@ -1268,6 +1322,17 @@ function App() {
   if (authStatus === "loading") return <LoadingScreen />;
   if (authStatus === "unavailable") return <ServiceUnavailableScreen onRetry={() => window.location.reload()} />;
   if (!currentUser) return <LoginView onSubmit={handleLogin} error={loginError} loading={loginBusy} />;
+  if (mustChangePassword) {
+    return (
+      <ForcePasswordChangeView
+        user={currentUser}
+        loading={forcePwBusy}
+        error={forcePwError}
+        onSubmit={handleForcePasswordChange}
+        onLogout={handleLogout}
+      />
+    );
+  }
 
   const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
   const planDrawerTask = planDrawer.open ? data.tasks.find((t) => t.id === planDrawer.taskId) : null;
@@ -1668,7 +1733,7 @@ function App() {
                       <div className="sidebar-user-role">
                         {currentUser.departmentName
                           ? `${currentUser.departmentName}${isDeptManager ? " · 主管" : ""}`
-                          : (isAdmin ? "管理员" : "团队成员")}
+                          : (isSuperAdmin ? "公司最高权限" : isAdmin ? "管理员" : "团队成员")}
                       </div>
                     </div>
                     <button type="button" className="btn btn-ghost btn-icon btn-sm" title="退出登录" aria-label="退出登录" onClick={handleLogout}>

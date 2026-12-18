@@ -2,7 +2,18 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import { extractJsonFromText, localParseNaturalInput, normalizeAiText } from "../server/ai-service.js";
-import { canAccessTeamOverview, canAccessUserWorkspace, canManageUserAccount, isDepartmentManager } from "../server/auth-repository.js";
+import {
+  canAccessTeamOverview,
+  canAccessUserWorkspace,
+  canManageUserAccount,
+  isDepartmentManager,
+  isRootAdmin,
+  isSuperAdmin,
+  maskUsernameForActor,
+  presentUserForActor,
+  validateStrongPassword
+} from "../server/auth-repository.js";
+import { COMPANY_DEPARTMENTS, COMPANY_USERS } from "../server/seed-company-org.js";
 import { decryptSecret, encryptSecret, maskSecret } from "../server/crypto-utils.js";
 import { signDingTalkUrl, validateDingTalkWebhookUrl } from "../server/dingtalk-service.js";
 import { buildWorkReport, getIsoWeekInfo, getMonthBounds, normalizeData, normalizeTask } from "../src/data.js";
@@ -50,6 +61,136 @@ describe("V2.1 department isolation permission matrix", () => {
       assert.equal(canAccessUserWorkspace(superAdmin, target), true);
       assert.equal(canManageUserAccount(superAdmin, target), true);
     }
+  });
+});
+
+describe("V2.2 strong password, stealth root admin & company org roster", () => {
+  test("validateStrongPassword requires >=8 chars with uppercase, lowercase, and digit", () => {
+    for (const strong of ["Jswc2026", "Abcdef12", "MyPass#99"]) {
+      assert.doesNotThrow(() => validateStrongPassword(strong));
+    }
+    assert.throws(() => validateStrongPassword("Ab1"), (err) => err?.code === "INVALID_PASSWORD");
+    for (const weak of ["chenhong", "abcdefgh", "ABCDEF12", "abcdef12", "12345678", "Abcdefgh"]) {
+      assert.throws(() => validateStrongPassword(weak), (err) => err?.code === "WEAK_PASSWORD");
+    }
+  });
+
+  test("stealth root admin appears as regular department manager to top admins & colleagues", () => {
+    const rootAdmin = {
+      id: 1, username: "admin", displayName: "刘昊", role: "admin", adminLevel: 1,
+      isSuperAdmin: true, departmentId: 51, departmentName: "数智拓展", deptRole: "manager", isActive: true
+    };
+    const chenhong = {
+      id: 2, username: "chenhong", displayName: "陈虹", role: "admin", adminLevel: 1,
+      isSuperAdmin: true, departmentId: null, departmentName: "", deptRole: "member", isActive: true
+    };
+    const lvshufei = {
+      id: 3, username: "lvshufei", displayName: "吕菽菲", role: "admin", adminLevel: 1,
+      isSuperAdmin: true, departmentId: null, departmentName: "", deptRole: "member", isActive: true
+    };
+    const zhangli = {
+      id: 4, username: "zhangli", displayName: "张莉", role: "user",
+      isSuperAdmin: false, departmentId: null, departmentName: "", deptRole: "member", isActive: true
+    };
+    const liuhaiqing = {
+      id: 5, username: "liuhaiqing", displayName: "刘海庆", role: "user",
+      isSuperAdmin: false, departmentId: 50, departmentName: "数智产品部", deptRole: "manager", isActive: true
+    };
+    const miaocencen = {
+      id: 6, username: "miaocencen", displayName: "缪岑岑", role: "user",
+      isSuperAdmin: false, departmentId: 30, departmentName: "会展事业部", deptRole: "manager", isActive: true
+    };
+
+    assert.equal(isSuperAdmin(chenhong), true);
+    assert.equal(isSuperAdmin(lvshufei), true);
+    assert.equal(isSuperAdmin(rootAdmin), true);
+    assert.equal(isRootAdmin(rootAdmin), true);
+    assert.equal(isRootAdmin(chenhong), false);
+    assert.equal(isRootAdmin(lvshufei), false);
+
+    // Non-root actors (including 陈虹 & 吕菽菲) see 刘昊 strictly as ordinary dept manager @liuhao
+    for (const viewer of [chenhong, lvshufei, liuhaiqing, zhangli]) {
+      const shown = presentUserForActor(viewer, rootAdmin);
+      assert.equal(shown.username, "liuhao");
+      assert.equal(shown.displayName, "刘昊");
+      assert.equal(shown.role, "user");
+      assert.equal(shown.isSuperAdmin, false);
+      assert.equal(shown.adminLevel, undefined);
+      assert.equal(shown.departmentName, "数智拓展");
+      assert.equal(shown.deptRole, "manager");
+      assert.equal(maskUsernameForActor(viewer, "admin"), "liuhao");
+    }
+
+    // Root itself retains full identity
+    const selfView = presentUserForActor(rootAdmin, rootAdmin);
+    assert.equal(selfView.username, "admin");
+    assert.equal(selfView.role, "admin");
+    assert.equal(selfView.isSuperAdmin, true);
+    assert.equal(maskUsernameForActor(rootAdmin, "admin"), "admin");
+
+    // Workspace visibility & protection rules
+    assert.equal(canAccessUserWorkspace(chenhong, rootAdmin), true);
+    assert.equal(canAccessUserWorkspace(lvshufei, rootAdmin), true);
+    assert.equal(canAccessUserWorkspace(liuhaiqing, rootAdmin, { allowedDeptIds: new Set([50, 51, 52, 53, 54]) }), true);
+    assert.equal(canAccessUserWorkspace(miaocencen, rootAdmin, { allowedDeptIds: new Set([30]) }), false);
+    assert.equal(canAccessTeamOverview(zhangli), false);
+    assert.equal(canAccessUserWorkspace(zhangli, rootAdmin), false);
+    assert.equal(canAccessUserWorkspace(zhangli, chenhong), false);
+
+    // Root account is protected from deletion/modification by non-root admins
+    assert.equal(canManageUserAccount(chenhong, rootAdmin), false);
+    assert.equal(canManageUserAccount(lvshufei, rootAdmin), false);
+    assert.equal(canManageUserAccount(chenhong, zhangli), true);
+    assert.equal(canManageUserAccount(rootAdmin, chenhong), true);
+  });
+
+  test("company org roster has 12 valid departments and 49 unique users", () => {
+    assert.equal(COMPANY_DEPARTMENTS.length, 12);
+    const seenDepts = new Set();
+    let level1 = 0;
+    let level2 = 0;
+    let level3 = 0;
+    const depthByName = new Map();
+    for (const dept of COMPANY_DEPARTMENTS) {
+      assert.equal(seenDepts.has(dept.name), false, `duplicate dept: ${dept.name}`);
+      if (dept.parent) {
+        assert.equal(seenDepts.has(dept.parent), true, `parent must appear before child: ${dept.parent}`);
+        const d = depthByName.get(dept.parent) + 1;
+        depthByName.set(dept.name, d);
+        if (d === 2) level2 += 1;
+        if (d === 3) level3 += 1;
+      } else {
+        depthByName.set(dept.name, 1);
+        level1 += 1;
+      }
+      seenDepts.add(dept.name);
+    }
+    assert.deepEqual({ level1, level2, level3 }, { level1: 6, level2: 4, level3: 2 });
+
+    assert.equal(COMPANY_USERS.length, 49);
+    const seenUsers = new Set();
+    for (const user of COMPANY_USERS) {
+      assert.match(user.username, /^[a-z0-9._-]{2,40}$/);
+      assert.equal(seenUsers.has(user.username), false, `duplicate username: ${user.username}`);
+      assert.notEqual(user.username, "liuhao", "liuhao is reserved as stealth alias for admin");
+      assert.ok(user.displayName && user.displayName !== user.username, `missing Chinese displayName for ${user.username}`);
+      if (user.department) {
+        assert.equal(seenDepts.has(user.department), true, `unknown dept ${user.department} for ${user.username}`);
+      }
+      seenUsers.add(user.username);
+    }
+
+    const byUsername = new Map(COMPANY_USERS.map((u) => [u.username, u]));
+    assert.equal(byUsername.get("admin")?.displayName, "刘昊");
+    assert.equal(byUsername.get("admin")?.department, "数智拓展");
+    assert.equal(byUsername.get("admin")?.deptRole, "manager");
+    assert.equal(byUsername.get("admin")?.isExistingRoot, true);
+    assert.equal(byUsername.get("chenhong")?.isSuperAdmin, true);
+    assert.equal(byUsername.get("lvshufei")?.isSuperAdmin, true);
+    assert.equal(byUsername.get("zhangli")?.role, "user");
+    assert.equal(byUsername.get("zhangli")?.department, null);
+    assert.equal(byUsername.get("liyong")?.department, "会展事业部");
+    assert.equal(byUsername.get("liyong")?.deptRole, "manager");
   });
 });
 

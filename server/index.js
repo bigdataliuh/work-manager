@@ -155,7 +155,7 @@ function recordLoginFailure(keys) {
   }
 }
 
-async function requireAuth(request, response, next) {
+async function requireSession(request, response, next) {
   try {
     const token = readSessionCookie(request);
     const user = token ? await getUserBySessionToken(token) : null;
@@ -171,6 +171,20 @@ async function requireAuth(request, response, next) {
   } catch (error) {
     next(error);
   }
+}
+
+async function requireAuth(request, response, next) {
+  await requireSession(request, response, (err) => {
+    if (err) { next(err); return; }
+    if (request.user?.mustChangePassword) {
+      response.status(403).json({
+        message: "首次登录请先修改初始密码后再使用系统。",
+        code: "PASSWORD_CHANGE_REQUIRED"
+      });
+      return;
+    }
+    next();
+  });
 }
 
 function requireAdmin(request, response, next) {
@@ -264,6 +278,9 @@ async function normalizeCreateUserBody(actor, body = {}) {
     ...body,
     role: normalizedRole,
     adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined,
+    isSuperAdmin: isSuperAdmin(actor) ? Boolean(body.isSuperAdmin || (normalizedRole === "admin" && Number(body.adminLevel) === 1)) : false,
+    allowShortInitialPassword: true,
+    mustChangePassword: body.mustChangePassword === false ? false : true,
     departmentId,
     deptRole: isSuperAdmin(actor) ? body.deptRole : "member"
   };
@@ -340,7 +357,7 @@ app.post("/api/auth/login", async (request, response, next) => {
   }
 });
 
-app.post("/api/auth/logout", requireAuth, async (request, response, next) => {
+app.post("/api/auth/logout", requireSession, async (request, response, next) => {
   try {
     await deleteSession(request.sessionToken);
     response.clearCookie(SESSION_COOKIE, getClearSessionCookieOptions());
@@ -350,18 +367,19 @@ app.post("/api/auth/logout", requireAuth, async (request, response, next) => {
   }
 });
 
-app.get("/api/auth/me", requireAuth, async (request, response) => {
+app.get("/api/auth/me", requireSession, async (request, response) => {
   sendLogin(response, request.user);
 });
 
-app.post("/api/auth/password", requireAuth, async (request, response, next) => {
+app.post("/api/auth/password", requireSession, async (request, response, next) => {
   try {
     const { currentPassword, newPassword } = request.body || {};
     await changeOwnPassword(request.user.id, currentPassword, newPassword, request.sessionToken);
+    const refreshed = await getUserById(request.user.id);
     console.warn(`[audit] password changed user=${request.user.id}`);
-    response.json({ ok: true });
+    response.json({ ok: true, user: presentUserForActor(refreshed, refreshed) });
   } catch (error) {
-    if (["INVALID_PASSWORD", "INVALID_CURRENT_PASSWORD"].includes(error?.code)) {
+    if (["INVALID_PASSWORD", "WEAK_PASSWORD", "SAME_PASSWORD", "INVALID_CURRENT_PASSWORD"].includes(error?.code)) {
       response.status(400).json({ message: error.message, code: error.code });
       return;
     }
@@ -433,7 +451,7 @@ app.get("/api/state/history", requireAuth, async (request, response, next) => {
   try {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
-    const history = await listStateHistory(userId, request.query.limit);
+    const history = await listStateHistory(userId, request.query.limit, request.user);
     response.json({ history });
   } catch (error) {
     next(error);
@@ -444,7 +462,7 @@ app.get("/api/state/history/:revision", requireAuth, async (request, response, n
   try {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
-    const snapshot = await getStateHistorySnapshot(userId, request.params.revision);
+    const snapshot = await getStateHistorySnapshot(userId, request.params.revision, request.user);
     response.json(snapshot);
   } catch (error) {
     if (["INVALID_REVISION", "HISTORY_NOT_FOUND"].includes(error?.code)) {
@@ -472,9 +490,9 @@ app.post("/api/state/history/:revision/restore", requireAuth, async (request, re
   }
 });
 
-app.get("/api/users", requireAuth, async (_request, response, next) => {
+app.get("/api/users", requireAuth, async (request, response, next) => {
   try {
-    response.json({ users: await listActiveUsers() });
+    response.json({ users: await listActiveUsers(request.user) });
   } catch (error) {
     next(error);
   }
@@ -482,7 +500,7 @@ app.get("/api/users", requireAuth, async (_request, response, next) => {
 
 app.get("/api/notifications", requireAuth, async (request, response, next) => {
   try {
-    response.json(await listNotifications(request.user.id, { limit: request.query.limit }));
+    response.json(await listNotifications(request.user.id, { limit: request.query.limit, actor: request.user }));
   } catch (error) {
     next(error);
   }
@@ -606,13 +624,15 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
         response.status(403).json({ message: "你不是该项目组成员，无权生成项目汇总" });
         return;
       }
-      const project = await getProjectById(projectId);
+      const project = await getProjectById(projectId, request.user);
       if (!project) {
         response.status(404).json({ message: "项目组不存在" });
         return;
       }
       const memberSet = new Set((project.members || []).map((m) => Number(m.userId)));
-      const allUsers = (await listUsers()).filter((u) => u.isActive && memberSet.has(u.id));
+      const allUsers = (await listUsers())
+        .filter((u) => u.isActive && memberSet.has(u.id))
+        .map((u) => presentUserForActor(request.user, u));
       const report = await buildTeamReport({
         users: allUsers,
         scopeLabel: `项目组「${project.name}」`,
@@ -637,7 +657,9 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
       return;
     }
 
-    let visible = (await listVisibleUsers(request.user)).filter((u) => u.isActive);
+    let visible = (await listVisibleUsers(request.user))
+      .filter((u) => u.isActive)
+      .map((u) => presentUserForActor(request.user, u));
     let scopeLabel = isSuperAdmin(request.user) ? "全公司" : (request.user.departmentName || "本部门");
     const deptId = Number(request.query.departmentId || 0);
     if (Number.isInteger(deptId) && deptId > 0) {
@@ -656,6 +678,8 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
       dayKey,
       weekStart,
       weekEnd,
+      monthStart,
+      monthEnd,
       groupBy,
       format,
       includeUpcoming,
@@ -748,7 +772,7 @@ app.patch("/api/projects/:id", requireAuth, async (request, response, next) => {
       response.status(403).json({ message: "仅项目负责人或超管可编辑项目信息" });
       return;
     }
-    const project = await updateProject(request.params.id, request.body || {});
+    const project = await updateProject(request.params.id, request.body || {}, request.user);
     response.json({ project });
   } catch (error) {
     if (["INVALID_PROJECT", "PROJECT_NOT_FOUND"].includes(error?.code)) {
@@ -765,7 +789,7 @@ app.put("/api/projects/:id/members", requireAuth, async (request, response, next
       response.status(403).json({ message: "仅项目负责人或超管可管理项目成员" });
       return;
     }
-    const project = await setProjectMembers(request.params.id, request.body?.members);
+    const project = await setProjectMembers(request.params.id, request.body?.members, request.user);
     response.json({ project });
   } catch (error) {
     if (["INVALID_PROJECT", "PROJECT_NOT_FOUND"].includes(error?.code)) {
@@ -801,7 +825,7 @@ app.get("/api/projects/:id/board", requireAuth, async (request, response, next) 
       response.status(403).json({ message: "你不是该项目组成员，无权查看项目看板" });
       return;
     }
-    const project = await getProjectById(projectId);
+    const project = await getProjectById(projectId, request.user);
     if (!project) {
       response.status(404).json({ message: "项目组不存在" });
       return;
@@ -810,7 +834,7 @@ app.get("/api/projects/:id/board", requireAuth, async (request, response, next) 
     const todayKey = datePattern.test(String(request.query.today || "")) ? String(request.query.today) : "";
     const weekStart = datePattern.test(String(request.query.weekStart || "")) ? String(request.query.weekStart) : "";
     const weekEnd = datePattern.test(String(request.query.weekEnd || "")) ? String(request.query.weekEnd) : "";
-    const board = await getProjectBoard(project, { todayKey, weekStart, weekEnd });
+    const board = await getProjectBoard(project, { todayKey, weekStart, weekEnd, actor: request.user });
     response.json(board);
   } catch (error) {
     next(error);
@@ -838,7 +862,7 @@ app.get("/api/collab/item", requireAuth, async (request, response, next) => {
 app.get("/api/tasks/:workspaceUserId/:taskId/comments", requireAuth, async (request, response, next) => {
   try {
     await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
-    const comments = await listTaskComments(Number(request.params.workspaceUserId), request.params.taskId);
+    const comments = await listTaskComments(Number(request.params.workspaceUserId), request.params.taskId, request.user);
     response.json({ comments });
   } catch (error) {
     if (error?.code === "INVALID_TARGET") { response.status(400).json({ message: error.message }); return; }
@@ -1009,7 +1033,7 @@ app.post("/api/ai/parse-input", requireAuth, async (request, response, next) => 
   try {
     const [projects, mentionUsers] = await Promise.all([
       listVisibleProjects(request.user),
-      listActiveUsers()
+      listActiveUsers(request.user)
     ]);
     const result = await aiParseNaturalInput(request.user, {
       text: request.body?.text,
@@ -1037,7 +1061,7 @@ app.post("/api/ai/extract-meeting", requireAuth, async (request, response, next)
   try {
     const [projects, mentionUsers] = await Promise.all([
       listVisibleProjects(request.user),
-      listActiveUsers()
+      listActiveUsers(request.user)
     ]);
     const result = await aiExtractMeetingNotes(request.user, {
       text: request.body?.text,

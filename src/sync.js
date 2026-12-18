@@ -61,10 +61,11 @@ export async function getCurrentUser() {
 }
 
 export async function changePassword(currentPassword, newPassword) {
-  await request("/auth/password", {
+  const json = await request("/auth/password", {
     method: "POST",
     body: JSON.stringify({ currentPassword, newPassword })
   });
+  return json?.user || null;
 }
 
 export async function listAdminUsers() {

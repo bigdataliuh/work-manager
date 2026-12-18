@@ -1,6 +1,7 @@
 import {
   canAccessUserWorkspace,
   getUserById,
+  maskUsernameForActor,
   resolveAllowedDepartmentIds
 } from "./auth-repository.js";
 import { getDbPool } from "./db.js";
@@ -8,7 +9,7 @@ import { createCommentNotifications, hasNotificationForTask } from "./notificati
 import { canViewProject } from "./org-repository.js";
 import { getStateRecord } from "./state-repository.js";
 
-function normalizeComment(row) {
+function normalizeComment(row, actor = null) {
   if (!row) return null;
   return {
     id: Number(row.id),
@@ -17,7 +18,7 @@ function normalizeComment(row) {
     content: row.content,
     author: {
       id: Number(row.author_user_id),
-      username: row.author_username || "",
+      username: maskUsernameForActor(actor, row.author_username || ""),
       displayName: row.author_display_name || "",
       departmentName: row.author_department_name || ""
     },
@@ -85,7 +86,7 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
     canEditWorkspace,
     workspaceUser: {
       id: targetUser.id,
-      username: targetUser.username,
+      username: maskUsernameForActor(actor, targetUser.username),
       displayName: targetUser.displayName,
       departmentId: targetUser.departmentId,
       departmentName: targetUser.departmentName
@@ -93,7 +94,7 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
   };
 }
 
-export async function listTaskComments(workspaceUserId, taskId) {
+export async function listTaskComments(workspaceUserId, taskId, actor = null) {
   const pool = getDbPool();
   const [rows] = await pool.query(
     `SELECT c.*,
@@ -109,12 +110,12 @@ export async function listTaskComments(workspaceUserId, taskId) {
       LIMIT 200`,
     [workspaceUserId, String(taskId)]
   );
-  return rows.map(normalizeComment);
+  return rows.map((row) => normalizeComment(row, actor));
 }
 
 export async function getCollabTaskDetail(actor, { workspaceUserId, taskId, day = null }) {
   const access = await verifyCollabTaskAccess(actor, workspaceUserId, taskId);
-  const comments = await listTaskComments(access.workspaceUser.id, taskId);
+  const comments = await listTaskComments(access.workspaceUser.id, taskId, actor);
   return {
     ...access,
     day: day || null,
@@ -171,7 +172,7 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
   );
 
   return {
-    comment: normalizeComment(rows[0]),
+    comment: normalizeComment(rows[0], actor),
     task: access.task,
     workspaceUser: access.workspaceUser,
     createdMentions
@@ -180,7 +181,7 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
 
 // Aggregates ONLY tasks tagged with projectId across all members of that project.
 // Strictly isolates non-project tasks so cross-department teammates never see private/other-project work.
-export async function getProjectBoard(project, { todayKey = "", weekStart = "", weekEnd = "" } = {}) {
+export async function getProjectBoard(project, { todayKey = "", weekStart = "", weekEnd = "", actor = null } = {}) {
   const memberIds = [...new Set([
     ...(project.members || []).map((m) => Number(m.userId)),
     Number(project.ownerUserId)
@@ -225,7 +226,7 @@ export async function getProjectBoard(project, { todayKey = "", weekStart = "", 
     }
     const owner = {
       id: Number(row.user_id),
-      username: row.username,
+      username: maskUsernameForActor(actor, row.username),
       displayName: row.display_name,
       departmentId: row.department_id ? Number(row.department_id) : null,
       departmentName: row.department_name || ""

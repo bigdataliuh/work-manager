@@ -1,4 +1,4 @@
-import { getFirstAdminUser } from "./auth-repository.js";
+import { getFirstAdminUser, maskUsernameForActor } from "./auth-repository.js";
 import { getDbPool } from "./db.js";
 import { createMentionNotifications } from "./notification-repository.js";
 
@@ -528,7 +528,7 @@ export async function buildTeamReport({
 
 // ---- Cloud Version History ("时光机") ----
 
-export async function listStateHistory(userId, limit = 50) {
+export async function listStateHistory(userId, limit = 50, actor = null) {
   const pool = getDbPool();
   const safeLimit = Math.max(1, Math.min(Number(limit) || 50, 50));
   const [rows] = await pool.query(
@@ -567,14 +567,14 @@ export async function listStateHistory(userId, limit = 50) {
       archivedCount,
       planCount,
       actorUser: row.actor_user_id
-        ? { id: Number(row.actor_user_id), username: row.actor_username || "", displayName: row.actor_display_name || "" }
+        ? { id: Number(row.actor_user_id), username: maskUsernameForActor(actor, row.actor_username || ""), displayName: row.actor_display_name || "" }
         : null,
       createdAt: row.created_at ? new Date(row.created_at).toISOString() : null
     };
   });
 }
 
-export async function getStateHistorySnapshot(userId, revision) {
+export async function getStateHistorySnapshot(userId, revision, actor = null) {
   const rev = Number(revision);
   if (!Number.isInteger(rev) || rev <= 0) {
     throw Object.assign(new Error("无效的历史版本号"), { code: "INVALID_REVISION" });
@@ -597,7 +597,7 @@ export async function getStateHistorySnapshot(userId, revision) {
   return {
     revision: Number(row.revision),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
-    actorDisplayName: row.actor_display_name || row.actor_username || "",
+    actorDisplayName: row.actor_display_name || maskUsernameForActor(actor, row.actor_username || ""),
     state: parseStoredState(row.data_json, userId)
   };
 }

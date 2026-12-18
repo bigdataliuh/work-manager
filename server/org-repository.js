@@ -1,5 +1,5 @@
 import { getDbPool } from "./db.js";
-import { isSuperAdmin } from "./auth-repository.js";
+import { isSuperAdmin, maskUsernameForActor } from "./auth-repository.js";
 
 const PROJECT_COLORS = ["#2563EB", "#0F766E", "#7C3AED", "#D97706", "#DC2626", "#0284C7", "#059669", "#DB2777"];
 
@@ -225,7 +225,7 @@ export async function deleteDepartment(departmentId) {
 
 // ---- Projects (Cross-department matrix isolation) ----
 
-async function loadProjectMembersMap(projectIds) {
+async function loadProjectMembersMap(projectIds, actor = null) {
   const map = new Map();
   if (!projectIds.length) return map;
   const pool = getDbPool();
@@ -245,7 +245,7 @@ async function loadProjectMembersMap(projectIds) {
     if (!map.has(pid)) map.set(pid, []);
     map.get(pid).push({
       userId: Number(row.user_id),
-      username: row.username,
+      username: maskUsernameForActor(actor, row.username),
       displayName: row.display_name,
       departmentId: row.department_id ? Number(row.department_id) : null,
       departmentName: row.department_name || "",
@@ -278,17 +278,17 @@ export async function listVisibleProjects(actor) {
     );
   }
   if (!rows.length) return [];
-  const membersMap = await loadProjectMembersMap(rows.map((r) => Number(r.id)));
+  const membersMap = await loadProjectMembersMap(rows.map((r) => Number(r.id)), actor);
   return rows.map((row) => normalizeProject(row, membersMap.get(Number(row.id)) || []));
 }
 
-export async function getProjectById(projectId) {
+export async function getProjectById(projectId, actor = null) {
   const id = Number(projectId);
   if (!Number.isInteger(id) || id <= 0) return null;
   const pool = getDbPool();
   const [rows] = await pool.query("SELECT * FROM projects WHERE id = ? LIMIT 1", [id]);
   if (!rows.length) return null;
-  const membersMap = await loadProjectMembersMap([id]);
+  const membersMap = await loadProjectMembersMap([id], actor);
   return normalizeProject(rows[0], membersMap.get(id) || []);
 }
 
@@ -348,7 +348,7 @@ export async function createProject(actor, { name, code = "", description = "", 
       );
     }
     await connection.commit();
-    return getProjectById(projectId);
+    return getProjectById(projectId, actor);
   } catch (error) {
     await connection.rollback();
     throw error;
@@ -357,8 +357,8 @@ export async function createProject(actor, { name, code = "", description = "", 
   }
 }
 
-export async function updateProject(projectId, { name, code, description, color, status } = {}) {
-  const current = await getProjectById(projectId);
+export async function updateProject(projectId, { name, code, description, color, status } = {}, actor = null) {
+  const current = await getProjectById(projectId, actor);
   if (!current) {
     throw Object.assign(new Error("项目组不存在"), { code: "PROJECT_NOT_FOUND" });
   }
@@ -375,11 +375,11 @@ export async function updateProject(projectId, { name, code, description, color,
     "UPDATE projects SET name = ?, code = ?, description = ?, color = ?, status = ? WHERE id = ?",
     [nextName, nextCode, nextDesc, nextColor, nextStatus, current.id]
   );
-  return getProjectById(current.id);
+  return getProjectById(current.id, actor);
 }
 
-export async function setProjectMembers(projectId, members = []) {
-  const current = await getProjectById(projectId);
+export async function setProjectMembers(projectId, members = [], actor = null) {
+  const current = await getProjectById(projectId, actor);
   if (!current) {
     throw Object.assign(new Error("项目组不存在"), { code: "PROJECT_NOT_FOUND" });
   }
@@ -412,7 +412,7 @@ export async function setProjectMembers(projectId, members = []) {
       [rows]
     );
     await connection.commit();
-    return getProjectById(current.id);
+    return getProjectById(current.id, actor);
   } catch (error) {
     await connection.rollback();
     throw error;
