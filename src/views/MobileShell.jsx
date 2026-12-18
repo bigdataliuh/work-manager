@@ -155,11 +155,16 @@ export function MobileShell({
               {workspaceUser?.displayName || currentUser.displayName || currentUser.username}
             </div>
           </div>
-          <span
-            className={`sync-dot ${syncDotCls}`}
+          <button
+            type="button"
+            className={`mobile-sync-btn ${sync.status === "error" || sync.status === "conflict" ? "is-error" : ""}`}
+            aria-label={sync.status === "error" ? "同步失败，点击重试" : `同步状态：${sync.status}`}
             title={sync.errorMessage || sync.status}
             onClick={sync.status === "error" ? sync.retry : undefined}
-          />
+          >
+            <span className={`sync-dot ${syncDotCls}`} />
+            {sync.status === "error" ? <span>重试</span> : null}
+          </button>
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
