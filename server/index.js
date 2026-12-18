@@ -590,7 +590,7 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
     const scope = String(request.query.scope || "department");
     const mode = ["daily", "weekly", "monthly"].includes(request.query.mode) ? request.query.mode : "weekly";
     const groupBy = request.query.groupBy === "category" ? "category" : "member";
-    const format = ["chat", "markdown", "compact"].includes(request.query.format) ? request.query.format : "chat";
+    const format = ["chat", "formal", "compact", "markdown"].includes(request.query.format) ? request.query.format : "chat";
     const includeUpcoming = request.query.includeUpcoming !== "false";
     const includeRisks = request.query.includeRisks !== "false";
     const datePattern = /^\d{4}-\d{2}-\d{2}$/;

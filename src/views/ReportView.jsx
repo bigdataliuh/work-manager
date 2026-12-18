@@ -353,8 +353,8 @@ export function ReportView({
                 <span className="field-label">输出风格</span>
                 <div className="segmented full">
                   {[
-                    { key: "chat", label: "群聊版" },
-                    { key: "markdown", label: "Markdown" },
+                    { key: "chat", label: "标准版" },
+                    { key: "formal", label: "正式汇报" },
                     { key: "compact", label: "精简版" }
                   ].map((item) => (
                     <button key={item.key} type="button" className={`segmented-item ${format === item.key ? "active" : ""}`} onClick={() => setFormat(item.key)}>

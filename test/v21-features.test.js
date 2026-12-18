@@ -193,5 +193,12 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
     assert.equal(monthly.stats.doneCount, 1);
     assert.equal(monthly.stats.inProgressCount, 1);
     assert.equal(monthly.stats.nextPlanCount, 1);
+
+    const formal = buildWorkReport(sample, { mode: "monthly", monthStart: "2026-07-01", monthEnd: "2026-07-31", format: "formal", authorName: "刘总" });
+    assert.match(formal.text, /一、本月已完成（共 1 项）/);
+    assert.match(formal.text, /二、本月推进中与待跟进（共 1 项）/);
+    assert.match(formal.text, /三、下月计划/);
+    assert.equal(formal.text.includes("###"), false);
+    assert.equal(formal.text.includes("**"), false);
   });
 });

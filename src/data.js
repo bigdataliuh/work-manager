@@ -715,15 +715,24 @@ export function buildWorkReport(data, {
     return [...map.entries()];
   };
 
+  const CN_NUM = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+  const formal = format === "formal";
   const md = format === "markdown";
   const compact = format === "compact";
   const lines = [];
+  let sectionIdx = 0;
 
   lines.push(md ? `# ${headerTitle}` : headerTitle);
   lines.push("");
 
   const renderSection = (title, list, emptyText) => {
-    lines.push(md ? `## ${title}` : `【${title}】`);
+    const num = CN_NUM[sectionIdx] || String(sectionIdx + 1);
+    sectionIdx += 1;
+    if (formal) {
+      lines.push(`${num}、${title}${list.length ? `（共 ${list.length} 项）` : ""}`);
+    } else {
+      lines.push(md ? `## ${title}` : `【${title}】`);
+    }
     if (!list.length) {
       lines.push(md ? `- ${emptyText}` : `  ${emptyText}`);
       lines.push("");
@@ -733,6 +742,21 @@ export function buildWorkReport(data, {
       list.forEach((entry, index) => {
         const suffix = entry.waiting ? " [待跟进]" : "";
         lines.push(`${index + 1}. [${entry.task}] ${entry.text}${suffix}`);
+      });
+    } else if (formal) {
+      groupByTask(list).forEach(([taskName, entries], taskIndex) => {
+        if (entries.length === 1) {
+          const entry = entries[0];
+          const suffix = entry.waiting ? "（待跟进）" : "";
+          lines.push(`  ${taskIndex + 1}. ${taskName}：${entry.text}${suffix}`);
+        } else {
+          lines.push(`  ${taskIndex + 1}. ${taskName}`);
+          entries.forEach((entry, subIdx) => {
+            const suffix = entry.waiting ? "（待跟进）" : "";
+            const dayTag = (isWeekly || isMonthly) ? `（${formatDateInput(entry.day)}）` : "";
+            lines.push(`     (${subIdx + 1}) ${entry.text}${dayTag}${suffix}`);
+          });
+        }
       });
     } else {
       groupByTask(list).forEach(([taskName, entries], taskIndex) => {
@@ -760,9 +784,10 @@ export function buildWorkReport(data, {
     renderSection(isMonthly ? "下月计划" : isWeekly ? "下周计划" : "明日计划", nextPlanItems, "暂未安排");
   }
   if (includeRisks && risks.length) {
-    lines.push(md ? "## 风险与临期提醒" : "【风险与临期提醒】");
+    const num = CN_NUM[sectionIdx] || String(sectionIdx + 1);
+    lines.push(formal ? `${num}、风险与需协调事项` : md ? "## 风险与临期提醒" : "【风险与临期提醒】");
     risks.forEach((risk, index) => {
-      lines.push(md ? `- ${risk}` : `${index + 1}. ${risk}`);
+      lines.push(formal ? `  ${index + 1}. ${risk}` : md ? `- ${risk}` : `${index + 1}. ${risk}`);
     });
     lines.push("");
   }

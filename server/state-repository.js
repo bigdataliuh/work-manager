@@ -435,6 +435,8 @@ export async function buildTeamReport({
     }
   }
 
+  const CN_NUM = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
+  const formal = format === "formal";
   const md = format === "markdown";
   const compact = format === "compact";
   let title;
@@ -448,11 +450,18 @@ export async function buildTeamReport({
     title = `${scopeLabel}工作日报汇总（${rangeStart}）`;
   }
   const lines = [md ? `# ${title}` : title, ""];
+  let sectionIdx = 0;
 
   const groupKeyOf = (entry) => (groupBy === "category" ? entry.category : `${entry.member}${entry.deptSuffix}`);
 
   const renderSection = (sectionTitle, list, emptyText) => {
-    lines.push(md ? `## ${sectionTitle}` : `【${sectionTitle}】`);
+    const num = CN_NUM[sectionIdx] || String(sectionIdx + 1);
+    sectionIdx += 1;
+    if (formal) {
+      lines.push(`${num}、${sectionTitle}${list.length ? `（共 ${list.length} 项）` : ""}`);
+    } else {
+      lines.push(md ? `## ${sectionTitle}` : `【${sectionTitle}】`);
+    }
     if (!list.length) {
       lines.push(md ? `- ${emptyText}` : `  ${emptyText}`);
       lines.push("");
@@ -473,11 +482,15 @@ export async function buildTeamReport({
       let gIdx = 0;
       for (const [key, items] of grouped.entries()) {
         gIdx += 1;
-        lines.push(md ? `### ${key}` : `${gIdx}. ${key}`);
-        items.forEach((entry) => {
+        lines.push(formal ? `  ${gIdx}. ${key}` : md ? `### ${key}` : `${gIdx}. ${key}`);
+        items.forEach((entry, subIdx) => {
           const who = groupBy === "category" ? `[${entry.member}] ` : "";
           const suffix = entry.waiting ? "（待跟进）" : "";
-          lines.push(md ? `- ${who}**${entry.task}**：${entry.text}${suffix}` : `   · ${who}${entry.task}：${entry.text}${suffix}`);
+          if (formal) {
+            lines.push(`     (${subIdx + 1}) ${who}${entry.task}：${entry.text}${suffix}`);
+          } else {
+            lines.push(md ? `- ${who}**${entry.task}**：${entry.text}${suffix}` : `   · ${who}${entry.task}：${entry.text}${suffix}`);
+          }
         });
       }
     }
@@ -490,9 +503,10 @@ export async function buildTeamReport({
     renderSection(isMonthly ? "下月重点计划" : isWeekly ? "下周重点计划" : "明日计划", nextEntries, "暂未排期");
   }
   if (includeRisks && (blockerEntries.length || riskEntries.length)) {
-    lines.push(md ? "## 阻塞与临期风险" : "【阻塞与临期风险】");
+    const num = CN_NUM[sectionIdx] || String(sectionIdx + 1);
+    lines.push(formal ? `${num}、阻塞与需协调风险` : md ? "## 阻塞与临期风险" : "【阻塞与临期风险】");
     [...blockerEntries, ...riskEntries].forEach((risk, idx) => {
-      lines.push(md ? `- ${risk}` : `${idx + 1}. ${risk}`);
+      lines.push(formal ? `  ${idx + 1}. ${risk}` : md ? `- ${risk}` : `${idx + 1}. ${risk}`);
     });
     lines.push("");
   }

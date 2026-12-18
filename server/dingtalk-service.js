@@ -249,7 +249,9 @@ export async function sendDingTalkMarkdown(webhookRow, { title, text }) {
   const secret = decryptSecret(webhookRow.secret_enc);
   const keyword = String(webhookRow.keyword || "").trim();
   const safeTitle = keyword && !String(title || "").includes(keyword) ? `[${keyword}] ${title}` : String(title || "工作台通知");
-  const safeText = keyword && !String(text || "").includes(keyword) ? `> ${keyword}\n\n${text}` : String(text || "");
+  const baseText = keyword && !String(text || "").includes(keyword) ? `> ${keyword}\n\n${text}` : String(text || "");
+  // DingTalk Markdown collapses single '\n' unless terminated with two trailing spaces.
+  const safeText = baseText.replace(/\r\n/g, "\n").replace(/(?<! {2})\n/g, "  \n");
 
   const targetUrl = signDingTalkUrl(webhookRow.webhook_url, secret);
   const response = await fetch(targetUrl, {

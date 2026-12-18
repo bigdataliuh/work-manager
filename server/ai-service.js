@@ -683,16 +683,17 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
     throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
   }
 
-  const useMarkdown = format === "markdown" || style === "dingtalk";
   const styleDesc = {
-    executive: "向管理层/老板汇报：结论先行、突出核心交付成果、数据化呈现、风险与需要协调的事项清晰置顶，语言精炼专业。",
+    executive: "向管理层/老板汇报：结论先行、突出核心交付成果与量化结果、风险与需要协调的事项清晰置顶，语言精炼专业。",
     team: "团队内部同步：结构清晰、分模块列出已完成/推进中/下阶段计划与配合节点，方便跨部门对齐。",
-    dingtalk: "钉钉群聊 Markdown 卡片版：使用简洁的 ### 标题和短列表，手机端阅读友好，不啰嗦。"
+    dingtalk: "钉钉/微信群快报：言简意赅、每条控制在 1~2 行内，手机端一眼扫完重点，不啰嗦。"
   }[style] || "结构清晰、语言精炼专业。";
 
-  const formatRule = useMarkdown
-    ? "排版要求：使用干净的 Markdown 语法（### 标题、- 列表、**关键词**），段落之间空一行。"
-    : "排版要求：使用适合直接发微信/钉钉群聊的纯中文清爽排版（使用【模块名】、1. 2. 编号与 · 子项），严禁出现 ###、##、** 等任何 Markdown 源码符号！";
+  const formatRule = format === "formal"
+    ? "排版要求：使用正式中文汇报结构（一、核心成果 / 二、推进中事项 / 三、下阶段计划 / 四、风险与需协调，子项用 1. 2. 编号），严禁出现 ###、##、** 等任何 Markdown 源码符号！"
+    : format === "compact"
+      ? "排版要求：使用精简清单体（用【模块名】+ 1. 2. 一行一条），严禁出现 ###、##、** 等任何 Markdown 源码符号！"
+      : "排版要求：使用适合直接发钉钉/微信群聊的纯中文清爽排版（使用【模块名】、1. 2. 编号与 · 子项），严禁出现 ###、##、** 等任何 Markdown 源码符号！";
 
   const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
   const systemPrompt = `你是资深企业运营与汇报顾问（对标滴答清单 AI 复盘与飞书汇报）。
@@ -703,7 +704,7 @@ JSON 格式要求：
 1. 严格输出合法 JSON 对象，字符串内的换行使用单个标准 JSON 换行转义，绝对不要双重转义成 "\\\\n"。
 2. JSON 结构如下：
 {
-  "polishedText": "完整可直接复制或发群聊的汇报文本",
+  "polishedText": "完整可直接复制或发群聊的纯中文汇报文本（不含任何 Markdown 符号）",
   "highlights": ["核心亮点1", "核心亮点2"],
   "risks": ["值得关注的风险或卡点（无则空数组）"],
   "nextSuggestions": ["下阶段推进优先级建议1", "建议2"]
@@ -722,7 +723,7 @@ JSON 格式要求：
 
   return {
     model: result.model,
-    polishedText: normalizeAiText(parsed.polishedText, { stripMarkdown: !useMarkdown }),
+    polishedText: normalizeAiText(parsed.polishedText, { stripMarkdown: true }),
     highlights: Array.isArray(parsed.highlights) ? parsed.highlights.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : [],
     risks: Array.isArray(parsed.risks) ? parsed.risks.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : [],
     nextSuggestions: Array.isArray(parsed.nextSuggestions) ? parsed.nextSuggestions.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : []
