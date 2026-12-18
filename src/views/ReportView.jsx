@@ -138,6 +138,7 @@ export function ReportView({
         rawReport: draft,
         mode,
         style: aiStyle,
+        format,
         scopeLabel
       });
       setDraft(res.polishedText);

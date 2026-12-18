@@ -211,6 +211,30 @@ export async function getUserAiStatus(userId) {
   };
 }
 
+export function normalizeAiText(raw, { stripMarkdown = false } = {}) {
+  let text = String(raw ?? "")
+    .replace(/\r\n/g, "\n")
+    // LLMs in JSON mode (notably Qwen) sometimes double-escape newlines as "\\n" or "\\\\n"
+    .replace(/\\+r\\+n/g, "\n")
+    .replace(/\\+n/g, "\n")
+    .replace(/\\+t/g, "  ");
+
+  if (stripMarkdown) {
+    text = text
+      .replace(/^#{1,6}\s+/gm, "")
+      .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+      .replace(/__([^_\n]+)__/g, "$1")
+      .replace(/^[-*]\s+/gm, "· ");
+  }
+
+  return text
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export function extractJsonFromText(rawText) {
   const text = String(rawText || "").trim();
   if (!text) return null;
@@ -503,16 +527,16 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
     deadlineText: String(t?.deadlineText || "").trim().slice(0, 60),
     responsible: String(t?.responsible || "我").trim().slice(0, 40),
     participants: String(t?.participants || "").trim().slice(0, 200),
-    description: String(t?.description || "").trim().slice(0, 1000),
-    checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => String(s || "").trim()).filter(Boolean).slice(0, 10) : [],
+    description: normalizeAiText(t?.description || "").slice(0, 1000),
+    checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => normalizeAiText(s || "")).filter(Boolean).slice(0, 10) : [],
     dailyPlans: Array.isArray(t?.dailyPlans)
       ? t.dailyPlans
           .filter((p) => p && (p.title || p.content))
           .slice(0, 10)
           .map((p) => ({
             day: /^\d{4}-\d{2}-\d{2}$/.test(String(p.day || "")) ? String(p.day) : todayKey,
-            title: String(p.title || p.content || "").trim().slice(0, 100),
-            content: String(p.content || "").trim().slice(0, 300)
+            title: normalizeAiText(p.title || p.content || "").slice(0, 100),
+            content: normalizeAiText(p.content || "").slice(0, 300)
           }))
       : []
   })).filter((t) => t.name);
@@ -520,7 +544,7 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
   return {
     engine: "ai",
     model: result.model,
-    summary: String(parsed.summary || `AI 已解析出 ${safeTasks.length} 项任务`),
+    summary: normalizeAiText(parsed.summary || `AI 已解析出 ${safeTasks.length} 项任务`),
     tasks: safeTasks
   };
 }
@@ -645,32 +669,40 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
 
   return {
     model: result.model,
-    summary: String(parsed.summary || "").trim(),
-    decisions: Array.isArray(parsed.decisions) ? parsed.decisions.map((d) => String(d || "").trim()).filter(Boolean).slice(0, 10) : [],
+    summary: normalizeAiText(parsed.summary || ""),
+    decisions: Array.isArray(parsed.decisions) ? parsed.decisions.map((d) => normalizeAiText(d || "")).filter(Boolean).slice(0, 10) : [],
     actionItems
   };
 }
 
 // ---- 4. AI Smart Daily/Weekly Report Polish & Review ----
 
-export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", scopeLabel = "个人" }) {
+export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scopeLabel = "个人" }) {
   const cleanRaw = String(rawReport || "").trim();
   if (!cleanRaw || cleanRaw.length > 16000) {
     throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
   }
 
+  const useMarkdown = format === "markdown" || style === "dingtalk";
   const styleDesc = {
     executive: "向管理层/老板汇报：结论先行、突出核心交付成果、数据化呈现、风险与需要协调的事项清晰置顶，语言精炼专业。",
     team: "团队内部同步：结构清晰、分模块列出已完成/推进中/下阶段计划与配合节点，方便跨部门对齐。",
-    dingtalk: "钉钉群聊直发版：使用简洁 Markdown 标题和短列表，手机端阅读友好，不啰嗦。"
+    dingtalk: "钉钉群聊 Markdown 卡片版：使用简洁的 ### 标题和短列表，手机端阅读友好，不啰嗦。"
   }[style] || "结构清晰、语言精炼专业。";
+
+  const formatRule = useMarkdown
+    ? "排版要求：使用干净的 Markdown 语法（### 标题、- 列表、**关键词**），段落之间空一行。"
+    : "排版要求：使用适合直接发微信/钉钉群聊的纯中文清爽排版（使用【模块名】、1. 2. 编号与 · 子项），严禁出现 ###、##、** 等任何 Markdown 源码符号！";
 
   const systemPrompt = `你是资深企业运营与汇报顾问（对标滴答清单 AI 复盘与飞书汇报）。
 请基于用户提供的原始${scopeLabel}${mode === "weekly" ? "周报" : "日报"}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并给出复盘洞察与下阶段优先建议。
 风格要求：${styleDesc}
-严格输出 JSON：
+${formatRule}
+JSON 格式要求：
+1. 严格输出合法 JSON 对象，字符串内的换行使用单个标准 JSON 换行转义，绝对不要双重转义成 "\\\\n"。
+2. JSON 结构如下：
 {
-  "polishedText": "完整可直接复制或发钉钉群的汇报文本",
+  "polishedText": "完整可直接复制或发群聊的汇报文本",
   "highlights": ["核心亮点1", "核心亮点2"],
   "risks": ["值得关注的风险或卡点（无则空数组）"],
   "nextSuggestions": ["下阶段推进优先级建议1", "建议2"]
@@ -689,10 +721,10 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
 
   return {
     model: result.model,
-    polishedText: String(parsed.polishedText).trim(),
-    highlights: Array.isArray(parsed.highlights) ? parsed.highlights.map(String).slice(0, 5) : [],
-    risks: Array.isArray(parsed.risks) ? parsed.risks.map(String).slice(0, 5) : [],
-    nextSuggestions: Array.isArray(parsed.nextSuggestions) ? parsed.nextSuggestions.map(String).slice(0, 5) : []
+    polishedText: normalizeAiText(parsed.polishedText, { stripMarkdown: !useMarkdown }),
+    highlights: Array.isArray(parsed.highlights) ? parsed.highlights.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : [],
+    risks: Array.isArray(parsed.risks) ? parsed.risks.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : [],
+    nextSuggestions: Array.isArray(parsed.nextSuggestions) ? parsed.nextSuggestions.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : []
   };
 }
 

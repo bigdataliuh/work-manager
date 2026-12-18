@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { extractJsonFromText, localParseNaturalInput } from "../server/ai-service.js";
+import { extractJsonFromText, localParseNaturalInput, normalizeAiText } from "../server/ai-service.js";
 import { canAccessTeamOverview, canAccessUserWorkspace, canManageUserAccount, isDepartmentManager } from "../server/auth-repository.js";
 import { decryptSecret, encryptSecret, maskSecret } from "../server/crypto-utils.js";
 import { signDingTalkUrl, validateDingTalkWebhookUrl } from "../server/dingtalk-service.js";
@@ -92,6 +92,22 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
     assert.deepEqual(extractJsonFromText('{"ok":true}'), { ok: true });
     assert.deepEqual(extractJsonFromText('```json\n{"tasks":[{"name":"A"}]}\n```'), { tasks: [{ name: "A" }] });
     assert.deepEqual(extractJsonFromText('好的，以下是结果：\n{"a":1}\n完毕'), { a: 1 });
+  });
+
+  test("normalizeAiText unescapes double-escaped newlines and optionally strips Markdown for chat mode", () => {
+    const qwenBug = "### 工作周报（2026-07-06） \\\\n\\\\n**【本周核心成果】** \\n1. **机器人任务**：顺利完成。\\n- 补充项";
+    const plain = normalizeAiText(qwenBug, { stripMarkdown: true });
+    assert.equal(plain.includes("\\n"), false);
+    assert.equal(plain.includes("###"), false);
+    assert.equal(plain.includes("**"), false);
+    assert.equal(
+      plain,
+      "工作周报（2026-07-06）\n\n【本周核心成果】\n1. 机器人任务：顺利完成。\n· 补充项"
+    );
+
+    const md = normalizeAiText(qwenBug, { stripMarkdown: false });
+    assert.equal(md.includes("\\n"), false);
+    assert.ok(md.startsWith("### 工作周报（2026-07-06）\n\n**【本周核心成果】**\n1. **机器人任务**：顺利完成。"));
   });
 
   test("localParseNaturalInput resolves Chinese relative dates, priority, project, and @mentions", () => {
