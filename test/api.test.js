@@ -22,7 +22,11 @@ function cookieJar() {
     async call(path, { method = "GET", body } = {}) {
       const response = await fetch(`${BASE}${path}`, {
         method,
-        headers: { "Content-Type": "application/json", ...(cookie ? { Cookie: cookie } : {}) },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Requested-With": "fetch",
+          ...(cookie ? { Cookie: cookie } : {})
+        },
         body: body === undefined ? undefined : JSON.stringify(body)
       });
       const setCookie = response.headers.get("set-cookie");
@@ -61,6 +65,7 @@ describe("api", { skip: !enabled && "TEST_DB_HOST not set" }, () => {
       password: process.env.TEST_DB_PASSWORD || ""
     });
     const dbName = process.env.TEST_DB_NAME || "wm_test";
+    assert.match(dbName, /test/i, `Refusing to DROP non-test database: ${dbName}`);
     await admin.query(`DROP DATABASE IF EXISTS \`${dbName}\``);
     await admin.query(`CREATE DATABASE \`${dbName}\` CHARACTER SET utf8mb4`);
     await admin.end();

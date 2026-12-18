@@ -12,7 +12,7 @@ module.exports = {
       exp_backoff_restart_delay: 200,
       min_uptime: "10s",
       max_restarts: 50,
-      kill_timeout: 5000,
+      kill_timeout: 10000,
       time: true,
       env: {
         NODE_ENV: "production"

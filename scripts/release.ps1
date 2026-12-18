@@ -53,6 +53,12 @@ try {
   New-Item -ItemType Directory -Force -Path $nginxDir | Out-Null
   Copy-Item (Join-Path $src "deploy\nginx\work-manager.conf") $nginxDir
 
+  $pm2Dir = Join-Path $stage "deploy\pm2"
+  New-Item -ItemType Directory -Force -Path $pm2Dir | Out-Null
+  if (Test-Path (Join-Path $src "deploy\pm2\ecosystem.config.cjs")) {
+    Copy-Item (Join-Path $src "deploy\pm2\ecosystem.config.cjs") $pm2Dir
+  }
+
   [IO.File]::WriteAllText((Join-Path $stage "VERSION"), "$sha`n")
 
   $outDir = Join-Path $repo "release"

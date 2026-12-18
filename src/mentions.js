@@ -137,6 +137,11 @@ function resolveOccurrence(token, lookup) {
   if (!lower) return null;
   const direct = lookup.exactMap.get(lower);
   if (direct) return { user: direct, matchedLen: token.length };
+  const asciiPrefix = /^[a-z0-9._-]+/.exec(lower);
+  if (asciiPrefix && asciiPrefix[0].length < lower.length && CJK_RE.test(lower[asciiPrefix[0].length])) {
+    const asciiMatched = lookup.exactMap.get(asciiPrefix[0]);
+    if (asciiMatched) return { user: asciiMatched, matchedLen: asciiPrefix[0].length };
+  }
   const prefixEntry = lookup.chinesePrefixes.find((entry) => lower.startsWith(entry.name));
   if (prefixEntry) return { user: prefixEntry.user, matchedLen: prefixEntry.rawLen };
   return null;

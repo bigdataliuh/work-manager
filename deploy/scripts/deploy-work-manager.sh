@@ -34,7 +34,13 @@ wait_for_api() {
 }
 
 restart_api() {
-  pm2 restart "$PM2_APP" --update-env >/dev/null || pm2 restart 0 --update-env >/dev/null
+  if pm2 describe "$PM2_APP" >/dev/null 2>&1; then
+    pm2 restart "$PM2_APP" --update-env >/dev/null
+  elif [ -f "$APP_DIR/deploy/pm2/ecosystem.config.cjs" ]; then
+    pm2 start "$APP_DIR/deploy/pm2/ecosystem.config.cjs" --only "$PM2_APP" --update-env >/dev/null
+  else
+    fail "PM2 app $PM2_APP not found and ecosystem.config.cjs missing"
+  fi
 }
 
 secure_permissions() {
@@ -54,7 +60,8 @@ backup_current() {
   local ts="$1"
   mkdir -p "$BACKUP_DIR"
   chmod 700 "$BACKUP_DIR"
-  tar -czf "$BACKUP_DIR/app-$ts.tgz" -C "$APP_DIR" --exclude=./node_modules .
+  # Exclude .env and node_modules so rollbacks never overwrite live secrets/config.
+  tar -czf "$BACKUP_DIR/app-$ts.tgz" -C "$APP_DIR" --exclude=./node_modules --exclude=./.env .
   if [ -f "$NGINX_CONF" ]; then cp -p "$NGINX_CONF" "$BACKUP_DIR/nginx-$ts.conf"; fi
   # prune old backups
   ls -1t "$BACKUP_DIR"/app-*.tgz 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | while read -r f; do
@@ -67,7 +74,7 @@ restore_backup() {
   local ts="$1"
   log "restoring backup $ts"
   clean_app_dir
-  tar -xzf "$BACKUP_DIR/app-$ts.tgz" -C "$APP_DIR"
+  tar --no-same-owner --no-same-permissions -xzf "$BACKUP_DIR/app-$ts.tgz" -C "$APP_DIR" --exclude=./.env
   if [ -n "$STAGE" ] && [ -d "$STAGE/old_node_modules" ]; then
     rm -rf "$APP_DIR/node_modules"
     mv "$STAGE/old_node_modules" "$APP_DIR/node_modules"
@@ -139,7 +146,7 @@ deploy() {
   STAGE=$(mktemp -d /opt/.work-manager-stage.XXXXXX)
   stage="$STAGE"
 
-  tar -xzf "$RELEASE_TGZ" -C "$stage"
+  tar --no-same-owner --no-same-permissions -xzf "$RELEASE_TGZ" -C "$stage"
   for f in server/index.js public/index.html public/app.js package.json package-lock.json; do
     [ -f "$stage/$f" ] || fail "release package is missing $f"
   done
@@ -151,13 +158,14 @@ deploy() {
     log "package-lock unchanged; reusing node_modules"
   else
     log "installing production dependencies in staging"
-    (cd "$stage" && npm ci --omit=dev --no-audit --no-fund) || fail "npm ci failed; live app untouched"
+    (cd "$stage" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund) || fail "npm ci failed; live app untouched"
   fi
 
   backup_current "$ts"
 
   clean_app_dir
   cp -a "$stage/server" "$stage/public" "$stage/package.json" "$stage/package-lock.json" "$APP_DIR/"
+  if [ -d "$stage/deploy" ]; then cp -a "$stage/deploy" "$APP_DIR/"; fi
   if [ -f "$stage/VERSION" ]; then cp -a "$stage/VERSION" "$APP_DIR/"; fi
   if [ "$need_install" = "1" ]; then
     if [ -d "$APP_DIR/node_modules" ]; then mv "$APP_DIR/node_modules" "$stage/old_node_modules"; fi
@@ -165,11 +173,11 @@ deploy() {
   fi
   secure_permissions
 
-  restart_api
-
   if ! install_nginx_conf "$stage/deploy/nginx/work-manager.conf"; then
     restore_backup "$ts"; fail "nginx config test failed; previous version restored"
   fi
+
+  restart_api
 
   if ! verify; then
     restore_backup "$ts"; fail "post-deploy verification failed; previous version restored"
@@ -288,6 +296,8 @@ env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
 PY
     chmod 600 "$APP_DIR/.env"
     grep -E '^(COOKIE_SECURE|PUBLIC_APP_URL|CORS_ORIGIN)=' "$APP_DIR/.env" || true
+    restart_api
+    wait_for_api || fail "api failed to become ready after setup-https env update"
   else
     log "WARNING: $APP_DIR/.env not found"
   fi

@@ -154,6 +154,14 @@ export function resolveMentionedUsers(text, mentionIndex) {
       recipients.set(Number(direct.id), direct);
       return;
     }
+    const asciiPrefix = /^[a-z0-9._-]+/.exec(token);
+    if (asciiPrefix && asciiPrefix[0].length < token.length && CJK_RE.test(token[asciiPrefix[0].length])) {
+      const asciiMatched = exactMap.get(asciiPrefix[0]);
+      if (asciiMatched) {
+        recipients.set(Number(asciiMatched.id), asciiMatched);
+        return;
+      }
+    }
     const prefixMatch = chinesePrefixes.find((entry) => token.startsWith(entry.name));
     if (prefixMatch) {
       recipients.set(Number(prefixMatch.user.id), prefixMatch.user);
