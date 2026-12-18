@@ -204,6 +204,12 @@ export function ReportView({
   const activeGenerated = scope === "personal"
     ? personalGenerated
     : (remoteReport || { text: "", stats: { doneCount: 0, inProgressCount: 0, nextPlanCount: 0, riskCount: 0 } });
+  const activeStats = {
+    doneCount: Number(activeGenerated?.stats?.doneCount || 0),
+    inProgressCount: Number(activeGenerated?.stats?.inProgressCount || 0),
+    nextPlanCount: Number(activeGenerated?.stats?.nextPlanCount || 0),
+    riskCount: Number(activeGenerated?.stats?.riskCount || 0)
+  };
 
   const [draft, setDraft] = useState(() => activeGenerated.text || "");
   const [hasNewerGenerated, setHasNewerGenerated] = useState(false);
@@ -324,15 +330,15 @@ export function ReportView({
     <div className="stage-scroll">
       <div className="stage-container">
         <div className="report-grid">
-          {/* Controls */}
-          <div className="card">
+          {/* Controls (Compact, single-screen sidebar) */}
+          <div className="card report-config-card">
             <div className="card-header">
               <div className="card-title">
                 <Icon.Sliders size={15} />
                 <span>汇报配置</span>
               </div>
             </div>
-            <div className="card-body">
+            <div className="card-body report-config-body">
               {/* Scope Switcher */}
               {(canAccessTeam || projects.length > 0) ? (
                 <div className="field">
@@ -426,13 +432,13 @@ export function ReportView({
               ) : mode === "weekly" ? (
                 <div className="field">
                   <label className="field-label" htmlFor="report-week">
-                    统计周次（{isoWeekInfo.year}年 第 {isoWeekInfo.week} 周 · 点击任选整周）
+                    统计周次（{isoWeekInfo.year}年第{isoWeekInfo.week}周）
                   </label>
                   <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      style={{ width: 30, height: 34, flexShrink: 0 }}
                       aria-label="上一周"
                       onClick={() => setSelectedMonday((m) => shiftDayKey(m, -7))}
                     >
@@ -447,7 +453,7 @@ export function ReportView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      style={{ width: 30, height: 34, flexShrink: 0 }}
                       aria-label="下一周"
                       onClick={() => setSelectedMonday((m) => shiftDayKey(m, 7))}
                     >
@@ -457,12 +463,12 @@ export function ReportView({
                 </div>
               ) : (
                 <div className="field">
-                  <label className="field-label" htmlFor="report-month">统计月份（点击可任选年月）</label>
+                  <label className="field-label" htmlFor="report-month">统计月份</label>
                   <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      style={{ width: 30, height: 34, flexShrink: 0 }}
                       aria-label="上个月"
                       onClick={() => {
                         const prev = getMonthBounds(monthBounds.year, monthBounds.month - 1);
@@ -480,7 +486,7 @@ export function ReportView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      style={{ width: 30, height: 34, flexShrink: 0 }}
                       aria-label="下个月"
                       onClick={() => {
                         const next = getMonthBounds(monthBounds.year, monthBounds.month + 1);
@@ -508,37 +514,18 @@ export function ReportView({
                 </div>
               </div>
 
-              <div className="toggle-row" onClick={() => setIncludeUpcoming((v) => !v)}>
+              <div className="toggle-row compact" onClick={() => setIncludeUpcoming((v) => !v)}>
                 <span>包含{mode === "monthly" ? "下月计划" : mode === "weekly" ? "下周计划" : "明日计划"}</span>
                 <Switch checked={includeUpcoming} onChange={setIncludeUpcoming} ariaLabel="包含下阶段计划" />
               </div>
-              <div className="toggle-row" onClick={() => setIncludeRisks((v) => !v)}>
+              <div className="toggle-row compact" style={{ borderBottom: "none" }} onClick={() => setIncludeRisks((v) => !v)}>
                 <span>包含阻塞与临期预警</span>
                 <Switch checked={includeRisks} onChange={setIncludeRisks} ariaLabel="包含阻塞与临期预警" />
               </div>
 
-              <div style={{ marginTop: 14, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
-                <div className="stat-pill">
-                  <span className="stat-pill-val tabular success">{activeGenerated.stats.doneCount}</span>
-                  <span className="stat-pill-label">已完成项</span>
-                </div>
-                <div className="stat-pill">
-                  <span className="stat-pill-val tabular accent">{activeGenerated.stats.inProgressCount}</span>
-                  <span className="stat-pill-label">推进中项</span>
-                </div>
-                <div className="stat-pill">
-                  <span className="stat-pill-val tabular">{activeGenerated.stats.nextPlanCount}</span>
-                  <span className="stat-pill-label">下阶段计划</span>
-                </div>
-                <div className="stat-pill">
-                  <span className={`stat-pill-val tabular ${activeGenerated.stats.riskCount ? "danger" : ""}`}>{activeGenerated.stats.riskCount}</span>
-                  <span className="stat-pill-label">风险 / 阻塞</span>
-                </div>
-              </div>
-
               {/* AI Polish Control */}
-              <div style={{ marginTop: 16, paddingTop: 14, borderTop: "1px solid var(--border)" }}>
-                <span className="field-label">AI 智能润色与复盘风格</span>
+              <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                <span className="field-label">AI 智能润色与复盘</span>
                 <div className="segmented full" style={{ marginBottom: 8 }}>
                   {[
                     { key: "executive", label: "管理层版" },
@@ -557,13 +544,13 @@ export function ReportView({
             </div>
           </div>
 
-          {/* Live Editable Preview + DingTalk Push */}
-          <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-            <div className="card">
+          {/* Live Editable Preview + Stats Bar + DingTalk Push */}
+          <div className="report-preview-col">
+            <div className="card report-preview-card">
               <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
                 <div className="card-title">
                   <Icon.FileText size={15} />
-                  <span>汇报预览（支持微调、AI 润色、一键发钉钉）</span>
+                  <span>汇报预览</span>
                   {remoteLoading ? <span className="badge badge-active" style={{ marginLeft: 4 }}>汇总加载中…</span> : null}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
@@ -605,6 +592,25 @@ export function ReportView({
                     {copied ? "已复制" : "一键复制"}
                   </button>
                 </div>
+              </div>
+
+              {/* Compact inline stats strip above the preview editor */}
+              <div className="report-stats-strip tabular">
+                <span className="report-stat-chip">
+                  已完成 <strong style={{ color: "var(--success-text)" }}>{activeStats.doneCount}</strong>
+                </span>
+                <span className="report-stat-chip">
+                  推进中 <strong style={{ color: "var(--accent)" }}>{activeStats.inProgressCount}</strong>
+                </span>
+                <span className="report-stat-chip">
+                  下阶段计划 <strong>{activeStats.nextPlanCount}</strong>
+                </span>
+                <span className="report-stat-chip">
+                  风险 / 阻塞 <strong style={{ color: activeStats.riskCount ? "var(--danger-text)" : "var(--ink-primary)" }}>{activeStats.riskCount}</strong>
+                </span>
+                <span className="report-stat-meta">
+                  共 {draft.length} 字 · 可直接编辑微调
+                </span>
               </div>
 
               {hasNewerGenerated ? (
