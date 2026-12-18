@@ -42,6 +42,7 @@ function normalizeUser(row) {
     departmentId: rawDeptId ? Number(rawDeptId) : null,
     departmentName: row.department_name ?? row.departmentName ?? "",
     deptRole: normalizeDeptRole(row.dept_role ?? row.deptRole),
+    jobTitle: String(row.job_title ?? row.jobTitle ?? "").trim(),
     isActive: row.is_active === undefined ? Boolean(row.isActive) : Boolean(row.is_active),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : row.createdAt || null,
     updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : row.updatedAt || null,
@@ -292,7 +293,7 @@ export async function ensureAuthSchema() {
        FROM INFORMATION_SCHEMA.COLUMNS
       WHERE TABLE_SCHEMA = DATABASE()
         AND TABLE_NAME = 'users'
-        AND COLUMN_NAME IN ('admin_level', 'is_super_admin', 'must_change_password')`
+        AND COLUMN_NAME IN ('admin_level', 'is_super_admin', 'must_change_password', 'job_title')`
   );
   const existingCols = new Set(extraColumns.map((c) => c.COLUMN_NAME));
   if (!existingCols.has("admin_level")) {
@@ -300,6 +301,9 @@ export async function ensureAuthSchema() {
   }
   if (!existingCols.has("is_super_admin")) {
     await pool.query("ALTER TABLE users ADD COLUMN is_super_admin TINYINT(1) NOT NULL DEFAULT 0 AFTER admin_level");
+  }
+  if (!existingCols.has("job_title")) {
+    await pool.query("ALTER TABLE users ADD COLUMN job_title VARCHAR(80) NOT NULL DEFAULT '' AFTER is_super_admin");
   }
   if (!existingCols.has("must_change_password")) {
     await pool.query("ALTER TABLE users ADD COLUMN must_change_password TINYINT(1) NOT NULL DEFAULT 0 AFTER password_hash");
@@ -522,7 +526,7 @@ export async function listVisibleUsers(actor) {
 export async function listActiveUsers(actor = null) {
   const pool = getDbPool();
   const [rows] = await pool.query(
-    `SELECT u.id, u.username, u.display_name, u.department_id, u.dept_role, d.name AS department_name
+    `SELECT u.id, u.username, u.display_name, u.department_id, u.dept_role, u.job_title, d.name AS department_name
        FROM users u
        LEFT JOIN departments d ON d.id = u.department_id
       WHERE u.is_active = 1
@@ -535,7 +539,8 @@ export async function listActiveUsers(actor = null) {
     displayName: row.display_name,
     departmentId: row.department_id ? Number(row.department_id) : null,
     departmentName: row.department_name || "",
-    deptRole: normalizeDeptRole(row.dept_role)
+    deptRole: normalizeDeptRole(row.dept_role),
+    jobTitle: String(row.job_title || "").trim()
   }));
 }
 
@@ -568,7 +573,8 @@ export async function createUser({
   mustChangePassword = true,
   allowShortInitialPassword = false,
   departmentId = null,
-  deptRole = "member"
+  deptRole = "member",
+  jobTitle = ""
 } = {}) {
   const username = normalizeUsername(usernameInput);
   validateUsername(username);
@@ -582,14 +588,15 @@ export async function createUser({
   const normalizedAdminLevel = normalizedRole === "admin" ? (normalizedSuper ? 1 : normalizeAdminLevel(adminLevel)) : 3;
   const normalizedDeptId = parseDepartmentId(departmentId);
   const normalizedDeptRole = normalizedDeptId ? normalizeDeptRole(deptRole) : "member";
+  const normalizedJobTitle = String(jobTitle || "").trim().slice(0, 80);
   const displayName = normalizeDisplayName(displayNameInput, username);
   const passwordHash = await hashPassword(password);
   const pool = getDbPool();
 
   try {
     const [result] = await pool.query(
-      "INSERT INTO users (username, display_name, role, admin_level, is_super_admin, department_id, dept_role, password_hash, must_change_password, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
-      [username, displayName, normalizedRole, normalizedAdminLevel, normalizedSuper ? 1 : 0, normalizedDeptId, normalizedDeptRole, passwordHash, mustChangePassword ? 1 : 0]
+      "INSERT INTO users (username, display_name, role, admin_level, is_super_admin, department_id, dept_role, job_title, password_hash, must_change_password, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+      [username, displayName, normalizedRole, normalizedAdminLevel, normalizedSuper ? 1 : 0, normalizedDeptId, normalizedDeptRole, normalizedJobTitle, passwordHash, mustChangePassword ? 1 : 0]
     );
     return getUserById(result.insertId);
   } catch (error) {
@@ -600,7 +607,7 @@ export async function createUser({
   }
 }
 
-export async function updateUser(userId, { displayName, role, adminLevel, isSuperAdmin: superAdminFlag, departmentId, deptRole, isActive }) {
+export async function updateUser(userId, { displayName, role, adminLevel, isSuperAdmin: superAdminFlag, departmentId, deptRole, jobTitle, isActive }) {
   const target = await getUserById(userId);
   if (!target) {
     throw Object.assign(new Error("User not found."), { code: "USER_NOT_FOUND" });
@@ -614,14 +621,15 @@ export async function updateUser(userId, { displayName, role, adminLevel, isSupe
   const nextAdminLevel = nextRole === "admin" ? (nextSuper ? 1 : normalizeAdminLevel(adminLevel === undefined ? target.adminLevel : adminLevel)) : 3;
   const nextDeptId = departmentId === undefined ? target.departmentId : parseDepartmentId(departmentId);
   const nextDeptRole = nextDeptId ? normalizeDeptRole(deptRole === undefined ? target.deptRole : deptRole) : "member";
+  const nextJobTitle = jobTitle === undefined ? (target.jobTitle || "") : String(jobTitle || "").trim().slice(0, 80);
   const nextActive = isActive === undefined ? target.isActive : Boolean(isActive);
   const connection = await getDbPool().getConnection();
 
   try {
     await connection.beginTransaction();
     await connection.query(
-      "UPDATE users SET display_name = ?, role = ?, admin_level = ?, is_super_admin = ?, department_id = ?, dept_role = ?, is_active = ? WHERE id = ?",
-      [nextDisplayName, nextRole, nextAdminLevel, nextSuper ? 1 : 0, nextDeptId, nextDeptRole, nextActive ? 1 : 0, userId]
+      "UPDATE users SET display_name = ?, role = ?, admin_level = ?, is_super_admin = ?, department_id = ?, dept_role = ?, job_title = ?, is_active = ? WHERE id = ?",
+      [nextDisplayName, nextRole, nextAdminLevel, nextSuper ? 1 : 0, nextDeptId, nextDeptRole, nextJobTitle, nextActive ? 1 : 0, userId]
     );
     if (!nextActive) {
       await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);

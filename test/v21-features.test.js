@@ -13,7 +13,7 @@ import {
   presentUserForActor,
   validateStrongPassword
 } from "../server/auth-repository.js";
-import { COMPANY_DEPARTMENTS, COMPANY_USERS } from "../server/seed-company-org.js";
+import { COMPANY_DEPARTMENTS, COMPANY_USERS, RETIRED_USERNAMES } from "../server/seed-company-org.js";
 import { decryptSecret, encryptSecret, maskSecret } from "../server/crypto-utils.js";
 import { signDingTalkUrl, validateDingTalkWebhookUrl } from "../server/dingtalk-service.js";
 import { buildWorkReport, getIsoWeekInfo, getMonthBounds, normalizeData, normalizeTask } from "../src/data.js";
@@ -144,8 +144,8 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     assert.equal(canManageUserAccount(rootAdmin, chenhong), true);
   });
 
-  test("company org roster has 12 valid departments and 49 unique users", () => {
-    assert.equal(COMPANY_DEPARTMENTS.length, 12);
+  test("company org roster has 13 valid departments, 49 unique users with job titles, and retired cleanup", () => {
+    assert.equal(COMPANY_DEPARTMENTS.length, 13);
     const seenDepts = new Set();
     let level1 = 0;
     let level2 = 0;
@@ -165,7 +165,7 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
       }
       seenDepts.add(dept.name);
     }
-    assert.deepEqual({ level1, level2, level3 }, { level1: 6, level2: 4, level3: 2 });
+    assert.deepEqual({ level1, level2, level3 }, { level1: 7, level2: 4, level3: 2 });
 
     assert.equal(COMPANY_USERS.length, 49);
     const seenUsers = new Set();
@@ -174,6 +174,7 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
       assert.equal(seenUsers.has(user.username), false, `duplicate username: ${user.username}`);
       assert.notEqual(user.username, "liuhao", "liuhao is reserved as stealth alias for admin");
       assert.ok(user.displayName && user.displayName !== user.username, `missing Chinese displayName for ${user.username}`);
+      assert.equal(typeof user.jobTitle, "string");
       if (user.department) {
         assert.equal(seenDepts.has(user.department), true, `unknown dept ${user.department} for ${user.username}`);
       }
@@ -182,15 +183,26 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
 
     const byUsername = new Map(COMPANY_USERS.map((u) => [u.username, u]));
     assert.equal(byUsername.get("admin")?.displayName, "刘昊");
+    assert.equal(byUsername.get("admin")?.jobTitle, "数智拓展总监");
     assert.equal(byUsername.get("admin")?.department, "数智拓展");
     assert.equal(byUsername.get("admin")?.deptRole, "manager");
     assert.equal(byUsername.get("admin")?.isExistingRoot, true);
     assert.equal(byUsername.get("chenhong")?.isSuperAdmin, true);
+    assert.equal(byUsername.get("chenhong")?.jobTitle, "董事长");
     assert.equal(byUsername.get("lvshufei")?.isSuperAdmin, true);
+    assert.equal(byUsername.get("lvshufei")?.jobTitle, "总经理");
     assert.equal(byUsername.get("zhangli")?.role, "user");
-    assert.equal(byUsername.get("zhangli")?.department, null);
+    assert.equal(byUsername.get("zhangli")?.department, "市场部");
+    assert.equal(byUsername.get("zhangli")?.deptRole, "manager");
+    assert.equal(byUsername.get("zhangli")?.jobTitle, "市场总监");
+    assert.equal(byUsername.get("liuhaiqing")?.jobTitle, "副总经理");
+    assert.equal(byUsername.get("zhangchangjian")?.jobTitle, "副总经理");
+    assert.equal(byUsername.get("miaocencen")?.jobTitle, "副总经理");
+    assert.equal(byUsername.get("zhangyingbo")?.jobTitle, "财务总监");
     assert.equal(byUsername.get("liyong")?.department, "会展事业部");
     assert.equal(byUsername.get("liyong")?.deptRole, "manager");
+    assert.equal(byUsername.get("liyong")?.jobTitle, "会展事业部副部长");
+    assert.ok(RETIRED_USERNAMES.includes("yaoxinyi"));
   });
 });
 

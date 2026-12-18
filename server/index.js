@@ -282,7 +282,8 @@ async function normalizeCreateUserBody(actor, body = {}) {
     allowShortInitialPassword: true,
     mustChangePassword: body.mustChangePassword === false ? false : true,
     departmentId,
-    deptRole: isSuperAdmin(actor) ? body.deptRole : "member"
+    deptRole: isSuperAdmin(actor) ? body.deptRole : "member",
+    jobTitle: body.jobTitle !== undefined ? String(body.jobTitle || "").trim() : ""
   };
 }
 
@@ -305,7 +306,8 @@ async function normalizeUpdateUserBody(actor, body = {}) {
     ...body,
     adminLevel: isSuperAdmin(actor) ? body.adminLevel : undefined,
     departmentId,
-    deptRole: isSuperAdmin(actor) ? body.deptRole : undefined
+    deptRole: isSuperAdmin(actor) ? body.deptRole : undefined,
+    jobTitle: body.jobTitle !== undefined ? String(body.jobTitle || "").trim() : undefined
   };
 }
 

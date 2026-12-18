@@ -1996,6 +1996,15 @@ textarea:focus-visible,
   text-overflow: ellipsis;
 }
 
+.badge-exec {
+  background: rgba(217, 119, 6, 0.14);
+  color: #b45309;
+}
+:root[data-theme="dark"] .badge-exec {
+  background: rgba(251, 191, 36, 0.16);
+  color: #fcd34d;
+}
+
 .badge-manager {
   background: rgba(99, 102, 241, 0.12);
   color: #4f46e5;
@@ -2003,6 +2012,13 @@ textarea:focus-visible,
 :root[data-theme="dark"] .badge-manager {
   background: rgba(129, 140, 248, 0.18);
   color: #a5b4fc;
+}
+
+.badge-title {
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  border: 1px solid var(--border-subtle);
+  font-weight: 500;
 }
 
 .team-toolbar {

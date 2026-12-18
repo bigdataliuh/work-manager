@@ -1732,9 +1732,13 @@ function App() {
                     <div className="sidebar-user-meta">
                       <div className="sidebar-user-name">{currentUser.displayName || currentUser.username}</div>
                       <div className="sidebar-user-role">
-                        {currentUser.departmentName
-                          ? `${currentUser.departmentName}${isDeptManager ? " · 主管" : ""}`
-                          : (isSuperAdmin ? "公司最高权限" : isAdmin ? "管理员" : "团队成员")}
+                        {currentUser.jobTitle
+                          ? (currentUser.departmentName && !currentUser.jobTitle.includes(currentUser.departmentName)
+                              ? `${currentUser.departmentName} · ${currentUser.jobTitle}`
+                              : currentUser.jobTitle)
+                          : currentUser.departmentName
+                            ? `${currentUser.departmentName}${isDeptManager ? " · 主管" : ""}`
+                            : (isSuperAdmin ? "公司最高权限" : isAdmin ? "管理员" : "团队成员")}
                       </div>
                     </div>
                     <button type="button" className="btn btn-ghost btn-icon btn-sm" title="退出登录" aria-label="退出登录" onClick={handleLogout}>

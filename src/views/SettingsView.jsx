@@ -76,6 +76,7 @@ export function SettingsView({
   const [createForm, setCreateForm] = useState({
     username: "",
     displayName: "",
+    jobTitle: "",
     password: "",
     role: "user",
     adminLevel: 3,
@@ -83,7 +84,7 @@ export function SettingsView({
     deptRole: "member"
   });
   const [editingUserOrg, setEditingUserOrg] = useState(null);
-  const [editOrgForm, setEditOrgForm] = useState({ departmentId: "", deptRole: "member" });
+  const [editOrgForm, setEditOrgForm] = useState({ displayName: "", jobTitle: "", departmentId: "", deptRole: "member" });
   const [resetTarget, setResetTarget] = useState(null);
   const [resetPasswordVal, setResetPasswordVal] = useState("");
   const [resetBusy, setResetBusy] = useState(false);
@@ -96,12 +97,18 @@ export function SettingsView({
 
   function roleLabel(user) {
     const parts = [];
+    if (user.jobTitle) parts.push(user.jobTitle);
     if (user.departmentName) {
-      parts.push(`${user.departmentName}${user.deptRole === "manager" ? "（主管）" : ""}`);
+      const hasDeptInTitle = user.jobTitle && user.jobTitle.includes(user.departmentName);
+      if (!hasDeptInTitle) {
+        parts.push(`${user.departmentName}${user.deptRole === "manager" && !user.jobTitle ? "（主管）" : ""}`);
+      } else if (user.deptRole === "manager" && !user.jobTitle) {
+        parts.push("主管");
+      }
     }
-    if (user.isSuperAdmin) {
+    if (user.isSuperAdmin && !user.departmentId) {
       parts.push("公司最高权限");
-    } else if (user.role === "admin") {
+    } else if (user.role === "admin" && !user.isSuperAdmin) {
       if (!isSuperAdmin) parts.push("管理员");
       else parts.push({ 1: "一级管理员", 2: "二级管理员", 3: "三级管理员" }[user.adminLevel] || "三级管理员");
     } else if (!parts.length) {
@@ -131,6 +138,7 @@ export function SettingsView({
       setCreateForm({
         username: "",
         displayName: "",
+        jobTitle: "",
         password: "",
         role: "user",
         adminLevel: 3,
@@ -144,6 +152,8 @@ export function SettingsView({
     event.preventDefault();
     if (!editingUserOrg) return;
     const ok = await onUpdateAdminUserOrg?.(editingUserOrg, {
+      displayName: editOrgForm.displayName.trim() || editingUserOrg.displayName,
+      jobTitle: editOrgForm.jobTitle.trim(),
       departmentId: editOrgForm.departmentId ? Number(editOrgForm.departmentId) : null,
       deptRole: editOrgForm.departmentId ? editOrgForm.deptRole : "member"
     });
@@ -186,6 +196,7 @@ export function SettingsView({
     return (
       user.username.toLowerCase().includes(q) ||
       String(user.displayName || "").toLowerCase().includes(q) ||
+      String(user.jobTitle || "").toLowerCase().includes(q) ||
       String(user.departmentName || "").toLowerCase().includes(q)
     );
   });
@@ -448,11 +459,15 @@ export function SettingsView({
                     <div className="field-row">
                       <div className="field">
                         <label className="field-label" htmlFor="new-u-name">登录账号</label>
-                        <input id="new-u-name" className="field-input" placeholder="如 zhangsan（字母/数字）" value={createForm.username} onChange={(e) => setCreateForm((c) => ({ ...c, username: e.target.value }))} />
+                        <input id="new-u-name" className="field-input" placeholder="如 zhangsan（姓名全拼小写）" value={createForm.username} onChange={(e) => setCreateForm((c) => ({ ...c, username: e.target.value }))} />
                       </div>
                       <div className="field">
                         <label className="field-label" htmlFor="new-u-display">显示姓名</label>
                         <input id="new-u-display" className="field-input" placeholder="如 张三" value={createForm.displayName} onChange={(e) => setCreateForm((c) => ({ ...c, displayName: e.target.value }))} />
+                      </div>
+                      <div className="field">
+                        <label className="field-label" htmlFor="new-u-title">职位 / 身份</label>
+                        <input id="new-u-title" className="field-input" placeholder="如 副总经理 / 前端开发工程师" value={createForm.jobTitle} onChange={(e) => setCreateForm((c) => ({ ...c, jobTitle: e.target.value }))} />
                       </div>
                     </div>
                     <div className="field-row">
@@ -575,12 +590,14 @@ export function SettingsView({
                               onClick={() => {
                                 setEditingUserOrg(user);
                                 setEditOrgForm({
+                                  displayName: user.displayName || "",
+                                  jobTitle: user.jobTitle || "",
                                   departmentId: user.departmentId ? String(user.departmentId) : "",
                                   deptRole: user.deptRole === "manager" ? "manager" : "member"
                                 });
                               }}
                             >
-                              部门
+                              部门/职位
                             </button>
                           ) : null}
                           {canManage(user) ? (
@@ -708,24 +725,45 @@ export function SettingsView({
         </div>
       </Modal>
 
-      {/* Edit User Department & Manager Role Modal */}
+      {/* Edit User Department, Job Title & Manager Role Modal */}
       <Modal
         open={Boolean(editingUserOrg)}
         onClose={() => setEditingUserOrg(null)}
-        title={`分配部门：${editingUserOrg?.displayName || editingUserOrg?.username || ""}`}
-        subtitle="部门主管可查看本部门及下属子部门全员工作台并生成部门汇总周报"
-        width={420}
+        title={`编辑成员信息：${editingUserOrg?.displayName || editingUserOrg?.username || ""}`}
+        subtitle="可调整显示姓名、职位身份与所属部门；部门主管可查看本部门及下属子部门全员工作台"
+        width={440}
         footer={(
           <>
             <span />
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn btn-secondary" onClick={() => setEditingUserOrg(null)}>取消</button>
-              <button type="button" className="btn btn-primary" onClick={submitEditUserOrg}>保存分配</button>
+              <button type="button" className="btn btn-primary" onClick={submitEditUserOrg}>保存修改</button>
             </div>
           </>
         )}
       >
         <form onSubmit={submitEditUserOrg}>
+          <div className="field-row">
+            <div className="field">
+              <label className="field-label" htmlFor="edit-org-display">显示姓名</label>
+              <input
+                id="edit-org-display"
+                className="field-input"
+                value={editOrgForm.displayName}
+                onChange={(e) => setEditOrgForm((f) => ({ ...f, displayName: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="edit-org-title">职位 / 身份</label>
+              <input
+                id="edit-org-title"
+                className="field-input"
+                placeholder="如 副总经理 / 市场总监"
+                value={editOrgForm.jobTitle}
+                onChange={(e) => setEditOrgForm((f) => ({ ...f, jobTitle: e.target.value }))}
+              />
+            </div>
+          </div>
           <div className="field">
             <label className="field-label" htmlFor="edit-org-dept">所属部门</label>
             <CustomSelect

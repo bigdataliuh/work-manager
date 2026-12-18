@@ -19,6 +19,7 @@ CREATE TABLE IF NOT EXISTS users (
   is_super_admin TINYINT(1) NOT NULL DEFAULT 0,
   department_id INT UNSIGNED NULL DEFAULT NULL,
   dept_role VARCHAR(20) NOT NULL DEFAULT 'member',
+  job_title VARCHAR(80) NOT NULL DEFAULT '',
   password_hash VARCHAR(255) NOT NULL,
   must_change_password TINYINT(1) NOT NULL DEFAULT 0,
   is_active TINYINT(1) NOT NULL DEFAULT 1,

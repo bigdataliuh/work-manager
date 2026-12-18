@@ -52,10 +52,24 @@ function summarizeMembers(list) {
   };
 }
 
+function titleRank(user) {
+  const title = String(user.jobTitle || "");
+  if (title.includes("董事长")) return 0;
+  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 1;
+  if (user.isSuperAdmin && !user.departmentId) return 2;
+  if (title.includes("副总经理")) return 3;
+  if (user.deptRole === "manager" && (title.includes("财务总监") || title.includes("市场总监"))) return 4;
+  if (user.deptRole === "manager" && title.includes("部长") && !title.includes("副")) return 5;
+  if (user.deptRole === "manager" && (title.includes("院长") || title.includes("主任") || title.includes("总监"))) return 6;
+  if (user.deptRole === "manager" && title.includes("副部长")) return 7;
+  if (user.deptRole === "manager") return 8;
+  return 10;
+}
+
 function compareMembers(a, b, sortBy, { managersFirst = false } = {}) {
   if (managersFirst) {
-    const aRank = a.user.isSuperAdmin ? 0 : (a.user.deptRole === "manager" ? 1 : 2);
-    const bRank = b.user.isSuperAdmin ? 0 : (b.user.deptRole === "manager" ? 1 : 2);
+    const aRank = titleRank(a.user);
+    const bRank = titleRank(b.user);
     if (aRank !== bRank) return aRank - bRank;
   }
   if (sortBy === "blocked") {
@@ -160,8 +174,16 @@ function collectDepartmentSections(node, depth = 0, out = []) {
 }
 
 function roleTagForMember(user) {
-  if (user.isSuperAdmin) return { label: "公司最高权限", cls: "badge-active" };
-  if (user.deptRole === "manager" && user.departmentId) return { label: "主管", cls: "badge-manager" };
+  const title = String(user.jobTitle || "").trim();
+  if (user.isSuperAdmin && !user.departmentId) {
+    return { label: title || "公司管理层", cls: "badge-exec" };
+  }
+  if (user.deptRole === "manager" && user.departmentId) {
+    return { label: title || "主管", cls: "badge-manager" };
+  }
+  if (title) {
+    return { label: title, cls: "badge-title" };
+  }
   return null;
 }
 
@@ -331,6 +353,7 @@ export function TeamView({
       String(item.user.displayName || "").toLowerCase().includes(q) ||
       String(item.user.username || "").toLowerCase().includes(q) ||
       String(item.user.departmentName || "").toLowerCase().includes(q) ||
+      String(item.user.jobTitle || "").toLowerCase().includes(q) ||
       (item.topTasks || []).some((t) => String(t.name || "").toLowerCase().includes(q))
     );
   }, [activityFilter, query]);
@@ -362,9 +385,9 @@ export function TeamView({
       rawSections.push({
         key: "unassigned",
         deptId: null,
-        title: "公司管理层 / 未分配部门",
-        path: ["公司管理层 / 未分配部门"],
-        description: "公司级负责人与独立直属成员",
+        title: "公司管理层",
+        path: ["公司管理层"],
+        description: "公司高层管理团队",
         depth: 0,
         members: fullOrg.unassigned,
         hasChildren: false
@@ -376,9 +399,9 @@ export function TeamView({
         rawSections.push({
           key: "unassigned",
           deptId: null,
-          title: "公司管理层 / 直属成员",
-          path: ["公司管理层 / 直属成员"],
-          description: "公司层最高权限与独立直属账号",
+          title: "公司管理层",
+          path: ["公司管理层"],
+          description: "公司高层管理团队",
           depth: 0,
           members: fullOrg.unassigned,
           hasChildren: false
@@ -416,7 +439,7 @@ export function TeamView({
   // Show the left tree sidebar whenever there is a real department tree (>1 department or children)
   const hasOrgTree = fullOrg.visibleRoots.length > 1 || fullOrg.visibleRoots.some((r) => r.children.length > 0);
   const selectedLabel = useMemo(() => {
-    if (selectedNode === "unassigned") return "公司管理层 / 直属成员";
+    if (selectedNode === "unassigned") return "公司管理层";
     if (selectedDeptId && fullOrg.byId.has(selectedDeptId)) {
       return fullOrg.byId.get(selectedDeptId).path.join(" / ");
     }
@@ -513,7 +536,7 @@ export function TeamView({
     };
     walk(fullOrg.visibleRoots, 0);
     if (fullOrg.unassigned.length) {
-      opts.push({ value: "unassigned", label: `公司管理层 / 直属 (${fullOrg.unassigned.length}人)` });
+      opts.push({ value: "unassigned", label: `公司管理层 (${fullOrg.unassigned.length}人)` });
     }
     return opts;
   }, [fullOrg, isSuperAdmin, currentUser]);
@@ -584,7 +607,7 @@ export function TeamView({
               <input
                 value={query}
                 onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索成员、部门或任务…"
+                placeholder="搜索成员、职位、部门或任务…"
                 aria-label="搜索团队成员"
               />
               {query ? (
@@ -720,7 +743,7 @@ export function TeamView({
                       }}
                     >
                       <span className="org-tree-caret-spacer" />
-                      <span className="org-tree-name">公司管理层 / 直属</span>
+                      <span className="org-tree-name">公司管理层</span>
                       <span className="org-tree-meta tabular">
                         <span className="org-tree-count">{fullOrg.unassigned.length}</span>
                       </span>

@@ -231,7 +231,7 @@ async function loadProjectMembersMap(projectIds, actor = null) {
   const pool = getDbPool();
   const [rows] = await pool.query(
     `SELECT pm.project_id, pm.user_id, pm.member_role, pm.joined_at,
-            u.username, u.display_name, u.department_id, u.is_active,
+            u.username, u.display_name, u.department_id, u.job_title, u.is_active,
             d.name AS department_name
        FROM project_members pm
        JOIN users u ON u.id = pm.user_id
@@ -249,6 +249,7 @@ async function loadProjectMembersMap(projectIds, actor = null) {
       displayName: row.display_name,
       departmentId: row.department_id ? Number(row.department_id) : null,
       departmentName: row.department_name || "",
+      jobTitle: String(row.job_title || "").trim(),
       memberRole: row.member_role === "lead" ? "lead" : "member",
       isActive: Boolean(row.is_active)
     });
