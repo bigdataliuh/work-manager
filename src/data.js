@@ -305,7 +305,7 @@ export function createEmptyTask(categories = CATEGORIES) {
   return {
     name: "",
     category: categories[0] || CATEGORIES[0],
-    priority: "高",
+    priority: "中",
     responsible: "我",
     participants: "",
     projectId: null,
