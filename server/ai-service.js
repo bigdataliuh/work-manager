@@ -694,8 +694,9 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
     ? "排版要求：使用干净的 Markdown 语法（### 标题、- 列表、**关键词**），段落之间空一行。"
     : "排版要求：使用适合直接发微信/钉钉群聊的纯中文清爽排版（使用【模块名】、1. 2. 编号与 · 子项），严禁出现 ###、##、** 等任何 Markdown 源码符号！";
 
+  const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
   const systemPrompt = `你是资深企业运营与汇报顾问（对标滴答清单 AI 复盘与飞书汇报）。
-请基于用户提供的原始${scopeLabel}${mode === "weekly" ? "周报" : "日报"}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并给出复盘洞察与下阶段优先建议。
+请基于用户提供的原始${scopeLabel}${modeLabel}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并给出复盘洞察与下阶段优先建议。
 风格要求：${styleDesc}
 ${formatRule}
 JSON 格式要求：

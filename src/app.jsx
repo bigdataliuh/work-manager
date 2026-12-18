@@ -1453,7 +1453,7 @@ function App() {
     week: { title: "周历排期", sub: `${fmtDate(days[0])} - ${fmtDate(days[6])}` },
     tasks: { title: "全部任务", sub: `共 ${data.tasks.length} 项活跃任务` },
     projects: { title: "项目空间", sub: `已加入 ${projects.length} 个跨部门隔离项目组` },
-    report: { title: "日报 / 周报", sub: "个人、部门与项目组汇总 · 支持 AI 润色与钉钉直推" },
+    report: { title: "工作汇报", sub: "日报 / 周报 / 月报 · 个人、部门与项目汇总 · AI 润色与钉钉直推" },
     team: { title: "团队总览", sub: isSuperAdmin ? "全公司成员负荷、阻塞与风险穿透" : `${currentUser.departmentName || "本部门"}成员负荷与进展` },
     archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
     settings: { title: "设置中心", sub: "组织架构、钉钉推送、AI 助手与云端时光机" }
@@ -1584,9 +1584,9 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="日报 / 周报 (5)" onClick={() => { setReportTarget({ scope: "personal", projectId: null }); setView("report"); }}>
+              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="工作汇报：日报 / 周报 / 月报 (5)" onClick={() => { setReportTarget({ scope: "personal", projectId: null }); setView("report"); }}>
                 <Icon.FileText size={16} />
-                {!sidebarCollapsed ? <span className="nav-item-label">日报 / 周报</span> : null}
+                {!sidebarCollapsed ? <span className="nav-item-label">工作汇报</span> : null}
               </button>
 
               {canAccessTeam ? (

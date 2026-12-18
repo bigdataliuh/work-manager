@@ -588,7 +588,7 @@ app.get("/api/team/overview", requireAuth, requireTeamManager, async (request, r
 app.get("/api/team/report", requireAuth, async (request, response, next) => {
   try {
     const scope = String(request.query.scope || "department");
-    const mode = request.query.mode === "daily" ? "daily" : "weekly";
+    const mode = ["daily", "weekly", "monthly"].includes(request.query.mode) ? request.query.mode : "weekly";
     const groupBy = request.query.groupBy === "category" ? "category" : "member";
     const format = ["chat", "markdown", "compact"].includes(request.query.format) ? request.query.format : "chat";
     const includeUpcoming = request.query.includeUpcoming !== "false";
@@ -597,6 +597,8 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
     const dayKey = datePattern.test(String(request.query.dayKey || "")) ? String(request.query.dayKey) : "";
     const weekStart = datePattern.test(String(request.query.weekStart || "")) ? String(request.query.weekStart) : "";
     const weekEnd = datePattern.test(String(request.query.weekEnd || "")) ? String(request.query.weekEnd) : "";
+    const monthStart = datePattern.test(String(request.query.monthStart || "")) ? String(request.query.monthStart) : "";
+    const monthEnd = datePattern.test(String(request.query.monthEnd || "")) ? String(request.query.monthEnd) : "";
 
     if (scope === "project") {
       const projectId = Number(request.query.projectId || 0);
@@ -619,6 +621,8 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
         dayKey,
         weekStart,
         weekEnd,
+        monthStart,
+        monthEnd,
         groupBy,
         format,
         includeUpcoming,

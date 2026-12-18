@@ -300,6 +300,26 @@ function formatPlanItemText(item) {
   return title || content;
 }
 
+function isoWeekInfoServer(dayStr) {
+  const dt = new Date(`${dayStr}T00:00:00`);
+  if (Number.isNaN(dt.getTime())) return { year: new Date().getFullYear(), week: 1 };
+  const target = new Date(Date.UTC(dt.getFullYear(), dt.getMonth(), dt.getDate()));
+  const dayNum = target.getUTCDay() || 7;
+  target.setUTCDate(target.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1));
+  const week = Math.ceil((((target - yearStart) / 86400000) + 1) / 7);
+  return { year: target.getUTCFullYear(), week };
+}
+
+function nextMonthBoundsServer(monthStartStr) {
+  const [yy, mm] = String(monthStartStr || "").split("-").map(Number);
+  if (!yy || !mm) return { nextStart: "", nextEnd: "" };
+  const nextFirst = new Date(yy, mm, 1);
+  const nextLast = new Date(yy, mm + 1, 0);
+  const fmt = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  return { nextStart: fmt(nextFirst), nextEnd: fmt(nextLast) };
+}
+
 export async function buildTeamReport({
   users = [],
   scopeLabel = "团队",
@@ -308,16 +328,27 @@ export async function buildTeamReport({
   dayKey = "",
   weekStart = "",
   weekEnd = "",
+  monthStart = "",
+  monthEnd = "",
   groupBy = "member", // "member" | "category"
   format = "chat", // "chat" | "markdown" | "compact"
   includeUpcoming = true,
   includeRisks = true
 }) {
+  const isMonthly = mode === "monthly";
   const isWeekly = mode === "weekly";
-  const rangeStart = isWeekly ? weekStart : dayKey;
-  const rangeEnd = isWeekly ? weekEnd : dayKey;
-  const nextStart = isWeekly ? shiftIsoDay(weekEnd, 1) : shiftIsoDay(dayKey, 1);
-  const nextEnd = isWeekly ? shiftIsoDay(weekEnd, 7) : shiftIsoDay(dayKey, 1);
+  const rangeStart = isMonthly ? monthStart : isWeekly ? weekStart : dayKey;
+  const rangeEnd = isMonthly ? monthEnd : isWeekly ? weekEnd : dayKey;
+  let nextStart = shiftIsoDay(dayKey, 1);
+  let nextEnd = shiftIsoDay(dayKey, 1);
+  if (isWeekly) {
+    nextStart = shiftIsoDay(weekEnd, 1);
+    nextEnd = shiftIsoDay(weekEnd, 7);
+  } else if (isMonthly) {
+    const nb = nextMonthBoundsServer(monthStart);
+    nextStart = nb.nextStart;
+    nextEnd = nb.nextEnd;
+  }
   const projectFilter = projectId ? Number(projectId) : null;
 
   const ids = users.map((u) => Number(u.id)).filter((id) => Number.isInteger(id) && id > 0);
@@ -406,8 +437,16 @@ export async function buildTeamReport({
 
   const md = format === "markdown";
   const compact = format === "compact";
-  const periodLabel = isWeekly ? `${rangeStart} ~ ${rangeEnd}` : rangeStart;
-  const title = `${scopeLabel}${isWeekly ? "工作周报汇总" : "工作日报汇总"}（${periodLabel}）`;
+  let title;
+  if (isMonthly) {
+    const [yy, mm] = String(rangeStart || "").split("-");
+    title = `${scopeLabel}工作月报汇总（${yy}年${mm}月 · ${rangeStart} ~ ${rangeEnd}）`;
+  } else if (isWeekly) {
+    const wk = isoWeekInfoServer(rangeStart);
+    title = `${scopeLabel}工作周报汇总（${wk.year}年第${wk.week}周 · ${rangeStart} ~ ${rangeEnd}）`;
+  } else {
+    title = `${scopeLabel}工作日报汇总（${rangeStart}）`;
+  }
   const lines = [md ? `# ${title}` : title, ""];
 
   const groupKeyOf = (entry) => (groupBy === "category" ? entry.category : `${entry.member}${entry.deptSuffix}`);
@@ -445,10 +484,10 @@ export async function buildTeamReport({
     lines.push("");
   };
 
-  renderSection(isWeekly ? "本周核心完成" : "今日已完成", doneEntries, "暂无已完成记录");
-  renderSection(isWeekly ? "推进中与待跟进" : "推进中 / 待跟进", inProgressEntries, "暂无进行中事项");
+  renderSection(isMonthly ? "本月核心完成" : isWeekly ? "本周核心完成" : "今日已完成", doneEntries, "暂无已完成记录");
+  renderSection(isMonthly ? "本月推进中与待跟进" : isWeekly ? "推进中与待跟进" : "推进中 / 待跟进", inProgressEntries, "暂无进行中事项");
   if (includeUpcoming) {
-    renderSection(isWeekly ? "下周重点计划" : "明日计划", nextEntries, "暂未排期");
+    renderSection(isMonthly ? "下月重点计划" : isWeekly ? "下周重点计划" : "明日计划", nextEntries, "暂未排期");
   }
   if (includeRisks && (blockerEntries.length || riskEntries.length)) {
     lines.push(md ? "## 阻塞与临期风险" : "【阻塞与临期风险】");

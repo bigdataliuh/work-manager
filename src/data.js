@@ -575,11 +575,44 @@ export function collectUnfinishedPastPlans(tasks, todayKey, lookbackDays = 7) {
 /**
  * Generate a clean, ready-to-share daily or weekly report from workspace data.
  */
+export function getIsoWeekInfo(dayKeyOrDate) {
+  const d = typeof dayKeyOrDate === "string"
+    ? new Date(`${dayKeyOrDate}T00:00:00`)
+    : new Date(dayKeyOrDate);
+  if (Number.isNaN(d.getTime())) return { year: new Date().getFullYear(), week: 1 };
+  const target = new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+  const dayNum = target.getUTCDay() || 7;
+  target.setUTCDate(target.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(target.getUTCFullYear(), 0, 1));
+  const week = Math.ceil((((target - yearStart) / 86400000) + 1) / 7);
+  return { year: target.getUTCFullYear(), week };
+}
+
+export function getMonthBounds(year, month) {
+  const y = Number(year);
+  const m = Number(month); // 1..12
+  const first = new Date(y, m - 1, 1);
+  const last = new Date(y, m, 0);
+  const nextFirst = new Date(y, m, 1);
+  const nextLast = new Date(y, m + 1, 0);
+  return {
+    year: first.getFullYear(),
+    month: first.getMonth() + 1,
+    monthKey: `${first.getFullYear()}-${String(first.getMonth() + 1).padStart(2, "0")}`,
+    start: dateKey(first),
+    end: dateKey(last),
+    nextStart: dateKey(nextFirst),
+    nextEnd: dateKey(nextLast)
+  };
+}
+
 export function buildWorkReport(data, {
-  mode = "daily", // "daily" | "weekly"
+  mode = "daily", // "daily" | "weekly" | "monthly"
   dayKey,
   weekStart,
   weekEnd,
+  monthStart,
+  monthEnd,
   format = "chat", // "chat" | "markdown" | "compact"
   includeUpcoming = true,
   includeRisks = true,
@@ -588,11 +621,28 @@ export function buildWorkReport(data, {
   const tasks = data?.tasks || [];
   const archivedTasks = data?.archivedTasks || [];
   const allTasks = [...tasks, ...archivedTasks];
+  const isMonthly = mode === "monthly";
   const isWeekly = mode === "weekly";
-  const rangeStart = isWeekly ? weekStart : dayKey;
-  const rangeEnd = isWeekly ? weekEnd : dayKey;
-  const nextStart = isWeekly ? shiftDayKey(weekEnd, 1) : shiftDayKey(dayKey, 1);
-  const nextEnd = isWeekly ? shiftDayKey(weekEnd, 7) : shiftDayKey(dayKey, 1);
+
+  let rangeStart = dayKey;
+  let rangeEnd = dayKey;
+  let nextStart = shiftDayKey(dayKey, 1);
+  let nextEnd = shiftDayKey(dayKey, 1);
+
+  if (isWeekly) {
+    rangeStart = weekStart;
+    rangeEnd = weekEnd;
+    nextStart = shiftDayKey(weekEnd, 1);
+    nextEnd = shiftDayKey(weekEnd, 7);
+  } else if (isMonthly) {
+    const base = monthStart || dayKey || dateKey(new Date());
+    const [yy, mm] = base.split("-").map(Number);
+    const bounds = getMonthBounds(yy, mm);
+    rangeStart = monthStart || bounds.start;
+    rangeEnd = monthEnd || bounds.end;
+    nextStart = bounds.nextStart;
+    nextEnd = bounds.nextEnd;
+  }
 
   const doneItems = [];
   const inProgressItems = [];
@@ -600,7 +650,7 @@ export function buildWorkReport(data, {
 
   for (const task of allTasks) {
     const isArchived = !tasks.includes(task);
-    for (const [day, ] of Object.entries(task.dailyActions || {})) {
+    for (const [day] of Object.entries(task.dailyActions || {})) {
       const items = getCellItems(task, day) || [];
       if (day >= rangeStart && day <= rangeEnd) {
         items.forEach((item) => {
@@ -645,9 +695,16 @@ export function buildWorkReport(data, {
     }
   }
 
-  const headerTitle = isWeekly
-    ? `工作周报（${rangeStart} ~ ${rangeEnd}）${authorName ? ` · ${authorName}` : ""}`
-    : `工作日报（${rangeStart}）${authorName ? ` · ${authorName}` : ""}`;
+  let headerTitle;
+  if (isMonthly) {
+    const [yy, mm] = rangeStart.split("-");
+    headerTitle = `工作月报（${yy}年${mm}月 · ${rangeStart} ~ ${rangeEnd}）${authorName ? ` · ${authorName}` : ""}`;
+  } else if (isWeekly) {
+    const wk = getIsoWeekInfo(rangeStart);
+    headerTitle = `工作周报（${wk.year}年第${wk.week}周 · ${rangeStart} ~ ${rangeEnd}）${authorName ? ` · ${authorName}` : ""}`;
+  } else {
+    headerTitle = `工作日报（${rangeStart}）${authorName ? ` · ${authorName}` : ""}`;
+  }
 
   const groupByTask = (list) => {
     const map = new Map();
@@ -688,7 +745,7 @@ export function buildWorkReport(data, {
           lines.push(md ? `- **${taskName}**` : `${taskIndex + 1}. ${taskName}`);
           entries.forEach((entry) => {
             const suffix = entry.waiting ? "（待跟进）" : "";
-            const dayTag = isWeekly ? `[${formatDateInput(entry.day)}] ` : "";
+            const dayTag = (isWeekly || isMonthly) ? `[${formatDateInput(entry.day)}] ` : "";
             lines.push(md ? `  - ${dayTag}${entry.text}${suffix}` : `   · ${dayTag}${entry.text}${suffix}`);
           });
         }
@@ -697,10 +754,10 @@ export function buildWorkReport(data, {
     lines.push("");
   };
 
-  renderSection(isWeekly ? "本周已完成" : "今日已完成", doneItems, "暂无已完成记录");
-  renderSection(isWeekly ? "推进中与待跟进" : "推进中 / 待跟进", inProgressItems, "无未完成事项");
+  renderSection(isMonthly ? "本月已完成" : isWeekly ? "本周已完成" : "今日已完成", doneItems, "暂无已完成记录");
+  renderSection(isMonthly ? "本月推进中与待跟进" : isWeekly ? "推进中与待跟进" : "推进中 / 待跟进", inProgressItems, "无未完成事项");
   if (includeUpcoming) {
-    renderSection(isWeekly ? "下周计划" : "明日计划", nextPlanItems, "暂未安排");
+    renderSection(isMonthly ? "下月计划" : isWeekly ? "下周计划" : "明日计划", nextPlanItems, "暂未安排");
   }
   if (includeRisks && risks.length) {
     lines.push(md ? "## 风险与临期提醒" : "【风险与临期提醒】");

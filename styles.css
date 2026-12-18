@@ -3452,3 +3452,115 @@ textarea:focus-visible,
   background: var(--accent);
   border-color: var(--accent);
 }
+
+/* Custom Week Picker & Month Picker */
+.cweek-header {
+  display: grid;
+  grid-template-columns: 42px repeat(7, 1fr);
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.cweek-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cweek-row {
+  display: grid;
+  grid-template-columns: 42px repeat(7, 1fr);
+  align-items: center;
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  padding: 0;
+  transition: background 0.1s ease, border-color 0.1s ease;
+}
+
+.cweek-row:hover {
+  background: var(--surface-hover);
+}
+
+.cweek-row.current {
+  border-color: var(--accent);
+}
+
+.cweek-row.selected {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}
+
+.cweek-num {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--accent);
+  border-right: 1px solid var(--border-subtle);
+  height: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.cweek-row.selected .cweek-num {
+  color: rgba(255, 255, 255, 0.92);
+  border-right-color: rgba(255, 255, 255, 0.25);
+}
+
+.cweek-day {
+  text-align: center;
+}
+
+.cweek-day.outside {
+  color: var(--ink-faint);
+}
+
+.cweek-row.selected .cweek-day.outside {
+  color: rgba(255, 255, 255, 0.65);
+}
+
+.cmonth-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.cmonth-cell {
+  height: 36px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--surface-subtle);
+  color: var(--ink-primary);
+  font-size: 13px;
+  font-family: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.cmonth-cell:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.cmonth-cell.today {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.cmonth-cell.selected {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}

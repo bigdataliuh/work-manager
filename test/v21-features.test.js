@@ -5,7 +5,7 @@ import { extractJsonFromText, localParseNaturalInput, normalizeAiText } from "..
 import { canAccessTeamOverview, canAccessUserWorkspace, canManageUserAccount, isDepartmentManager } from "../server/auth-repository.js";
 import { decryptSecret, encryptSecret, maskSecret } from "../server/crypto-utils.js";
 import { signDingTalkUrl, validateDingTalkWebhookUrl } from "../server/dingtalk-service.js";
-import { buildWorkReport, normalizeData, normalizeTask } from "../src/data.js";
+import { buildWorkReport, getIsoWeekInfo, getMonthBounds, normalizeData, normalizeTask } from "../src/data.js";
 
 describe("V2.1 department isolation permission matrix", () => {
   const superAdmin = { id: 1, username: "admin", role: "admin", adminLevel: 1, departmentId: null, deptRole: "member" };
@@ -156,5 +156,42 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
 
     const report = buildWorkReport(normalized, { mode: "daily", dayKey: "2026-12-18", includeRisks: true });
     assert.match(report.text, /阻塞中：等待法务反馈/);
+  });
+
+  test("ISO week numbers, month bounds, and monthly/weekly reports render cleanly", () => {
+    const wk = getIsoWeekInfo("2026-07-06");
+    assert.deepEqual(wk, { year: 2026, week: 28 });
+
+    const mb = getMonthBounds(2026, 7);
+    assert.equal(mb.monthKey, "2026-07");
+    assert.equal(mb.start, "2026-07-01");
+    assert.equal(mb.end, "2026-07-31");
+    assert.equal(mb.nextStart, "2026-08-01");
+    assert.equal(mb.nextEnd, "2026-08-31");
+
+    const sample = normalizeData({
+      tasks: [{
+        id: "m1",
+        name: "七月联名专项",
+        category: "日常任务",
+        dailyActions: {
+          "2026-07-08": [{ title: "完成打样评审", done: true, status: "done" }],
+          "2026-07-25": [{ title: "跟进量产排期", done: false, status: "pending" }],
+          "2026-08-05": [{ title: "启动正式发售", done: false, status: "pending" }]
+        }
+      }]
+    });
+
+    const weekly = buildWorkReport(sample, { mode: "weekly", weekStart: "2026-07-06", weekEnd: "2026-07-12", authorName: "刘总" });
+    assert.match(weekly.text, /2026年第28周/);
+    assert.equal(weekly.stats.doneCount, 1);
+
+    const monthly = buildWorkReport(sample, { mode: "monthly", monthStart: "2026-07-01", monthEnd: "2026-07-31", authorName: "刘总" });
+    assert.match(monthly.text, /工作月报（2026年07月/);
+    assert.match(monthly.text, /【本月已完成】/);
+    assert.match(monthly.text, /【下月计划】/);
+    assert.equal(monthly.stats.doneCount, 1);
+    assert.equal(monthly.stats.inProgressCount, 1);
+    assert.equal(monthly.stats.nextPlanCount, 1);
   });
 });

@@ -91,6 +91,8 @@ export async function getTeamReport({
   dayKey,
   weekStart,
   weekEnd,
+  monthStart,
+  monthEnd,
   groupBy = "member",
   format = "chat",
   includeUpcoming = true,
@@ -109,6 +111,8 @@ export async function getTeamReport({
   if (dayKey) params.set("dayKey", dayKey);
   if (weekStart) params.set("weekStart", weekStart);
   if (weekEnd) params.set("weekEnd", weekEnd);
+  if (monthStart) params.set("monthStart", monthStart);
+  if (monthEnd) params.set("monthEnd", monthEnd);
   return request(`/team/report?${params.toString()}`);
 }
 

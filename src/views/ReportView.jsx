@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { buildWorkReport, dateKey, getMonday, shiftDayKey } from "../data.js";
+import { buildWorkReport, dateKey, getMonday, getMonthBounds, shiftDayKey } from "../data.js";
 import { aiPolishReport, getTeamReport, listDingTalkWebhooks, pushReportToDingTalk } from "../sync.js";
-import { CustomDatePicker, CustomSelect, Switch } from "../components/FormControls.jsx";
+import { CustomDatePicker, CustomMonthPicker, CustomSelect, CustomWeekPicker, Switch } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 
 export function ReportView({
@@ -21,9 +21,10 @@ export function ReportView({
   const [projectId, setProjectId] = useState(() => (initialProjectId ? String(initialProjectId) : (projects[0] ? String(projects[0].id) : "")));
   const [groupBy, setGroupBy] = useState("member"); // member | category
 
-  const [mode, setMode] = useState("weekly"); // daily | weekly
+  const [mode, setMode] = useState("weekly"); // daily | weekly | monthly
   const [dayKey, setDayKey] = useState(todayKey);
-  const [weekOffset, setWeekOffset] = useState(0);
+  const [selectedMonday, setSelectedMonday] = useState(() => dateKey(getMonday(new Date(`${todayKey}T00:00:00`))));
+  const [monthKey, setMonthKey] = useState(() => todayKey.slice(0, 7));
   const [format, setFormat] = useState("chat"); // chat | markdown | compact
   const [includeUpcoming, setIncludeUpcoming] = useState(true);
   const [includeRisks, setIncludeRisks] = useState(true);
@@ -58,23 +59,25 @@ export function ReportView({
       .catch(() => {});
   }, [selectedWebhookId]);
 
-  const { weekStart, weekEnd } = useMemo(() => {
-    const mon = getMonday(new Date(`${todayKey}T00:00:00`));
-    mon.setDate(mon.getDate() + weekOffset * 7);
-    const start = dateKey(mon);
-    return { weekStart: start, weekEnd: shiftDayKey(start, 6) };
-  }, [todayKey, weekOffset]);
+  const weekStart = selectedMonday;
+  const weekEnd = useMemo(() => shiftDayKey(selectedMonday, 6), [selectedMonday]);
+  const monthBounds = useMemo(() => {
+    const [yy, mm] = String(monthKey || todayKey.slice(0, 7)).split("-").map(Number);
+    return getMonthBounds(yy, mm);
+  }, [monthKey, todayKey]);
 
   const personalGenerated = useMemo(() => buildWorkReport(data, {
     mode,
     dayKey,
     weekStart,
     weekEnd,
+    monthStart: monthBounds.start,
+    monthEnd: monthBounds.end,
     format,
     includeUpcoming,
     includeRisks,
     authorName
-  }), [data, mode, dayKey, weekStart, weekEnd, format, includeUpcoming, includeRisks, authorName]);
+  }), [data, mode, dayKey, weekStart, weekEnd, monthBounds.start, monthBounds.end, format, includeUpcoming, includeRisks, authorName]);
 
   const effectiveProjectId = projectId || (projects[0] ? String(projects[0].id) : "");
 
@@ -91,6 +94,8 @@ export function ReportView({
         dayKey,
         weekStart,
         weekEnd,
+        monthStart: monthBounds.start,
+        monthEnd: monthBounds.end,
         groupBy,
         format,
         includeUpcoming,
@@ -102,7 +107,7 @@ export function ReportView({
     } finally {
       setRemoteLoading(false);
     }
-  }, [scope, departmentId, effectiveProjectId, mode, dayKey, weekStart, weekEnd, groupBy, format, includeUpcoming, includeRisks, onToast]);
+  }, [scope, departmentId, effectiveProjectId, mode, dayKey, weekStart, weekEnd, monthBounds.start, monthBounds.end, groupBy, format, includeUpcoming, includeRisks, onToast]);
 
   useEffect(() => {
     loadRemoteReport();
@@ -251,10 +256,13 @@ export function ReportView({
                 <span className="field-label">汇报周期</span>
                 <div className="segmented full">
                   <button type="button" className={`segmented-item ${mode === "daily" ? "active" : ""}`} onClick={() => setMode("daily")}>
-                    工作日报
+                    日报
                   </button>
                   <button type="button" className={`segmented-item ${mode === "weekly" ? "active" : ""}`} onClick={() => setMode("weekly")}>
-                    工作周报
+                    周报
+                  </button>
+                  <button type="button" className={`segmented-item ${mode === "monthly" ? "active" : ""}`} onClick={() => setMode("monthly")}>
+                    月报
                   </button>
                 </div>
               </div>
@@ -273,17 +281,68 @@ export function ReportView({
                     <button type="button" className="btn btn-secondary" onClick={() => setDayKey(todayKey)}>今日</button>
                   </div>
                 </div>
-              ) : (
+              ) : mode === "weekly" ? (
                 <div className="field">
-                  <span className="field-label">统计周次</span>
-                  <div className="week-stepper" style={{ width: "100%", justifyContent: "space-between" }}>
-                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一周" onClick={() => setWeekOffset((v) => v - 1)}>
+                  <label className="field-label" htmlFor="report-week">统计周次（{selectedMonday.slice(0, 4)}年 · 点击任选整周）</label>
+                  <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-icon"
+                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      aria-label="上一周"
+                      onClick={() => setSelectedMonday((m) => shiftDayKey(m, -7))}
+                    >
                       <Icon.ChevronLeft size={15} />
                     </button>
-                    <span className="tabular" style={{ fontSize: 12.5, fontWeight: 600 }}>
-                      {weekStart.slice(5)} ~ {weekEnd.slice(5)}
-                    </span>
-                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一周" onClick={() => setWeekOffset((v) => v + 1)}>
+                    <CustomWeekPicker
+                      id="report-week"
+                      style={{ flex: 1 }}
+                      value={selectedMonday}
+                      onChange={setSelectedMonday}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-icon"
+                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      aria-label="下一周"
+                      onClick={() => setSelectedMonday((m) => shiftDayKey(m, 7))}
+                    >
+                      <Icon.ChevronRight size={15} />
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="field">
+                  <label className="field-label" htmlFor="report-month">统计月份（点击可任选年月）</label>
+                  <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-icon"
+                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      aria-label="上个月"
+                      onClick={() => {
+                        const prev = getMonthBounds(monthBounds.year, monthBounds.month - 1);
+                        setMonthKey(prev.monthKey);
+                      }}
+                    >
+                      <Icon.ChevronLeft size={15} />
+                    </button>
+                    <CustomMonthPicker
+                      id="report-month"
+                      style={{ flex: 1 }}
+                      value={monthKey}
+                      onChange={setMonthKey}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-icon"
+                      style={{ width: 32, height: 36, flexShrink: 0 }}
+                      aria-label="下个月"
+                      onClick={() => {
+                        const next = getMonthBounds(monthBounds.year, monthBounds.month + 1);
+                        setMonthKey(next.monthKey);
+                      }}
+                    >
                       <Icon.ChevronRight size={15} />
                     </button>
                   </div>
@@ -306,7 +365,7 @@ export function ReportView({
               </div>
 
               <div className="toggle-row" onClick={() => setIncludeUpcoming((v) => !v)}>
-                <span>包含{mode === "weekly" ? "下周计划" : "明日计划"}</span>
+                <span>包含{mode === "monthly" ? "下月计划" : mode === "weekly" ? "下周计划" : "明日计划"}</span>
                 <Switch checked={includeUpcoming} onChange={setIncludeUpcoming} ariaLabel="包含下阶段计划" />
               </div>
               <div className="toggle-row" onClick={() => setIncludeRisks((v) => !v)}>

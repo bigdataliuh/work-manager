@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { dateKey, dayLabel, shiftDayKey } from "../data.js";
+import { dateKey, dayLabel, getIsoWeekInfo, getMonday, shiftDayKey } from "../data.js";
 import { Icon } from "./Icons.jsx";
 
 // Shared fixed-position portal popover with smart viewport collision & upward flip.
@@ -600,5 +600,264 @@ export function Checkbox({ checked = false, onChange, readOnly = false, ariaLabe
     >
       {checked ? <Icon.Check size={11} strokeWidth={3} /> : null}
     </span>
+  );
+}
+
+/**
+ * Custom Week Picker with ISO week column, whole-week hover highlight & quick presets.
+ * value: Monday ISO date key ("YYYY-MM-DD")
+ */
+export function CustomWeekPicker({
+  id,
+  value, // monday YYYY-MM-DD
+  onChange,
+  disabled = false,
+  className = "",
+  style,
+  ariaLabel = "选择统计周次"
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef(null);
+  const popoverRef = useRef(null);
+
+  const today = useMemo(() => new Date(), []);
+  const thisMondayStr = useMemo(() => dateKey(getMonday(today)), [today]);
+  const selectedMonday = value && /^\d{4}-\d{2}-\d{2}$/.test(value) ? value : thisMondayStr;
+  const selectedSunday = shiftDayKey(selectedMonday, 6);
+  const selectedWeekInfo = useMemo(() => getIsoWeekInfo(selectedMonday), [selectedMonday]);
+
+  const initialCursor = useMemo(() => {
+    const dt = new Date(`${selectedMonday}T00:00:00`);
+    return Number.isNaN(dt.getTime())
+      ? { year: today.getFullYear(), month: today.getMonth() }
+      : { year: dt.getFullYear(), month: dt.getMonth() };
+  }, [selectedMonday, today]);
+
+  const [cursor, setCursor] = useState(initialCursor);
+
+  useEffect(() => {
+    if (open) setCursor(initialCursor);
+  }, [open, initialCursor]);
+
+  const close = useCallback(() => setOpen(false), []);
+  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+    minWidth: 308,
+    matchTriggerWidth: false,
+    maxHeight: 370
+  });
+
+  const weekRows = useMemo(() => {
+    const firstOfMonth = new Date(cursor.year, cursor.month, 1);
+    const startDow = (firstOfMonth.getDay() + 6) % 7;
+    const gridStart = new Date(cursor.year, cursor.month, 1 - startDow);
+    return Array.from({ length: 6 }, (_, rowIdx) => {
+      const mondayDt = new Date(gridStart);
+      mondayDt.setDate(gridStart.getDate() + rowIdx * 7);
+      const mondayKey = dateKey(mondayDt);
+      const iso = getIsoWeekInfo(mondayKey);
+      const days = Array.from({ length: 7 }, (_, colIdx) => {
+        const dt = new Date(mondayDt);
+        dt.setDate(mondayDt.getDate() + colIdx);
+        return { date: dt, key: dateKey(dt), inMonth: dt.getMonth() === cursor.month };
+      });
+      return { mondayKey, iso, days };
+    });
+  }, [cursor]);
+
+  function stepMonth(delta) {
+    setCursor((prev) => {
+      const dt = new Date(prev.year, prev.month + delta, 1);
+      return { year: dt.getFullYear(), month: dt.getMonth() };
+    });
+  }
+
+  function pickWeek(mondayKey) {
+    onChange?.(mondayKey);
+    close();
+  }
+
+  const shortRange = `${selectedMonday.slice(5).replace("-", "/")}~${selectedSunday.slice(5).replace("-", "/")}`;
+  const fullLabel = `${selectedWeekInfo.year}年第${selectedWeekInfo.week}周 · ${selectedMonday} ~ ${selectedSunday}`;
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        id={id}
+        type="button"
+        disabled={disabled}
+        title={fullLabel}
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        className={`cselect-trigger cselect-field ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
+        style={{ padding: "0 8px 0 9px", gap: 4, ...style }}
+        onClick={() => !disabled && setOpen((prev) => !prev)}
+      >
+        <span className="cselect-value tabular" style={{ gap: 5 }}>
+          <Icon.Calendar size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+          <span className="cselect-value-text" style={{ fontSize: 12.5 }}>
+            第{selectedWeekInfo.week}周 {shortRange}
+          </span>
+        </span>
+        <Icon.ChevronDown size={13} className={`cselect-chevron ${open ? "open" : ""}`} />
+      </button>
+
+      {open && typeof document !== "undefined"
+        ? createPortal(
+            <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择统计周次" onClick={(e) => e.stopPropagation()}>
+              <div className="cdate-presets">
+                <button type="button" className={`cdate-preset-btn ${selectedMonday === thisMondayStr ? "active" : ""}`} onClick={() => pickWeek(thisMondayStr)}>本周</button>
+                <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, -7) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, -7))}>上周</button>
+                <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, -14) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, -14))}>上上周</button>
+                <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, 7) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, 7))}>下周</button>
+              </div>
+              <div className="cdate-head">
+                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" onClick={() => stepMonth(-1)}>
+                  <Icon.ChevronLeft size={15} />
+                </button>
+                <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
+                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" onClick={() => stepMonth(1)}>
+                  <Icon.ChevronRight size={15} />
+                </button>
+              </div>
+              <div className="cweek-header">
+                <span>周次</span>
+                {["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}
+              </div>
+              <div className="cweek-rows">
+                {weekRows.map(({ mondayKey, iso, days }) => {
+                  const isSelected = mondayKey === selectedMonday;
+                  const isCurrentWeek = mondayKey === thisMondayStr;
+                  return (
+                    <button
+                      key={mondayKey}
+                      type="button"
+                      className={`cweek-row tabular ${isSelected ? "selected" : ""} ${isCurrentWeek ? "current" : ""}`}
+                      onClick={() => pickWeek(mondayKey)}
+                    >
+                      <span className="cweek-num">W{iso.week}</span>
+                      {days.map((d) => (
+                        <span key={d.key} className={`cweek-day ${d.inMonth ? "" : "outside"}`}>
+                          {d.date.getDate()}
+                        </span>
+                      ))}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
+    </>
+  );
+}
+
+/**
+ * Custom Month Picker (Year stepper + 12-month grid, zero native controls).
+ * value: "YYYY-MM"
+ */
+export function CustomMonthPicker({
+  id,
+  value = "",
+  onChange,
+  disabled = false,
+  className = "",
+  style,
+  ariaLabel = "选择统计月份"
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef(null);
+  const popoverRef = useRef(null);
+
+  const today = useMemo(() => new Date(), []);
+  const thisMonthKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
+  const prevMonthDate = useMemo(() => new Date(today.getFullYear(), today.getMonth() - 1, 1), [today]);
+  const prevMonthKey = `${prevMonthDate.getFullYear()}-${String(prevMonthDate.getMonth() + 1).padStart(2, "0")}`;
+
+  const [selYear, selMonth] = useMemo(() => {
+    const match = String(value || thisMonthKey).match(/^(\d{4})-(\d{2})$/);
+    return match ? [Number(match[1]), Number(match[2])] : [today.getFullYear(), today.getMonth() + 1];
+  }, [value, thisMonthKey, today]);
+
+  const [viewYear, setViewYear] = useState(selYear);
+
+  useEffect(() => {
+    if (open) setViewYear(selYear);
+  }, [open, selYear]);
+
+  const close = useCallback(() => setOpen(false), []);
+  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+    minWidth: 256,
+    matchTriggerWidth: false,
+    maxHeight: 280
+  });
+
+  function pickMonth(year, month) {
+    onChange?.(`${year}-${String(month).padStart(2, "0")}`);
+    close();
+  }
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        id={id}
+        type="button"
+        disabled={disabled}
+        aria-label={ariaLabel}
+        aria-expanded={open}
+        className={`cselect-trigger cselect-field ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
+        style={style}
+        onClick={() => !disabled && setOpen((prev) => !prev)}
+      >
+        <span className="cselect-value tabular">
+          <Icon.Calendar size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+          <span className="cselect-value-text">{selYear}年{String(selMonth).padStart(2, "0")}月</span>
+        </span>
+        <Icon.ChevronDown size={14} className={`cselect-chevron ${open ? "open" : ""}`} />
+      </button>
+
+      {open && typeof document !== "undefined"
+        ? createPortal(
+            <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择统计月份" onClick={(e) => e.stopPropagation()}>
+              <div className="cdate-presets">
+                <button type="button" className={`cdate-preset-btn ${value === thisMonthKey ? "active" : ""}`} onClick={() => pickMonth(today.getFullYear(), today.getMonth() + 1)}>本月</button>
+                <button type="button" className={`cdate-preset-btn ${value === prevMonthKey ? "active" : ""}`} onClick={() => pickMonth(prevMonthDate.getFullYear(), prevMonthDate.getMonth() + 1)}>上月</button>
+              </div>
+              <div className="cdate-head">
+                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" onClick={() => setViewYear((y) => y - 1)}>
+                  <Icon.ChevronLeft size={15} />
+                </button>
+                <span className="cdate-month-label tabular">{viewYear} 年</span>
+                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" onClick={() => setViewYear((y) => y + 1)}>
+                  <Icon.ChevronRight size={15} />
+                </button>
+              </div>
+              <div className="cmonth-grid">
+                {Array.from({ length: 12 }, (_, idx) => {
+                  const m = idx + 1;
+                  const key = `${viewYear}-${String(m).padStart(2, "0")}`;
+                  const isSelected = viewYear === selYear && m === selMonth;
+                  const isCurrent = key === thisMonthKey;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`cmonth-cell tabular ${isSelected ? "selected" : ""} ${isCurrent ? "today" : ""}`}
+                      onClick={() => pickMonth(viewYear, m)}
+                    >
+                      {m}月
+                    </button>
+                  );
+                })}
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
+    </>
   );
 }
