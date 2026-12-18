@@ -3,6 +3,23 @@ import { createDepartment, deleteDepartment, updateDepartment } from "../sync.js
 import { CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 
+function collectDescendantIds(departments, rootId) {
+  const excluded = new Set([Number(rootId)]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const d of departments || []) {
+      const id = Number(d.id);
+      const pid = d.parentId ? Number(d.parentId) : null;
+      if (pid && excluded.has(pid) && !excluded.has(id)) {
+        excluded.add(id);
+        grew = true;
+      }
+    }
+  }
+  return excluded;
+}
+
 export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRefreshUsers, onAskConfirm, onToast }) {
   const [name, setName] = useState("");
   const [parentId, setParentId] = useState("");
@@ -11,6 +28,7 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
   const [editingId, setEditingId] = useState(null);
   const [editName, setEditName] = useState("");
   const [editParentId, setEditParentId] = useState("");
+  const [editDescription, setEditDescription] = useState("");
 
   async function handleCreate(event) {
     event.preventDefault();
@@ -41,7 +59,8 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
     try {
       await updateDepartment(deptId, {
         name: editName.trim(),
-        parentId: editParentId ? Number(editParentId) : null
+        parentId: editParentId ? Number(editParentId) : null,
+        description: editDescription.trim()
       });
       setEditingId(null);
       await onRefreshDepartments?.();
@@ -55,9 +74,15 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
   }
 
   function handleDelete(dept) {
+    const childCount = departments.filter((d) => Number(d.parentId) === Number(dept.id)).length;
+    const details = [
+      dept.memberCount ? `当前下属 ${dept.memberCount} 名成员将变为「未分配部门」` : "当前无直属成员",
+      childCount ? `${childCount} 个下级子部门将自动提升为一级部门` : "",
+      "绑定到该部门的钉钉机器人将自动暂停"
+    ].filter(Boolean).join("；");
     onAskConfirm?.({
       title: `删除部门「${dept.name}」`,
-      message: "删除后，该部门下的成员不会被删除，但会变为「未分配部门」状态。确认删除？",
+      message: `${details}（如果该部门下仍有部门管理员账号，请先在「团队账号」中调整归属）。确认删除？`,
       confirmLabel: "确认删除",
       confirmTone: "danger",
       onConfirm: async () => {
@@ -136,53 +161,66 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
           </div>
         ) : (
           <div>
-            {departments.map((dept) => (
-              <div key={dept.id} className="admin-table-row">
-                {editingId === dept.id ? (
-                  <form style={{ display: "flex", gap: 6, flex: 1, flexWrap: "wrap", alignItems: "center" }} onSubmit={(e) => handleSaveEdit(e, dept.id)}>
-                    <input className="field-input" style={{ height: 30, flex: 1, minWidth: 140 }} value={editName} autoFocus onChange={(e) => setEditName(e.target.value)} />
-                    <CustomSelect
-                      variant="sm"
-                      style={{ width: 160 }}
-                      value={editParentId}
-                      onChange={setEditParentId}
-                      options={[
-                        { value: "", label: "一级部门" },
-                        ...departments.filter((d) => d.id !== dept.id).map((d) => ({ value: String(d.id), label: d.name }))
-                      ]}
-                      ariaLabel="上级部门"
-                    />
-                    <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>保存</button>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingId(null)}>取消</button>
-                  </form>
-                ) : (
-                  <>
-                    <div>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                        <strong style={{ fontSize: 13.5 }}>{dept.name}</strong>
-                        <span className="badge badge-neutral tabular">{dept.memberCount || 0} 人</span>
-                        {dept.parentId ? <span className="badge badge-neutral">上级：{deptNameById(dept.parentId)}</span> : null}
+            {departments.map((dept) => {
+              const forbiddenParents = editingId === dept.id ? collectDescendantIds(departments, dept.id) : null;
+              return (
+                <div key={dept.id} className="admin-table-row">
+                  {editingId === dept.id ? (
+                    <form style={{ display: "flex", flexDirection: "column", gap: 6, flex: 1 }} onSubmit={(e) => handleSaveEdit(e, dept.id)}>
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        <input className="field-input" style={{ height: 30, flex: 1, minWidth: 140 }} value={editName} autoFocus onChange={(e) => setEditName(e.target.value)} placeholder="部门名称" />
+                        <CustomSelect
+                          variant="sm"
+                          style={{ width: 170 }}
+                          value={editParentId}
+                          onChange={setEditParentId}
+                          options={[
+                            { value: "", label: "一级部门" },
+                            ...departments.filter((d) => !forbiddenParents.has(Number(d.id))).map((d) => ({ value: String(d.id), label: d.name }))
+                          ]}
+                          ariaLabel="上级部门"
+                        />
+                        <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !editName.trim()}>保存</button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingId(null)}>取消</button>
                       </div>
-                      {dept.description ? <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>{dept.description}</div> : null}
-                    </div>
-                    <div style={{ display: "flex", gap: 6 }}>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => {
-                          setEditingId(dept.id);
-                          setEditName(dept.name);
-                          setEditParentId(dept.parentId ? String(dept.parentId) : "");
-                        }}
-                      >
-                        编辑
-                      </button>
-                      <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(dept)}>删除</button>
-                    </div>
-                  </>
-                )}
-              </div>
-            ))}
+                      <input
+                        className="field-input"
+                        style={{ height: 30, fontSize: 12.5 }}
+                        value={editDescription}
+                        onChange={(e) => setEditDescription(e.target.value)}
+                        placeholder="部门职责说明（可选）"
+                      />
+                    </form>
+                  ) : (
+                    <>
+                      <div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                          <strong style={{ fontSize: 13.5 }}>{dept.name}</strong>
+                          <span className="badge badge-neutral tabular">{dept.memberCount || 0} 人</span>
+                          {dept.parentId ? <span className="badge badge-neutral">上级：{deptNameById(dept.parentId)}</span> : null}
+                        </div>
+                        {dept.description ? <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>{dept.description}</div> : null}
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => {
+                            setEditingId(dept.id);
+                            setEditName(dept.name);
+                            setEditParentId(dept.parentId ? String(dept.parentId) : "");
+                            setEditDescription(dept.description || "");
+                          }}
+                        >
+                          编辑
+                        </button>
+                        <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(dept)}>删除</button>
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            })}
           </div>
         )}
       </div>

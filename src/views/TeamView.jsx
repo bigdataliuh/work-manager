@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getTeamOverview } from "../sync.js";
 import { CustomSelect } from "../components/FormControls.jsx";
 import { AnalyticsPanel } from "../components/AnalyticsPanel.jsx";
@@ -53,13 +53,27 @@ function summarizeMembers(list) {
   };
 }
 
+function isSupportTitle(title) {
+  return /助理|秘书|实习/.test(String(title || ""));
+}
+
+function isExecutiveUser(user) {
+  if (!user) return false;
+  if (user.isSuperAdmin && !user.departmentId) return true;
+  const title = String(user.jobTitle || "");
+  if (isSupportTitle(title)) return false;
+  return title.includes("董事长") || title.includes("总经理") || title.includes("财务总监") || title.includes("副总经理");
+}
+
 function titleRank(user) {
   const title = String(user.jobTitle || "");
-  if (title.includes("董事长")) return 10;
-  if (title === "总经理" || (title.includes("总经理") && !title.includes("副"))) return 15;
+  const support = isSupportTitle(title);
+  if (!support && title.includes("董事长")) return 10;
+  if (!support && (title === "总经理" || (title.includes("总经理") && !title.includes("副")))) return 15;
   if (user.isSuperAdmin && !user.departmentId) return 18;
-  if (title.includes("副总经理") || title.includes("财务总监")) return 20;
+  if (!support && (title.includes("副总经理") || title.includes("财务总监"))) return 20;
   if (
+    !support &&
     user.deptRole === "manager" &&
     (
       title.includes("市场总监") ||
@@ -109,11 +123,14 @@ function buildOrgForest(departments, members) {
     });
   }
 
+  const executives = [];
   const unassigned = [];
   for (const item of members || []) {
     const did = item.user?.departmentId ? Number(item.user.departmentId) : null;
     if (did && byId.has(did)) {
       byId.get(did).directMembers.push(item);
+    } else if (isExecutiveUser(item.user)) {
+      executives.push(item);
     } else {
       unassigned.push(item);
     }
@@ -147,8 +164,6 @@ function buildOrgForest(departments, members) {
   };
   for (const r of roots) computeSubtree(r, 0, []);
 
-  // For non-super-admins (e.g. a department VP), prune branches with zero visible members
-  // and lift the highest non-empty nodes to roots so the tree focuses cleanly on their org.
   const pruneEmpty = (nodes) => {
     const kept = [];
     for (const n of nodes) {
@@ -160,7 +175,7 @@ function buildOrgForest(departments, members) {
     return kept;
   };
 
-  return { roots, byId, unassigned, pruneEmpty };
+  return { roots, byId, executives, unassigned, pruneEmpty };
 }
 
 function collectDepartmentSections(node, depth = 0, out = []) {
@@ -196,7 +211,7 @@ function roleTagForMember(user) {
   return null;
 }
 
-function MemberRow({ item, currentUserId, showDept, onSelectWorkspace }) {
+const MemberRow = React.memo(function MemberRow({ item, currentUserId, showDept, onSelectWorkspace }) {
   const isSelf = item.user.id === currentUserId;
   const weekPct = item.weekPlanTotal ? Math.round((item.weekPlanDone / item.weekPlanTotal) * 100) : 0;
   const roleTag = roleTagForMember(item.user);
@@ -287,7 +302,7 @@ function MemberRow({ item, currentUserId, showDept, onSelectWorkspace }) {
       </div>
     </div>
   );
-}
+});
 
 export function TeamView({
   todayKey,
@@ -296,19 +311,45 @@ export function TeamView({
   currentUser,
   isSuperAdmin,
   departments = [],
+  persistedStateRef = null,
   onSelectWorkspace,
   onGoToDepartmentReport,
   onToast
 }) {
+  const initialSaved = persistedStateRef?.current || {};
   const [members, setMembers] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [viewMode, setViewMode] = useState(loadSavedViewMode); // tree | list | cards
-  const [selectedNode, setSelectedNode] = useState("all"); // all | dept:<id> | unassigned
+  const [analyticsRefreshTick, setAnalyticsRefreshTick] = useState(0);
+  const [viewMode, setViewMode] = useState(() => initialSaved.viewMode || loadSavedViewMode()); // tree | list | cards | analytics
+  const [selectedNode, setSelectedNode] = useState(() => initialSaved.selectedNode || "all"); // all | dept:<id> | exec | unassigned
   const [expandedIds, setExpandedIds] = useState(() => new Set());
   const [collapsedSections, setCollapsedSections] = useState(() => new Set());
-  const [query, setQuery] = useState("");
-  const [activityFilter, setActivityFilter] = useState("all"); // all | active | risk
-  const [sortBy, setSortBy] = useState("load"); // load | blocked | overdue | name
+  const [query, setQuery] = useState(() => initialSaved.search || "");
+  const [activityFilter, setActivityFilter] = useState(() => initialSaved.filter || "all"); // all | active | risk
+  const [sortBy, setSortBy] = useState(() => initialSaved.sortBy || "load"); // load | blocked | overdue | name
+  const scrollContainerRef = useRef(null);
+
+  // Persist UI state across subordinate workspace visits
+  useEffect(() => {
+    if (!persistedStateRef) return;
+    persistedStateRef.current = {
+      ...(persistedStateRef.current || {}),
+      viewMode,
+      selectedNode,
+      filter: activityFilter,
+      sortBy,
+      search: query
+    };
+  }, [persistedStateRef, viewMode, selectedNode, activityFilter, sortBy, query]);
+
+  useEffect(() => {
+    const savedScroll = persistedStateRef?.current?.scrollTop || 0;
+    if (savedScroll > 0 && scrollContainerRef.current) {
+      window.requestAnimationFrame(() => {
+        if (scrollContainerRef.current) scrollContainerRef.current.scrollTop = savedScroll;
+      });
+    }
+  }, [persistedStateRef]);
 
   const changeViewMode = useCallback((mode) => {
     setViewMode(mode);
@@ -330,6 +371,7 @@ export function TeamView({
 
   const refresh = useCallback(async () => {
     setLoading(true);
+    setAnalyticsRefreshTick((t) => t + 1);
     try {
       const list = await getTeamOverview({ today: todayKey, weekStart, weekEnd });
       setMembers(list);
@@ -348,8 +390,6 @@ export function TeamView({
     refresh();
   }, [refresh]);
 
-  // Base search + activity filter applied before building tree rollups for display,
-  // while keeping full counts on the tree so managers always see the real org structure.
   const fullOrg = useMemo(() => {
     const forest = buildOrgForest(departments, members);
     const visibleRoots = isSuperAdmin ? forest.roots : forest.pruneEmpty(forest.roots);
@@ -372,8 +412,8 @@ export function TeamView({
 
   const selectedDeptId = selectedNode.startsWith("dept:") ? Number(selectedNode.slice(5)) : null;
 
-  // Members within the currently selected org branch (before search/activity filter -> for branch KPIs)
   const scopedMembers = useMemo(() => {
+    if (selectedNode === "exec") return fullOrg.executives;
     if (selectedNode === "unassigned") return fullOrg.unassigned;
     if (selectedDeptId && fullOrg.byId.has(selectedDeptId)) {
       return fullOrg.byId.get(selectedDeptId).allMembers;
@@ -383,23 +423,32 @@ export function TeamView({
 
   const kpis = useMemo(() => summarizeMembers(scopedMembers), [scopedMembers]);
 
-  // Filtered + sorted flat member list (used in list & cards modes)
   const filteredFlat = useMemo(() => {
     return scopedMembers
       .filter(matchesFilters)
       .sort((a, b) => compareMembers(a, b, sortBy));
   }, [scopedMembers, matchesFilters, sortBy]);
 
-  // Grouped hierarchical sections for "架构树" right-hand pane
   const treeSections = useMemo(() => {
     const rawSections = [];
-    if (selectedNode === "unassigned") {
+    if (selectedNode === "exec") {
       rawSections.push({
-        key: "unassigned",
+        key: "exec",
         deptId: null,
         title: "公司管理层",
         path: ["公司管理层"],
         description: "公司高层管理团队",
+        depth: 0,
+        members: fullOrg.executives,
+        hasChildren: false
+      });
+    } else if (selectedNode === "unassigned") {
+      rawSections.push({
+        key: "unassigned",
+        deptId: null,
+        title: "未分配部门",
+        path: ["未分配部门"],
+        description: "暂未归属具体部门的成员",
         depth: 0,
         members: fullOrg.unassigned,
         hasChildren: false
@@ -407,20 +456,32 @@ export function TeamView({
     } else if (selectedDeptId && fullOrg.byId.has(selectedDeptId)) {
       collectDepartmentSections(fullOrg.byId.get(selectedDeptId), 0, rawSections);
     } else {
-      if (fullOrg.unassigned.length) {
+      if (fullOrg.executives.length) {
         rawSections.push({
-          key: "unassigned",
+          key: "exec",
           deptId: null,
           title: "公司管理层",
           path: ["公司管理层"],
           description: "公司高层管理团队",
           depth: 0,
-          members: fullOrg.unassigned,
+          members: fullOrg.executives,
           hasChildren: false
         });
       }
       for (const root of fullOrg.visibleRoots) {
         collectDepartmentSections(root, 0, rawSections);
+      }
+      if (fullOrg.unassigned.length) {
+        rawSections.push({
+          key: "unassigned",
+          deptId: null,
+          title: "未分配部门",
+          path: ["未分配部门"],
+          description: "暂未归属具体部门的成员",
+          depth: 0,
+          members: fullOrg.unassigned,
+          hasChildren: false
+        });
       }
     }
 
@@ -438,7 +499,6 @@ export function TeamView({
       })
       .filter((sec) => {
         if (hasFilter) return sec.matchedMembers.length > 0;
-        // Without filter, skip pure container headings that have 0 direct members only if they have no children
         return sec.members.length > 0 || sec.hasChildren;
       });
   }, [selectedNode, selectedDeptId, fullOrg, query, activityFilter, matchesFilters, sortBy]);
@@ -448,10 +508,10 @@ export function TeamView({
     [treeSections]
   );
 
-  // Show the left tree sidebar whenever there is a real department tree (>1 department or children)
   const hasOrgTree = fullOrg.visibleRoots.length > 1 || fullOrg.visibleRoots.some((r) => r.children.length > 0);
   const selectedLabel = useMemo(() => {
-    if (selectedNode === "unassigned") return "公司管理层";
+    if (selectedNode === "exec") return "公司管理层";
+    if (selectedNode === "unassigned") return "未分配部门";
     if (selectedDeptId && fullOrg.byId.has(selectedDeptId)) {
       return fullOrg.byId.get(selectedDeptId).path.join(" / ");
     }
@@ -536,7 +596,6 @@ export function TeamView({
     );
   });
 
-  // Flat indented options for the department dropdown (used in list/cards mode)
   const deptSelectOptions = useMemo(() => {
     const opts = [{ value: "all", label: isSuperAdmin ? "全公司部门" : `${currentUser?.departmentName || "全部可见"}（含子部门）` }];
     const walk = (nodes, depth = 0) => {
@@ -547,19 +606,34 @@ export function TeamView({
       }
     };
     walk(fullOrg.visibleRoots, 0);
+    if (fullOrg.executives.length) {
+      opts.push({ value: "exec", label: `公司管理层 (${fullOrg.executives.length}人)` });
+    }
     if (fullOrg.unassigned.length) {
-      opts.push({ value: "unassigned", label: `公司管理层 (${fullOrg.unassigned.length}人)` });
+      opts.push({ value: "unassigned", label: `未分配部门 (${fullOrg.unassigned.length}人)` });
     }
     return opts;
   }, [fullOrg, isSuperAdmin, currentUser]);
 
+  const analyticsDeptParam = selectedNode === "unassigned" || selectedNode === "exec"
+    ? "unassigned"
+    : selectedDeptId;
+
   return (
-    <div className="stage-scroll">
+    <div
+      className="stage-scroll"
+      ref={scrollContainerRef}
+      onScroll={(e) => {
+        if (persistedStateRef?.current) {
+          persistedStateRef.current.scrollTop = e.currentTarget.scrollTop;
+        }
+      }}
+    >
       <div className="stage-container">
-        {/* KPI Strip (dynamically reflects selected org branch) */}
+        {/* KPI Strip */}
         <div className="kpi-grid">
           <div className="card kpi-card">
-            <span className="kpi-label"><Icon.Users size={14} /> {selectedNode === "all" ? (isSuperAdmin ? "可见成员" : `${currentUser?.departmentName || "本部门"}成员`) : "当前部门成员"}</span>
+            <span className="kpi-label"><Icon.Users size={14} /> {selectedNode === "all" ? (isSuperAdmin ? "可见成员" : `${currentUser?.departmentName || "本部门"}成员`) : "当前范围成员"}</span>
             <span className="kpi-value tabular">{kpis.memberCount}</span>
           </div>
           <div className="card kpi-card">
@@ -581,7 +655,7 @@ export function TeamView({
           </div>
         </div>
 
-        {/* Unified Toolbar: View Switcher + Search + Quick Filter + Sort + Report */}
+        {/* Unified Toolbar */}
         <div className="team-toolbar">
           <div className="team-toolbar-left">
             <div className="segmented" role="tablist" aria-label="团队展示视图">
@@ -623,22 +697,24 @@ export function TeamView({
               </button>
             </div>
 
-            <div className="search-box">
-              <Icon.Search size={14} className="search-box-icon" />
-              <input
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-                placeholder="搜索成员、职位、部门或任务…"
-                aria-label="搜索团队成员"
-              />
-              {query ? (
-                <button type="button" className="search-box-clear" aria-label="清空搜索" onClick={() => setQuery("")}>
-                  <Icon.X size={13} />
-                </button>
-              ) : null}
-            </div>
+            {viewMode !== "analytics" ? (
+              <div className="search-box">
+                <Icon.Search size={14} className="search-box-icon" />
+                <input
+                  value={query}
+                  onChange={(event) => setQuery(event.target.value)}
+                  placeholder="搜索成员、职位、部门或任务…"
+                  aria-label="搜索团队成员"
+                />
+                {query ? (
+                  <button type="button" className="search-box-clear" aria-label="清空搜索" onClick={() => setQuery("")}>
+                    <Icon.X size={13} />
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
 
-            {viewMode !== "tree" && hasOrgTree ? (
+            {viewMode !== "tree" && (hasOrgTree || fullOrg.executives.length > 0 || fullOrg.unassigned.length > 0) ? (
               <CustomSelect
                 variant="compact"
                 value={selectedNode}
@@ -648,22 +724,24 @@ export function TeamView({
               />
             ) : null}
 
-            <div className="team-filter-pills">
-              {[
-                { key: "all", label: "全部" },
-                { key: "active", label: "仅看有任务" },
-                { key: "risk", label: "阻塞/逾期" }
-              ].map((pill) => (
-                <button
-                  key={pill.key}
-                  type="button"
-                  className={`pill-btn ${activityFilter === pill.key ? "active" : ""}`}
-                  onClick={() => setActivityFilter(pill.key)}
-                >
-                  {pill.label}
-                </button>
-              ))}
-            </div>
+            {viewMode !== "analytics" ? (
+              <div className="team-filter-pills">
+                {[
+                  { key: "all", label: "全部" },
+                  { key: "active", label: "仅看有任务" },
+                  { key: "risk", label: "阻塞/逾期" }
+                ].map((pill) => (
+                  <button
+                    key={pill.key}
+                    type="button"
+                    className={`pill-btn ${activityFilter === pill.key ? "active" : ""}`}
+                    onClick={() => setActivityFilter(pill.key)}
+                  >
+                    {pill.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
 
           <div className="team-toolbar-right">
@@ -674,18 +752,20 @@ export function TeamView({
             >
               <Icon.FileText size={14} /> {selectedDeptId ? "生成本部门周报" : "一键生成汇总周报"}
             </button>
-            <CustomSelect
-              variant="compact"
-              value={sortBy}
-              onChange={setSortBy}
-              options={[
-                { value: "load", label: "按今日负荷排序" },
-                { value: "blocked", label: "按阻塞告警排序" },
-                { value: "overdue", label: "按逾期风险排序" },
-                { value: "name", label: "按姓名排序" }
-              ]}
-              ariaLabel="排序方式"
-            />
+            {viewMode !== "analytics" ? (
+              <CustomSelect
+                variant="compact"
+                value={sortBy}
+                onChange={setSortBy}
+                options={[
+                  { value: "load", label: "按今日负荷排序" },
+                  { value: "blocked", label: "按阻塞告警排序" },
+                  { value: "overdue", label: "按逾期风险排序" },
+                  { value: "name", label: "按姓名排序" }
+                ]}
+                ariaLabel="排序方式"
+              />
+            ) : null}
             <button type="button" className="btn btn-secondary" onClick={refresh} disabled={loading}>
               <Icon.Refresh size={14} /> 刷新
             </button>
@@ -695,7 +775,9 @@ export function TeamView({
         {viewMode === "analytics" ? (
           <AnalyticsPanel
             todayKey={todayKey}
-            departmentId={selectedNode.startsWith("dept:") ? Number(selectedNode.slice(5)) : null}
+            departmentId={analyticsDeptParam}
+            scopeLabel={selectedLabel}
+            refreshSignal={analyticsRefreshTick}
             onToast={onToast}
           />
         ) : loading && !members.length ? (
@@ -733,7 +815,6 @@ export function TeamView({
                 </div>
 
                 <div className="org-tree-body">
-                  {/* Root node: Whole company or manager's full scope */}
                   <div
                     className={`org-tree-node org-tree-root ${selectedNode === "all" ? "active" : ""}`}
                     onClick={() => setSelectedNode("all")}
@@ -755,10 +836,32 @@ export function TeamView({
 
                   {renderTreeNodes(fullOrg.visibleRoots, 0)}
 
+                  {fullOrg.executives.length > 0 ? (
+                    <div
+                      className={`org-tree-node ${selectedNode === "exec" ? "active" : ""}`}
+                      style={{ paddingLeft: 10, marginTop: 4, borderTop: "1px dashed var(--border-subtle)", paddingTop: 8 }}
+                      onClick={() => setSelectedNode("exec")}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedNode("exec");
+                        }
+                      }}
+                    >
+                      <span className="org-tree-caret-spacer" />
+                      <span className="org-tree-name">公司管理层</span>
+                      <span className="org-tree-meta tabular">
+                        <span className="org-tree-count">{fullOrg.executives.length}</span>
+                      </span>
+                    </div>
+                  ) : null}
+
                   {fullOrg.unassigned.length > 0 ? (
                     <div
                       className={`org-tree-node ${selectedNode === "unassigned" ? "active" : ""}`}
-                      style={{ paddingLeft: 10, marginTop: 4, borderTop: "1px dashed var(--border-subtle)", paddingTop: 8 }}
+                      style={{ paddingLeft: 10, marginTop: 2 }}
                       onClick={() => setSelectedNode("unassigned")}
                       role="button"
                       tabIndex={0}
@@ -770,7 +873,7 @@ export function TeamView({
                       }}
                     >
                       <span className="org-tree-caret-spacer" />
-                      <span className="org-tree-name">公司管理层</span>
+                      <span className="org-tree-name">未分配部门</span>
                       <span className="org-tree-meta tabular">
                         <span className="org-tree-count">{fullOrg.unassigned.length}</span>
                       </span>
@@ -788,7 +891,7 @@ export function TeamView({
                   <span className="badge badge-neutral tabular">{totalTreeMatched} 人</span>
                   {selectedNode !== "all" ? (
                     <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedNode("all")}>
-                      返回全公司
+                      {isSuperAdmin ? "返回全公司" : "返回全部可见"}
                     </button>
                   ) : null}
                 </div>

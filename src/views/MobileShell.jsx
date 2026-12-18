@@ -8,6 +8,7 @@ export function MobileShell({
   currentUser,
   workspaceUser,
   isAdmin,
+  readOnly = false,
   adminUsers,
   projects = [],
   view,
@@ -30,6 +31,10 @@ export function MobileShell({
   onOpenPlanDrawer,
   onToggleItemDone,
   onQuickAddPlan,
+  onAddInboxItem,
+  onToggleInboxItem,
+  onDeleteInboxItem,
+  onConvertInboxToTask,
   onCarryOverAll,
   onSwitchWorkspace,
   onLoadSample,
@@ -41,30 +46,57 @@ export function MobileShell({
   banners
 }) {
   const [showSearch, setShowSearch] = useState(false);
-  const [quickTaskId, setQuickTaskId] = useState("");
+  const [quickTaskId, setQuickTaskId] = useState("__inbox__");
   const [quickText, setQuickText] = useState("");
 
   const mobileDayObj = new Date(`${mobileDay}T00:00:00`);
   const monday = getMonday(mobileDayObj);
-  const days = useMemo(() => Array.from({ length: 7 }, (_, i) => {
-    const d = new Date(monday);
-    d.setDate(d.getDate() + i);
-    return d;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }), [dateKey(monday)]);
+  const mondayStr = dateKey(monday);
+  const days = useMemo(() => {
+    const base = new Date(`${mondayStr}T00:00:00`);
+    return Array.from({ length: 7 }, (_, i) => {
+      const d = new Date(base);
+      d.setDate(d.getDate() + i);
+      return d;
+    });
+  }, [mondayStr]);
 
-  const effectiveTaskId = (quickTaskId && data.tasks.some((t) => t.id === quickTaskId))
-    ? quickTaskId
-    : (data.tasks[0]?.id || "");
+  const activeTasks = useMemo(
+    () => (data.tasks || []).filter((t) => t.status !== "已完成"),
+    [data.tasks]
+  );
 
+  const effectiveTaskId = quickTaskId === "__inbox__"
+    ? "__inbox__"
+    : (quickTaskId && activeTasks.some((t) => t.id === quickTaskId) ? quickTaskId : "__inbox__");
+
+  // Decouple Mobile Today from Tasks tab's category filter so Today never silently drops plans
   const dayGroups = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     const planned = [];
-    for (const task of filteredTasks) {
+    for (const task of data.tasks || []) {
       const items = getCellItems(task, mobileDay);
-      if (items?.length) planned.push({ task, items });
+      if (!items?.length) continue;
+      if (q) {
+        const hit = task.name.toLowerCase().includes(q) || items.some((i) => (i.title || "").toLowerCase().includes(q) || (i.content || "").toLowerCase().includes(q));
+        if (!hit) continue;
+      }
+      planned.push({ task, items });
     }
     return planned;
-  }, [filteredTasks, mobileDay]);
+  }, [data.tasks, mobileDay, searchQuery]);
+
+  const isSelectedToday = mobileDay === todayKey;
+
+  const activeInbox = useMemo(() => {
+    if (!isSelectedToday) return [];
+    const q = searchQuery.trim().toLowerCase();
+    return (data.inbox || []).filter((item) => {
+      if (item.done && item.doneDay !== todayKey && (item.doneDay || item.day !== todayKey)) return false;
+      if (q && !String(item.text || "").toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [data.inbox, isSelectedToday, todayKey, searchQuery]);
 
   const dayStat = useMemo(() => {
     let total = 0;
@@ -73,8 +105,12 @@ export function MobileShell({
       total += g.items.length;
       done += g.items.filter((i) => i.done).length;
     }
+    for (const item of activeInbox) {
+      total += 1;
+      if (item.done) done += 1;
+    }
     return { total, done };
-  }, [dayGroups]);
+  }, [dayGroups, activeInbox]);
 
   const dayHasPlan = useMemo(() => {
     const set = new Set();
@@ -85,19 +121,24 @@ export function MobileShell({
     return set;
   }, [days, data.tasks]);
 
-  const isSelectedToday = mobileDay === todayKey;
   const pastUnfinished = useMemo(
-    () => (isSelectedToday ? collectUnfinishedPastPlans(data.tasks, todayKey, 7) : []),
+    () => (isSelectedToday ? collectUnfinishedPastPlans(data.tasks, todayKey, 14) : []),
     [isSelectedToday, data.tasks, todayKey]
   );
 
   function handleQuickSubmit(event) {
     event.preventDefault();
-    if (!quickText.trim() || !effectiveTaskId) return;
-    onQuickAddPlan(effectiveTaskId, mobileDay, quickText.trim());
+    if (readOnly || !quickText.trim()) return;
+    if (effectiveTaskId === "__inbox__") {
+      onAddInboxItem?.(quickText.trim(), mobileDay);
+    } else {
+      onQuickAddPlan(effectiveTaskId, mobileDay, quickText.trim());
+    }
     setQuickText("");
   }
 
+  const isDayView = view === "today" || view === "week";
+  const showSearchButton = isDayView || view === "tasks";
   const syncDotCls = sync.status === "ok" ? "ok" : sync.status === "error" || sync.status === "conflict" ? "error" : "syncing";
 
   return (
@@ -122,27 +163,30 @@ export function MobileShell({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-          {view === "today" || view === "tasks" ? (
+          {showSearchButton ? (
             <button
               type="button"
               className="btn btn-ghost btn-icon btn-sm"
+              style={searchQuery ? { color: "var(--accent)" } : undefined}
               aria-label="搜索"
               onClick={() => setShowSearch((prev) => !prev)}
             >
               <Icon.Search size={17} />
             </button>
           ) : null}
-          {view === "today" && !isSelectedToday ? (
+          {isDayView && !isSelectedToday ? (
             <button type="button" className="btn btn-secondary btn-sm" onClick={() => setMobileDay(todayKey)}>回今日</button>
           ) : null}
-          <button
-            type="button"
-            className="btn btn-ghost btn-icon btn-sm"
-            aria-label="AI 助手"
-            onClick={onOpenAiAssistant}
-          >
-            <Icon.Sparkles size={17} style={{ color: "#7c3aed" }} />
-          </button>
+          {!readOnly ? (
+            <button
+              type="button"
+              className="btn btn-ghost btn-icon btn-sm"
+              aria-label="AI 助手"
+              onClick={onOpenAiAssistant}
+            >
+              <Icon.Sparkles size={17} style={{ color: "var(--ai-accent, #7c3aed)" }} />
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn btn-ghost btn-icon btn-sm notif-btn"
@@ -155,20 +199,25 @@ export function MobileShell({
         </div>
       </header>
 
-      {showSearch && (view === "today" || view === "tasks") ? (
-        <div style={{ padding: "8px 14px", background: "var(--surface)", borderBottom: "1px solid var(--border)" }}>
+      {(showSearch || searchQuery) && showSearchButton ? (
+        <div style={{ padding: "8px 14px", background: "var(--surface)", borderBottom: "1px solid var(--border)", display: "flex", gap: 6, alignItems: "center" }}>
           <input
             className="field-input"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="搜索任务或计划内容…"
-            autoFocus
+            autoFocus={showSearch}
           />
+          {searchQuery ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => { setSearchQuery(""); setShowSearch(false); }}>
+              清空
+            </button>
+          ) : null}
         </div>
       ) : null}
 
       {/* Mobile View: Today / Day Plan */}
-      {view === "today" || view === "week" ? (
+      {isDayView ? (
         <>
           <div className="mobile-day-strip">
             <button
@@ -225,51 +274,90 @@ export function MobileShell({
               </div>
             </div>
 
-            {pastUnfinished.length > 0 ? (
+            {!readOnly && pastUnfinished.length > 0 ? (
               <div className="card carryover-card" style={{ padding: "10px 12px", marginBottom: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-                <span style={{ fontSize: 12.5, fontWeight: 600 }}>近 7 天有 {pastUnfinished.length} 项未完成</span>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => onCarryOverAll?.(pastUnfinished, todayKey)}>
+                <span style={{ fontSize: 12.5, fontWeight: 600 }}>近 14 天有 {pastUnfinished.length} 项未完成</span>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => onCarryOverAll?.(pastUnfinished, todayKey, 14)}>
                   顺延到今日
                 </button>
               </div>
             ) : null}
 
-            {data.tasks.length > 0 ? (
+            {!readOnly ? (
               <form className="card" style={{ padding: 10, marginBottom: 12, display: "flex", flexDirection: "column", gap: 8 }} onSubmit={handleQuickSubmit}>
                 <CustomSelect
                   value={effectiveTaskId}
                   onChange={setQuickTaskId}
-                  options={data.tasks.map((t) => ({ value: t.id, label: t.name, color: catColor(t.category, data.categoryColors) }))}
-                  ariaLabel="选择任务"
+                  options={[
+                    { value: "__inbox__", label: "⚡ 随手记（免建任务）" },
+                    ...activeTasks.map((t) => ({ value: t.id, label: t.name, color: catColor(t.category, data.categoryColors) }))
+                  ]}
+                  ariaLabel="选择归属位置"
                 />
                 <div style={{ display: "flex", gap: 6 }}>
                   <input
                     className="field-input"
                     value={quickText}
                     onChange={(e) => setQuickText(e.target.value)}
-                    placeholder={`快速记录${isSelectedToday ? "今日" : "当日"}计划…`}
+                    placeholder={effectiveTaskId === "__inbox__" ? "随手记一件小事…" : `快速记录${isSelectedToday ? "今日" : "当日"}计划…`}
                   />
                   <button type="submit" className="btn btn-primary" disabled={!quickText.trim()}>添加</button>
                 </div>
               </form>
             ) : null}
 
-            {!dayGroups.length ? (
+            {activeInbox.length > 0 ? (
+              <div className="card" style={{ marginBottom: 10, padding: "10px 12px" }}>
+                <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6, display: "flex", alignItems: "center", gap: 5 }}>
+                  <Icon.Inbox size={13} /> 随手记 ({activeInbox.filter((i) => !i.done).length} 待办)
+                </div>
+                {activeInbox.map((item) => (
+                  <div key={item.id} className="plan-check-row">
+                    <button
+                      type="button"
+                      disabled={readOnly}
+                      className={`check-circle ${item.done ? "done" : ""}`}
+                      aria-label={item.done ? "取消完成" : "标记完成"}
+                      onClick={() => onToggleInboxItem?.(item.id)}
+                    >
+                      {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
+                    </button>
+                    <div className="plan-row-copy">
+                      <div className={`plan-row-title ${item.done ? "done" : ""}`}>{item.text}</div>
+                    </div>
+                    {!readOnly ? (
+                      <div style={{ display: "flex", gap: 2 }}>
+                        {!item.done ? (
+                          <button type="button" className="btn btn-ghost btn-sm" style={{ padding: "0 6px" }} onClick={() => onConvertInboxToTask?.(item)}>
+                            转任务
+                          </button>
+                        ) : null}
+                        <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="删除" onClick={() => onDeleteInboxItem?.(item.id)}>
+                          <Icon.X size={13} />
+                        </button>
+                      </div>
+                    ) : null}
+                  </div>
+                ))}
+              </div>
+            ) : null}
+
+            {!dayGroups.length && !activeInbox.length ? (
               <div className="card">
                 <EmptyState
                   icon={<Icon.Target size={22} />}
                   title={data.tasks.length ? `${isSelectedToday ? "今天" : "当日"}暂无计划` : "还没有任务"}
-                  description={data.tasks.length ? "在上方输入框里可以极速添加，或切到「任务」页查看全部事项。" : "先创建一个任务或载入示例体验吧。"}
-                  actions={(
+                  description={readOnly ? "该成员当日暂无排期。" : (data.tasks.length ? "在上方输入框里可以极速添加，或切到「任务」页查看全部事项。" : "先创建一个任务或载入示例体验吧。")}
+                  actions={!readOnly ? (
                     <>
                       <button type="button" className="btn btn-primary" onClick={onOpenCreateTask}><Icon.Plus size={14} /> 新建任务</button>
                       {!data.tasks.length ? <button type="button" className="btn btn-secondary" onClick={onLoadSample}>载入示例</button> : null}
                     </>
-                  )}
+                  ) : null}
                 />
               </div>
             ) : dayGroups.map(({ task, items }) => (
-              <div key={task.id} className="card" style={{ marginBottom: 10, padding: "12px 14px", borderLeft: `3px solid ${catColor(task.category)}` }}>
+              <div key={task.id} className="card" style={{ marginBottom: 10, padding: "12px 14px", borderLeft: `3px solid ${catColor(task.category, data.categoryColors)}` }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, marginBottom: 8 }}>
                   <button
                     type="button"
@@ -278,12 +366,15 @@ export function MobileShell({
                   >
                     <span className="today-task-name">{task.name}</span>
                   </button>
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>编辑</button>
+                  {!readOnly ? (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>编辑</button>
+                  ) : null}
                 </div>
                 {items.map((item, idx) => (
                   <div key={`${task.id}-${mobileDay}-${idx}`} className="plan-check-row">
                     <button
                       type="button"
+                      disabled={readOnly}
                       className={`check-circle ${item.done ? "done" : ""}`}
                       aria-label={item.done ? "取消完成" : "标记完成"}
                       aria-pressed={item.done}
@@ -316,7 +407,7 @@ export function MobileShell({
                   key={cat}
                   type="button"
                   className={`filter-pill ${filterCat === cat ? "active" : ""}`}
-                  style={filterCat === cat && cat !== "全部" ? { background: catColor(cat), color: "#fff" } : undefined}
+                  style={filterCat === cat && cat !== "全部" ? { background: catColor(cat, data.categoryColors), color: "#fff" } : undefined}
                   onClick={() => setFilterCat(cat)}
                 >
                   {cat}
@@ -330,9 +421,20 @@ export function MobileShell({
                 <EmptyState icon={<Icon.ListTodo size={22} />} title="没有匹配的任务" />
               </div>
             ) : filteredTasks.map((task) => (
-              <div key={task.id} className="card" style={{ marginBottom: 10, padding: "12px 14px", borderLeft: `3px solid ${catColor(task.category)}` }}>
+              <div key={task.id} className="card" style={{ marginBottom: 10, padding: "12px 14px", borderLeft: `3px solid ${catColor(task.category, data.categoryColors)}` }}>
                 <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
-                  <div style={{ flex: 1, minWidth: 0 }} onClick={() => onOpenTask(task)}>
+                  <div
+                    style={{ flex: 1, minWidth: 0, cursor: "pointer" }}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onOpenTask(task)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onOpenTask(task);
+                      }
+                    }}
+                  >
                     <div style={{ fontWeight: 600, fontSize: 14 }}>{task.name}</div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6, alignItems: "center" }}>
                       <PriorityBadge priority={task.priority} />
@@ -341,7 +443,9 @@ export function MobileShell({
                     </div>
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>记计划</button>
+                    {!readOnly ? (
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>记计划</button>
+                    ) : null}
                     <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenTask(task)}>详情</button>
                   </div>
                 </div>
@@ -389,7 +493,7 @@ export function MobileShell({
       ) : null}
 
       <nav className="mobile-tabbar" aria-label="主导航">
-        <button type="button" className={`mobile-tab ${view === "today" || view === "week" ? "active" : ""}`} onClick={() => setView("today")}>
+        <button type="button" className={`mobile-tab ${isDayView ? "active" : ""}`} onClick={() => setView("today")}>
           <Icon.Target size={19} />
           <span>今日</span>
         </button>
@@ -397,9 +501,16 @@ export function MobileShell({
           <Icon.ListTodo size={19} />
           <span>任务</span>
         </button>
-        <button type="button" className="mobile-tab fab" aria-label="新建任务" onClick={onOpenCreateTask}>
-          <Icon.Plus size={20} />
-        </button>
+        {!readOnly ? (
+          <button type="button" className="mobile-tab fab" aria-label="新建任务" onClick={onOpenCreateTask}>
+            <Icon.Plus size={20} />
+          </button>
+        ) : (
+          <button type="button" className={`mobile-tab ${view === "projects" ? "active" : ""}`} onClick={() => setView("projects")}>
+            <Icon.Briefcase size={19} />
+            <span>项目</span>
+          </button>
+        )}
         <button type="button" className={`mobile-tab ${view === "report" ? "active" : ""}`} onClick={() => setView("report")}>
           <Icon.FileText size={19} />
           <span>汇报</span>

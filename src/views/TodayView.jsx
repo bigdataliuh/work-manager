@@ -13,9 +13,13 @@ import { Icon } from "../components/Icons.jsx";
 import { MentionInput } from "../components/MentionInput.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing } from "../components/UI.jsx";
 
+const PRIO_WEIGHT = { 高: 0, 中: 1, 低: 2 };
+
 export function TodayView({
   user,
   workspaceUser,
+  isImpersonating = false,
+  readOnly = false,
   tasks,
   inbox = [],
   categoryColors,
@@ -27,14 +31,18 @@ export function TodayView({
   onQuickAddPlan,
   onAddInboxItem,
   onToggleInboxItem,
+  onClearCompletedInbox,
   onDeleteInboxItem,
   onConvertInboxToTask,
   onDeferItemToDay,
+  onUpdateDeferralStatus,
   onCarryOverAll,
+  onArchiveTask,
   onOpenTask,
   onOpenPlanDrawer,
   onCreateTask,
   onLoadSample,
+  onOpenNotifications,
   onJumpToNotification,
   onCompleteNotification,
   onGoToReport,
@@ -43,6 +51,8 @@ export function TodayView({
   const [selectedTaskId, setSelectedTaskId] = useState("__inbox__");
   const [quickTitle, setQuickTitle] = useState("");
   const [showCarryOver, setShowCarryOver] = useState(true);
+  const [showAllCarryOver, setShowAllCarryOver] = useState(false);
+  const [showOldCompletedInbox, setShowOldCompletedInbox] = useState(false);
 
   const activeTasks = useMemo(
     () => tasks.filter((task) => task.status !== "已完成"),
@@ -56,9 +66,9 @@ export function TodayView({
 
   const effectiveTargetId = useMemo(() => {
     if (selectedTaskId === "__inbox__") return "__inbox__";
-    if (selectedTaskId && tasks.some((t) => t.id === selectedTaskId)) return selectedTaskId;
+    if (selectedTaskId && activeTasks.some((t) => t.id === selectedTaskId)) return selectedTaskId;
     return "__inbox__";
-  }, [selectedTaskId, tasks]);
+  }, [selectedTaskId, activeTasks]);
 
   const todayGroups = useMemo(() => {
     const groups = [];
@@ -66,12 +76,31 @@ export function TodayView({
       const items = getCellItems(task, todayKey);
       if (items?.length) groups.push({ task, items });
     }
-    return groups;
+    return groups.sort((a, b) => {
+      if (Boolean(a.task.blocked) !== Boolean(b.task.blocked)) return a.task.blocked ? -1 : 1;
+      const aOverdue = a.task.deadlineMode === "date" && a.task.deadlineDate && a.task.deadlineDate < todayKey;
+      const bOverdue = b.task.deadlineMode === "date" && b.task.deadlineDate && b.task.deadlineDate < todayKey;
+      if (aOverdue !== bOverdue) return aOverdue ? -1 : 1;
+      const pa = PRIO_WEIGHT[a.task.priority] ?? 1;
+      const pb = PRIO_WEIGHT[b.task.priority] ?? 1;
+      if (pa !== pb) return pa - pb;
+      return String(a.task.name || "").localeCompare(String(b.task.name || ""), "zh-Hans-CN");
+    });
   }, [tasks, todayKey]);
 
   const activeInbox = useMemo(
-    () => inbox.filter((item) => !item.done || item.day === todayKey),
+    () => inbox.filter((item) => !item.done || item.doneDay === todayKey || (!item.doneDay && item.day === todayKey)),
     [inbox, todayKey]
+  );
+
+  const olderCompletedInbox = useMemo(
+    () => inbox.filter((item) => item.done && item.doneDay !== todayKey && (item.doneDay || item.day !== todayKey)),
+    [inbox, todayKey]
+  );
+
+  const totalCompletedInboxCount = useMemo(
+    () => inbox.filter((item) => item.done).length,
+    [inbox]
   );
 
   const stats = useMemo(() => {
@@ -88,13 +117,13 @@ export function TodayView({
     return { total, done, pending: total - done };
   }, [todayGroups, activeInbox]);
 
-  const blockedCount = useMemo(
-    () => activeTasks.filter((t) => t.blocked).length,
+  const blockedTasks = useMemo(
+    () => activeTasks.filter((t) => t.blocked),
     [activeTasks]
   );
 
   const pastUnfinished = useMemo(
-    () => collectUnfinishedPastPlans(tasks, todayKey, 7),
+    () => collectUnfinishedPastPlans(tasks, todayKey, 14),
     [tasks, todayKey]
   );
 
@@ -107,6 +136,14 @@ export function TodayView({
     }
     return list.sort((a, b) => a.delta - b.delta);
   }, [activeTasks, todayKey]);
+
+  // Deduplicated count of tasks that are overdue/near-due OR blocked
+  const riskTaskCount = useMemo(() => {
+    const ids = new Set();
+    deadlineAlerts.forEach((a) => ids.add(a.task.id));
+    blockedTasks.forEach((t) => ids.add(t.id));
+    return ids.size;
+  }, [deadlineAlerts, blockedTasks]);
 
   const openMentions = useMemo(
     () => notifications.filter((item) => !item.completedAt && item.sourceType !== "mention_done").slice(0, 6),
@@ -123,6 +160,7 @@ export function TodayView({
 
   function handleQuickAdd(event) {
     event.preventDefault();
+    if (readOnly) return;
     const title = quickTitle.trim();
     if (!title) return;
     if (effectiveTargetId === "__inbox__") {
@@ -137,6 +175,8 @@ export function TodayView({
     ? `${workspaceUser?.displayName || workspaceUser?.username} 的今日聚焦`
     : `${getGreeting()}，${user?.displayName || user?.username}`;
 
+  const visibleCarryOver = showAllCarryOver ? pastUnfinished : pastUnfinished.slice(0, 8);
+
   return (
     <div className="stage-scroll">
       <div className="stage-container">
@@ -148,7 +188,7 @@ export function TodayView({
               <div className="today-greeting">{displayName}</div>
               <div className="today-date-sub">
                 {formattedToday} · {stats.total ? `今日计划已完成 ${stats.done} / ${stats.total}` : "今天还没有排期，先写下最重要的 1-3 件事吧"}
-                {blockedCount > 0 ? ` · ${blockedCount} 项阻塞中` : ""}
+                {blockedTasks.length > 0 ? ` · ${blockedTasks.length} 项阻塞中` : ""}
               </div>
             </div>
           </div>
@@ -159,19 +199,21 @@ export function TodayView({
               <span className="stat-pill-label">今日待办</span>
             </div>
             <div className="stat-pill">
-              <span className={`stat-pill-val tabular ${deadlineAlerts.some((a) => a.delta < 0) || blockedCount > 0 ? "danger" : ""}`}>
-                {deadlineAlerts.length + blockedCount}
+              <span className={`stat-pill-val tabular ${deadlineAlerts.some((a) => a.delta < 0) || blockedTasks.length > 0 ? "danger" : ""}`}>
+                {riskTaskCount}
               </span>
               <span className="stat-pill-label">临期 / 阻塞</span>
             </div>
-            <button
-              type="button"
-              className="btn btn-ai"
-              style={{ height: "auto", padding: "10px 14px" }}
-              onClick={() => onOpenAiAssistant?.("today")}
-            >
-              <Icon.Sparkles size={15} /> AI 帮我排今天
-            </button>
+            {!readOnly ? (
+              <button
+                type="button"
+                className="btn btn-ai"
+                style={{ height: "auto", padding: "10px 14px" }}
+                onClick={() => onOpenAiAssistant?.("today")}
+              >
+                <Icon.Sparkles size={15} /> AI 帮我排今天
+              </button>
+            ) : null}
             <button
               type="button"
               className="btn btn-secondary"
@@ -186,22 +228,24 @@ export function TodayView({
         {/* Main 2-column grid */}
         <div className="today-grid">
           <div className="today-col">
-            {/* Carry-over unfinished plans from past 7 days */}
+            {/* Carry-over unfinished plans from past 14 days */}
             {pastUnfinished.length > 0 ? (
               <div className="card carryover-card">
                 <div className="card-header">
                   <div className="card-title">
                     <Icon.RotateCcw size={15} style={{ color: "var(--warning)" }} />
-                    <span>近 7 天有 {pastUnfinished.length} 项未完成计划</span>
+                    <span>近 14 天有 {pastUnfinished.length} 项未完成计划</span>
                   </div>
                   <div style={{ display: "flex", gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => onCarryOverAll(pastUnfinished, todayKey)}
-                    >
-                      全部顺延到今天
-                    </button>
+                    {!readOnly ? (
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => onCarryOverAll(pastUnfinished, todayKey, 14)}
+                      >
+                        全部顺延到今天
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
@@ -213,7 +257,7 @@ export function TodayView({
                 </div>
                 {showCarryOver ? (
                   <div className="card-body" style={{ paddingTop: 6, paddingBottom: 6 }}>
-                    {pastUnfinished.slice(0, 8).map(({ task, day, rawIndex, item }) => (
+                    {visibleCarryOver.map(({ task, day, rawIndex, item }) => (
                       <div key={`${task.id}-${day}-${rawIndex}`} className="carryover-row">
                         <div className="carryover-info">
                           <div className="carryover-title">{item.title || item.content}</div>
@@ -221,72 +265,133 @@ export function TodayView({
                             {task.name} · 原定 {formatDateInput(day)}{item.status === "waiting" ? " · 待跟进" : ""}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => onDeferItemToDay(task.id, day, rawIndex, todayKey, "carry_over")}
-                        >
-                          移到今天
-                        </button>
+                        {!readOnly ? (
+                          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              title="直接标为已完成"
+                              onClick={() => onUpdateDeferralStatus?.(task.id, day, rawIndex, "done")}
+                            >
+                              <Icon.Check size={12} /> 完成
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => onDeferItemToDay(task.id, day, rawIndex, todayKey, "carry_over")}
+                            >
+                              移到今天
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-icon btn-sm"
+                              title="取消该计划"
+                              aria-label="取消该计划"
+                              onClick={() => onUpdateDeferralStatus?.(task.id, day, rawIndex, "canceled")}
+                            >
+                              <Icon.X size={12} />
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
                     ))}
+                    {pastUnfinished.length > 8 ? (
+                      <div style={{ textAlign: "center", paddingTop: 6 }}>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          onClick={() => setShowAllCarryOver((v) => !v)}
+                        >
+                          {showAllCarryOver ? "收起部分" : `展开全部 ${pastUnfinished.length} 项`}
+                        </button>
+                      </div>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
             ) : null}
 
-            {/* Today's Plan Stream + Quick Add (Inbox or Task + @ autocomplete + AI capture) */}
+            {/* Today's Plan Stream + Quick Add */}
             <div className="card">
-              <form className="quick-add-bar" onSubmit={handleQuickAdd}>
-                <CustomSelect
-                  variant="compact"
-                  className="quick-add-select"
-                  style={{ height: 36, maxWidth: 210, minWidth: 168 }}
-                  value={effectiveTargetId}
-                  onChange={setSelectedTaskId}
-                  options={[
-                    { value: "__inbox__", label: "⚡ 随手记（免建任务）" },
-                    ...tasks.map((task) => ({
-                      value: task.id,
-                      label: task.name,
-                      color: catColor(task.category, categoryColors)
-                    }))
-                  ]}
-                  ariaLabel="选择归属位置"
-                />
-                <MentionInput
-                  className="quick-add-input"
-                  users={mentionUsers}
-                  currentUser={user}
-                  value={quickTitle}
-                  onChange={setQuickTitle}
-                  placeholder={effectiveTargetId === "__inbox__" ? "随手记一件临时小事，回车立即记录…" : "添加一条今日计划，打 @ 弹出同事列表…"}
-                />
-                <button type="submit" className="btn btn-primary" disabled={!quickTitle.trim()}>
-                  <Icon.Plus size={15} /> 添加
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  title="用自然语言或语音让 AI 自动拆解并排期"
-                  onClick={() => onOpenAiAssistant?.("capture")}
-                >
-                  <Icon.Sparkles size={14} /> AI 录入
-                </button>
-              </form>
+              {!readOnly ? (
+                <form className="quick-add-bar" onSubmit={handleQuickAdd}>
+                  <CustomSelect
+                    variant="compact"
+                    className="quick-add-select"
+                    style={{ height: 36, maxWidth: 210, minWidth: 168 }}
+                    value={effectiveTargetId}
+                    onChange={setSelectedTaskId}
+                    options={[
+                      { value: "__inbox__", label: "⚡ 随手记（免建任务）" },
+                      ...activeTasks.map((task) => ({
+                        value: task.id,
+                        label: task.name,
+                        color: catColor(task.category, categoryColors)
+                      }))
+                    ]}
+                    ariaLabel="选择归属位置"
+                  />
+                  <MentionInput
+                    className="quick-add-input"
+                    users={effectiveTargetId === "__inbox__" ? [] : mentionUsers}
+                    currentUser={user}
+                    value={quickTitle}
+                    onChange={setQuickTitle}
+                    placeholder={
+                      effectiveTargetId === "__inbox__"
+                        ? "随手记一件临时小事（仅自己可见，需 @同事 请先选左侧任务）…"
+                        : "添加一条今日计划，打 @ 弹出同事列表…"
+                    }
+                  />
+                  <button type="submit" className="btn btn-primary" disabled={!quickTitle.trim()}>
+                    <Icon.Plus size={15} /> 添加
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    title="用自然语言或语音让 AI 自动拆解并排期"
+                    onClick={() => onOpenAiAssistant?.("capture")}
+                  >
+                    <Icon.Sparkles size={14} /> AI 录入
+                  </button>
+                </form>
+              ) : null}
 
               {/* Quick Inbox Section */}
-              {activeInbox.length > 0 ? (
+              {(activeInbox.length > 0 || olderCompletedInbox.length > 0) ? (
                 <div style={{ borderBottom: todayGroups.length ? "1px solid var(--border)" : "none" }}>
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px 6px", fontSize: 12, fontWeight: 700, color: "var(--ink-muted)" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px 6px", fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", flexWrap: "wrap", gap: 6 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                       <Icon.Inbox size={13} /> 随手记收件箱 ({activeInbox.filter((i) => !i.done).length} 待办)
                     </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      {olderCompletedInbox.length > 0 ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 22, fontSize: 11.5 }}
+                          onClick={() => setShowOldCompletedInbox((v) => !v)}
+                        >
+                          {showOldCompletedInbox ? "隐藏历史已完成" : `历史已完成 (${olderCompletedInbox.length})`}
+                        </button>
+                      ) : null}
+                      {!readOnly && totalCompletedInboxCount > 0 ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 22, fontSize: 11.5 }}
+                          onClick={() => onClearCompletedInbox?.()}
+                        >
+                          清理已完成 ({totalCompletedInboxCount})
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
-                  {activeInbox.map((item) => (
+                  {[...activeInbox, ...(showOldCompletedInbox ? olderCompletedInbox : [])].map((item) => (
                     <div key={item.id} className="inbox-row">
                       <button
                         type="button"
+                        disabled={readOnly}
                         className={`check-circle ${item.done ? "done" : ""}`}
                         aria-label={item.done ? "取消完成" : "标记完成"}
                         onClick={() => onToggleInboxItem?.(item.id)}
@@ -296,26 +401,28 @@ export function TodayView({
                       <div className="plan-row-copy">
                         <div className={`plan-row-title ${item.done ? "done" : ""}`}>{item.text}</div>
                       </div>
-                      <div className="inbox-row-actions">
-                        {!item.done ? (
+                      {!readOnly ? (
+                        <div className="inbox-row-actions">
+                          {!item.done ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              title="升级为正式任务"
+                              onClick={() => onConvertInboxToTask?.(item)}
+                            >
+                              转任务
+                            </button>
+                          ) : null}
                           <button
                             type="button"
-                            className="btn btn-ghost btn-sm"
-                            title="升级为正式任务"
-                            onClick={() => onConvertInboxToTask?.(item)}
+                            className="btn btn-ghost btn-icon btn-sm"
+                            aria-label="删除随手记"
+                            onClick={() => onDeleteInboxItem?.(item.id)}
                           >
-                            转任务
+                            <Icon.X size={13} />
                           </button>
-                        ) : null}
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-icon btn-sm"
-                          aria-label="删除随手记"
-                          onClick={() => onDeleteInboxItem?.(item.id)}
-                        >
-                          <Icon.X size={13} />
-                        </button>
-                      </div>
+                        </div>
+                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -326,11 +433,13 @@ export function TodayView({
                   icon={<Icon.Target size={22} />}
                   title={tasks.length ? "今天还没有安排计划" : "欢迎来到你的工作台"}
                   description={
-                    tasks.length
-                      ? "在上方直接输入随手记，或点击「AI 帮我排今天」自动挑选今日高优重点。"
-                      : "先创建第一个任务，试试「AI 一句话建任务」，或载入示例体验周历与一键周报。"
+                    readOnly
+                      ? "该成员今天暂未安排每日计划。"
+                      : (tasks.length
+                          ? "在上方直接输入随手记，或点击「AI 帮我排今天」自动挑选今日高优重点。"
+                          : "先创建第一个任务，试试「AI 一句话建任务」，或载入示例体验周历与一键周报。")
                   }
-                  actions={(
+                  actions={!readOnly ? (
                     <>
                       <button type="button" className="btn btn-primary" onClick={onCreateTask}>
                         <Icon.Plus size={15} /> 新建任务
@@ -344,12 +453,13 @@ export function TodayView({
                         </button>
                       ) : null}
                     </>
-                  )}
+                  ) : null}
                 />
               ) : (
                 <div>
                   {todayGroups.map(({ task, items }) => {
                     const project = task.projectId ? projectById.get(Number(task.projectId)) : null;
+                    const allTodayDone = items.length > 0 && items.every((i) => i.done);
                     return (
                       <div key={task.id} className="today-task-group">
                         <div className="today-task-head">
@@ -366,19 +476,34 @@ export function TodayView({
                             ) : null}
                             <DeadlineChip task={task} todayKey={todayKey} />
                           </button>
-                          <button
-                            type="button"
-                            className="btn btn-ghost btn-sm"
-                            onClick={() => onOpenPlanDrawer(task.id, todayKey)}
-                          >
-                            <Icon.Edit size={13} /> 编辑
-                          </button>
+                          {!readOnly ? (
+                            <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                              {allTodayDone && task.status !== "已完成" ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-success btn-sm"
+                                  title="今日计划已全部完成，一键完结归档该任务"
+                                  onClick={() => onArchiveTask?.(task.id)}
+                                >
+                                  <Icon.Archive size={12} /> 完结归档
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-sm"
+                                onClick={() => onOpenPlanDrawer(task.id, todayKey)}
+                              >
+                                <Icon.Edit size={13} /> 编辑
+                              </button>
+                            </div>
+                          ) : null}
                         </div>
 
                         {items.map((item, index) => (
                           <div key={`${task.id}-${todayKey}-${index}`} className="plan-check-row">
                             <button
                               type="button"
+                              disabled={readOnly}
                               className={`check-circle ${item.done ? "done" : ""}`}
                               aria-label={item.done ? "取消完成" : "标记完成"}
                               aria-pressed={item.done}
@@ -397,8 +522,8 @@ export function TodayView({
                                 <div className="plan-row-detail">{item.content}</div>
                               ) : null}
                             </div>
-                            <div className="plan-row-actions">
-                              {!item.done ? (
+                            {!readOnly && !item.done ? (
+                              <div className="plan-row-actions">
                                 <button
                                   type="button"
                                   className="btn btn-ghost btn-sm"
@@ -407,8 +532,8 @@ export function TodayView({
                                 >
                                   <Icon.ArrowRight size={13} /> 明天
                                 </button>
-                              ) : null}
-                            </div>
+                              </div>
+                            ) : null}
                           </div>
                         ))}
                       </div>
@@ -419,45 +544,54 @@ export function TodayView({
             </div>
           </div>
 
-          {/* Right rail: Deadline alerts + Open @ Mentions */}
+          {/* Right rail: Open @ Mentions (own workspace only) + Deadline alerts */}
           <div className="today-col">
-            <div className="card">
-              <div className="card-header">
-                <div className="card-title">
-                  <Icon.At size={15} style={{ color: "var(--accent)" }} />
-                  <span>协作待办（同事 @ 我）</span>
+            {!isImpersonating ? (
+              <div className="card">
+                <div className="card-header">
+                  <div className="card-title">
+                    <Icon.At size={15} style={{ color: "var(--accent)" }} />
+                    <span>协作待办（同事 @ 我）</span>
+                  </div>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                    <span className="badge badge-neutral tabular">{openMentions.length}</span>
+                    {onOpenNotifications ? (
+                      <button type="button" className="btn btn-ghost btn-sm" style={{ height: 22, padding: "0 6px", fontSize: 11.5 }} onClick={onOpenNotifications}>
+                        全部通知
+                      </button>
+                    ) : null}
+                  </div>
                 </div>
-                <span className="badge badge-neutral tabular">{openMentions.length}</span>
-              </div>
-              <div className="card-body" style={{ paddingTop: 6, paddingBottom: 6 }}>
-                {!openMentions.length ? (
-                  <div style={{ padding: "18px 0", textAlign: "center", fontSize: 12.5, color: "var(--ink-muted)" }}>
-                    暂无待处理的协作 @ 提醒
-                  </div>
-                ) : openMentions.map((item) => (
-                  <div key={item.id} className="side-list-item" onClick={() => onJumpToNotification(item)}>
-                    <div style={{ minWidth: 0, flex: 1 }}>
-                      <div className="side-list-title">{item.sourceTitle}</div>
-                      <div className="side-list-sub">
-                        {item.actorUser?.displayName || item.actorUser?.username}
-                        {item.sourceType === "comment" ? " · 评论" : ""}
-                        {item.sourceMeta ? ` · ${item.sourceMeta}` : ""}
-                      </div>
+                <div className="card-body" style={{ paddingTop: 6, paddingBottom: 6 }}>
+                  {!openMentions.length ? (
+                    <div style={{ padding: "18px 0", textAlign: "center", fontSize: 12.5, color: "var(--ink-muted)" }}>
+                      暂无待处理的协作 @ 提醒
                     </div>
-                    <button
-                      type="button"
-                      className="btn btn-secondary btn-sm"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onCompleteNotification(item);
-                      }}
-                    >
-                      完成
-                    </button>
-                  </div>
-                ))}
+                  ) : openMentions.map((item) => (
+                    <div key={item.id} className="side-list-item" onClick={() => onJumpToNotification(item)}>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="side-list-title">{item.sourceTitle}</div>
+                        <div className="side-list-sub">
+                          {item.actorUser?.displayName || item.actorUser?.username}
+                          {item.sourceType === "comment" ? " · 评论" : ""}
+                          {item.sourceMeta ? ` · ${item.sourceMeta}` : ""}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onCompleteNotification(item);
+                        }}
+                      >
+                        完成
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
+            ) : null}
 
             <div className="card">
               <div className="card-header">

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getAnalyticsOverview } from "../sync.js";
 import { Icon } from "./Icons.jsx";
 
@@ -15,46 +15,81 @@ const PRIORITY_COLORS = {
   低: "#64748B"
 };
 
-export function AnalyticsPanel({ todayKey, departmentId = null, onToast }) {
+export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "", refreshSignal = 0, onToast }) {
   const [days, setDays] = useState(14);
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [selectedSlotDay, setSelectedSlotDay] = useState(null);
+  const reqIdRef = useRef(0);
+  const abortRef = useRef(null);
 
   const load = useCallback(async () => {
+    if (abortRef.current) abortRef.current.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const reqId = ++reqIdRef.current;
     setLoading(true);
+    setError("");
     try {
       const res = await getAnalyticsOverview({
         today: todayKey,
         days,
         departmentId: departmentId || undefined
-      });
+      }, { signal: controller.signal });
+      if (reqId !== reqIdRef.current) return;
       setData(res);
+      setSelectedSlotDay(null);
     } catch (err) {
-      onToast?.(err?.message || "数据看板加载失败", "error");
+      if (err?.code === "ABORTED" || reqId !== reqIdRef.current) return;
+      const msg = err?.message || "数据看板加载失败";
+      setError(msg);
+      onToast?.(msg, "error");
     } finally {
-      setLoading(false);
+      if (abortRef.current === controller) abortRef.current = null;
+      if (reqId === reqIdRef.current) setLoading(false);
     }
   }, [todayKey, days, departmentId, onToast]);
 
   useEffect(() => {
     load();
-  }, [load]);
+    return () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+    };
+  }, [load, refreshSignal]);
 
   if (loading && !data) {
     return (
       <div className="card" style={{ padding: 48, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
-        正在基于 SQL 关系索引实时聚合团队数据…
+        正在实时汇总团队数据…
+      </div>
+    );
+  }
+
+  if (!data && error) {
+    return (
+      <div className="card" style={{ padding: 36, textAlign: "center" }}>
+        <div style={{ color: "var(--danger-text)", fontWeight: 600, marginBottom: 8 }}>{error}</div>
+        <button type="button" className="btn btn-primary btn-sm" onClick={load}>
+          <Icon.Refresh size={13} /> 重新加载数据看板
+        </button>
       </div>
     );
   }
 
   if (!data) return null;
 
+  const loadedDays = data.range?.days || days;
+  const displayScope = data.scopeLabel || scopeLabel || "团队统计";
   const { summary, statusBreakdown = [], priorityBreakdown = [], categoryBreakdown = [], dailyTrend = [], departmentBreakdown = [], projectBreakdown = [] } = data;
   const maxTrendVal = Math.max(1, ...dailyTrend.map((d) => d.total || 0));
   const totalStatusCount = Math.max(1, statusBreakdown.reduce((acc, s) => acc + s.count, 0));
   const totalPriorityCount = Math.max(1, priorityBreakdown.reduce((acc, p) => acc + p.count, 0));
   const maxCatCount = Math.max(1, ...categoryBreakdown.map((c) => c.active + c.done));
+  const activeSlot = selectedSlotDay ? dailyTrend.find((s) => s.day === selectedSlotDay) : null;
 
   return (
     <div className="analytics-stack">
@@ -78,7 +113,7 @@ export function AnalyticsPanel({ todayKey, departmentId = null, onToast }) {
           <span className="badge badge-neutral tabular">
             {data.range?.startDay} ~ {data.range?.endDay}
           </span>
-          <span className="badge badge-active">关系型 SQL 实时统计</span>
+          <span className="badge badge-active">{displayScope}</span>
         </div>
         <button type="button" className="btn btn-secondary btn-sm" onClick={load} disabled={loading}>
           <Icon.Refresh size={13} /> {loading ? "刷新中…" : "刷新数据"}
@@ -88,7 +123,7 @@ export function AnalyticsPanel({ todayKey, departmentId = null, onToast }) {
       {/* Period Summary KPIs */}
       <div className="kpi-grid">
         <div className="card kpi-card">
-          <span className="kpi-label"><Icon.CheckCircle size={14} /> 近 {days} 天计划完成率</span>
+          <span className="kpi-label"><Icon.CheckCircle size={14} /> 近 {loadedDays} 天计划完成率</span>
           <span className="kpi-value tabular" style={{ color: "var(--accent)" }}>
             {summary.periodCompletionRate === null ? "—" : `${summary.periodCompletionRate}%`}
             <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 8 }}>
@@ -119,10 +154,10 @@ export function AnalyticsPanel({ todayKey, departmentId = null, onToast }) {
         </div>
       </div>
 
-      {/* Daily Execution Trend SVG Chart */}
+      {/* Daily Execution Trend Chart */}
       <div className="card">
-        <div className="card-header">
-          <div className="card-title"><Icon.BarChart size={15} /> 近 {days} 天每日计划执行趋势</div>
+        <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          <div className="card-title"><Icon.BarChart size={15} /> 近 {loadedDays} 天每日计划执行趋势</div>
           <div style={{ display: "flex", alignItems: "center", gap: 12, fontSize: 11.5, color: "var(--ink-muted)" }}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
               <span className="analytics-legend-dot" style={{ background: "var(--accent)" }} /> 已完成
@@ -133,31 +168,60 @@ export function AnalyticsPanel({ todayKey, departmentId = null, onToast }) {
           </div>
         </div>
         <div className="card-body">
-          <div className="analytics-trend-chart">
-            {dailyTrend.map((slot) => {
-              const totalPct = Math.round((slot.total / maxTrendVal) * 100);
-              const donePct = slot.total > 0 ? Math.round((slot.done / maxTrendVal) * 100) : 0;
-              const rate = slot.total > 0 ? Math.round((slot.done / slot.total) * 100) : 0;
-              const shortDay = slot.day.slice(5);
-              const isTodaySlot = slot.day === todayKey;
-              return (
-                <div
-                  key={slot.day}
-                  className={`analytics-trend-col ${isTodaySlot ? "today" : ""}`}
-                  title={`${slot.day}：完成 ${slot.done} / 总计 ${slot.total}（${rate}%）`}
-                >
-                  <div className="analytics-trend-count tabular">{slot.total > 0 ? slot.total : ""}</div>
-                  <div className="analytics-trend-bar-track">
-                    <div className="analytics-trend-bar-total" style={{ height: `${totalPct}%` }} />
-                    <div className="analytics-trend-bar-done" style={{ height: `${donePct}%` }} />
-                  </div>
-                  <div className="analytics-trend-label tabular">
-                    {days > 16 ? (Number(slot.day.slice(8)) % 3 === 1 || isTodaySlot ? shortDay : "") : shortDay}
-                  </div>
-                </div>
-              );
-            })}
+          <div style={{ overflowX: "auto", paddingBottom: 4 }}>
+            <div className="analytics-trend-chart" style={{ minWidth: dailyTrend.length > 16 ? dailyTrend.length * 24 : undefined }}>
+              {dailyTrend.map((slot, idx) => {
+                const totalPct = Math.round((slot.total / maxTrendVal) * 100);
+                const donePct = slot.total > 0 ? Math.round((slot.done / maxTrendVal) * 100) : 0;
+                const rate = slot.total > 0 ? Math.round((slot.done / slot.total) * 100) : 0;
+                const shortDay = slot.day.slice(5);
+                const isTodaySlot = slot.day === todayKey;
+                const isSelected = selectedSlotDay === slot.day;
+                const showLabel = dailyTrend.length <= 16 || idx % 4 === 0 || idx === dailyTrend.length - 1 || isTodaySlot;
+                return (
+                  <button
+                    key={slot.day}
+                    type="button"
+                    className={`analytics-trend-col ${isTodaySlot ? "today" : ""}`}
+                    style={{
+                      background: isSelected ? "var(--accent-soft)" : "transparent",
+                      border: "none",
+                      borderRadius: 6,
+                      padding: "4px 2px",
+                      cursor: "pointer"
+                    }}
+                    title={`${slot.day}：完成 ${slot.done} / 总计 ${slot.total}（${rate}%）`}
+                    aria-label={`${slot.day}：完成 ${slot.done}，总计 ${slot.total}`}
+                    onClick={() => setSelectedSlotDay((prev) => (prev === slot.day ? null : slot.day))}
+                  >
+                    <div className="analytics-trend-count tabular">{slot.total > 0 ? slot.total : ""}</div>
+                    <div className="analytics-trend-bar-track">
+                      <div className="analytics-trend-bar-total" style={{ height: `${totalPct}%` }} />
+                      <div className="analytics-trend-bar-done" style={{ height: `${donePct}%` }} />
+                    </div>
+                    <div className="analytics-trend-label tabular">
+                      {showLabel ? shortDay : ""}
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
+          {activeSlot ? (
+            <div style={{ marginTop: 8, padding: "6px 10px", borderRadius: 8, background: "var(--surface-subtle)", fontSize: 12, color: "var(--ink-secondary)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span className="tabular">
+                <strong>{activeSlot.day}</strong>：完成 <strong>{activeSlot.done}</strong> / 总计 <strong>{activeSlot.total}</strong> 项
+                （完成率 {activeSlot.total > 0 ? `${Math.round((activeSlot.done / activeSlot.total) * 100)}%` : "—"}）
+              </span>
+              <button type="button" className="btn btn-ghost btn-sm" style={{ height: 22 }} onClick={() => setSelectedSlotDay(null)}>
+                收起
+              </button>
+            </div>
+          ) : (
+            <div style={{ marginTop: 6, fontSize: 11.5, color: "var(--ink-faint)", textAlign: "right" }}>
+              点击任意日期柱形可查看当日明细
+            </div>
+          )}
         </div>
       </div>
 
@@ -253,7 +317,7 @@ export function AnalyticsPanel({ todayKey, departmentId = null, onToast }) {
       {/* Department Execution Table */}
       <div className="card">
         <div className="card-header">
-          <div className="card-title"><Icon.Building size={15} /> 部门负载与近 {days} 天执行完成率</div>
+          <div className="card-title"><Icon.Building size={15} /> 部门负载与近 {loadedDays} 天执行完成率</div>
           <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>按活跃任务量排序</span>
         </div>
         {!departmentBreakdown.length ? (
@@ -268,7 +332,7 @@ export function AnalyticsPanel({ todayKey, departmentId = null, onToast }) {
                   <th>活跃任务</th>
                   <th>已完结</th>
                   <th>阻塞 / 逾期</th>
-                  <th style={{ minWidth: 170 }}>近 {days} 天计划完成率</th>
+                  <th style={{ minWidth: 170 }}>近 {loadedDays} 天计划完成率</th>
                 </tr>
               </thead>
               <tbody>

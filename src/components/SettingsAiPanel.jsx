@@ -1,7 +1,15 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { getAdminAiConfig, saveAdminAiConfig, testAdminAiConfig } from "../sync.js";
-import { CustomSelect, Switch } from "./FormControls.jsx";
+import { Checkbox, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
+
+const FEATURE_LABELS = {
+  parse_input: "智能建任务",
+  breakdown: "任务拆解",
+  polish_report: "汇报润色",
+  extract_meeting: "会议纪要",
+  plan_today: "今日排期"
+};
 
 export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   const [config, setConfig] = useState(null);
@@ -15,8 +23,9 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     model: "qwen-plus",
     apiKey: "",
+    clearApiKey: false,
     enabled: true,
-    hourlyLimit: 30
+    hourlyLimit: "30"
   });
 
   const loadConfig = useCallback(async () => {
@@ -29,8 +38,9 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         baseUrl: res.baseUrl || "https://dashscope.aliyuncs.com/compatible-mode/v1",
         model: res.model || "qwen-plus",
         apiKey: "",
+        clearApiKey: false,
         enabled: res.enabled !== false,
-        hourlyLimit: res.hourlyLimit || 30
+        hourlyLimit: String(res.hourlyLimit || 30)
       });
     } catch (err) {
       onToast?.(err?.message || "加载 AI 配置失败", "error");
@@ -48,13 +58,30 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
     setForm((prev) => ({
       ...prev,
       provider,
-      baseUrl: preset?.baseUrl || prev.baseUrl,
-      model: preset?.defaultModel || prev.model
+      baseUrl: provider === "custom" ? (config?.provider === "custom" ? (config.baseUrl || "") : "") : (preset?.baseUrl || ""),
+      model: preset?.defaultModel || (provider === "custom" ? "" : prev.model)
     }));
   }
 
+  const isDirty = Boolean(
+    config && (
+      form.provider !== (config.provider || "dashscope") ||
+      (form.provider === "custom" && form.baseUrl.trim() !== (config.baseUrl || "")) ||
+      form.model.trim() !== (config.model || "") ||
+      form.enabled !== (config.enabled !== false) ||
+      String(form.hourlyLimit).trim() !== String(config.hourlyLimit || 30) ||
+      Boolean(form.apiKey.trim()) ||
+      form.clearApiKey
+    )
+  );
+
   async function handleSave(event) {
     event.preventDefault();
+    const limitNum = Number(form.hourlyLimit);
+    if (!Number.isFinite(limitNum) || limitNum < 1 || limitNum > 500) {
+      onToast?.("每人每小时调用上限需为 1–500 之间的整数", "warning");
+      return;
+    }
     setSaving(true);
     setTestResult(null);
     try {
@@ -62,12 +89,21 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         provider: form.provider,
         baseUrl: form.baseUrl.trim(),
         model: form.model.trim(),
-        apiKey: form.apiKey.trim() || undefined,
+        apiKey: form.clearApiKey ? undefined : (form.apiKey.trim() || undefined),
+        clearApiKey: form.clearApiKey || undefined,
         enabled: form.enabled,
-        hourlyLimit: Number(form.hourlyLimit || 30)
+        hourlyLimit: Math.round(limitNum)
       });
       setConfig(updated);
-      setForm((prev) => ({ ...prev, apiKey: "" }));
+      setForm({
+        provider: updated.provider || form.provider,
+        baseUrl: updated.baseUrl || form.baseUrl,
+        model: updated.model || form.model,
+        apiKey: "",
+        clearApiKey: false,
+        enabled: updated.enabled !== false,
+        hourlyLimit: String(updated.hourlyLimit || Math.round(limitNum))
+      });
       await onRefreshAiStatus?.();
       onToast?.("平台 AI 配置已保存（密钥已加密落库，全公司成员开箱即用）");
     } catch (err) {
@@ -78,12 +114,16 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   }
 
   async function handleTest() {
+    if (isDirty) {
+      onToast?.("检测到未保存的表单修改，请先点击「保存配置」后再测试连通性", "warning");
+      return;
+    }
     setTesting(true);
     setTestResult(null);
     try {
       const res = await testAdminAiConfig();
       setTestResult({ ok: true, message: `模型 ${res.model} 连通成功（响应耗时 ${res.durationMs} ms）` });
-      onToast?.("阿里云百炼 / AI 接口连通测试通过！");
+      onToast?.("AI 大模型接口连通测试通过！");
     } catch (err) {
       setTestResult({ ok: false, message: err?.message || "连通测试失败" });
       onToast?.(err?.message || "连通测试失败", "error");
@@ -97,6 +137,12 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   }
 
   const presetModels = config?.presets?.[form.provider]?.models || [];
+  const isCustomProvider = form.provider === "custom";
+  const keySourceLabel = config?.keySource === "db"
+    ? "数据库加密配置"
+    : config?.keySource === "env"
+      ? "环境变量兜底"
+      : "未配置";
 
   return (
     <>
@@ -111,7 +157,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         </div>
         <form className="card-body" onSubmit={handleSave}>
           <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--surface-subtle)", border: "1px solid var(--border)", fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 14, lineHeight: 1.6 }}>
-            由超级管理员统一配置一份 <strong>阿里云百炼（通义千问）API Key</strong>，全公司 50 名成员即可免配置直接使用「一句话/语音建任务」「任务智能拆解」「会议纪要提取」「AI 润色周报」「AI 帮我排今天」五大功能。API Key 在数据库使用 AES-256-GCM 加密存储，绝不下发给前端浏览器。
+            由超级管理员统一配置一份大模型 <strong>API Key</strong>（支持阿里云百炼通义千问、DeepSeek、智谱 GLM 或自定义 HTTPS OpenAI 兼容接口），全公司成员即可免配置直接使用「一句话/语音建任务」「任务智能拆解」「会议纪要提取」「AI 润色汇报」「AI 帮我排今天」五大功能。API Key 在服务端使用 AES-256-GCM 加密存储，绝不下发给前端浏览器。
           </div>
 
           <div className="toggle-row" style={{ marginBottom: 12 }} onClick={() => setForm((f) => ({ ...f, enabled: !f.enabled }))}>
@@ -131,13 +177,13 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
               />
             </div>
             <div className="field">
-              <label className="field-label" htmlFor="ai-model">默认模型（推荐 qwen-plus 性价比最高）</label>
+              <label className="field-label" htmlFor="ai-model">默认模型</label>
               <input
                 id="ai-model"
                 className="field-input"
                 value={form.model}
                 onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
-                placeholder="qwen-plus"
+                placeholder="如 qwen-plus / deepseek-chat"
               />
               {presetModels.length > 0 ? (
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
@@ -158,33 +204,47 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
           </div>
 
           <div className="field">
-            <label className="field-label" htmlFor="ai-baseurl">API Base URL（OpenAI 兼容接口地址）</label>
+            <label className="field-label" htmlFor="ai-baseurl">
+              API Base URL（{isCustomProvider ? "仅允许公网 HTTPS 标准接口地址" : "预设服务商自动绑定官方安全地址"}）
+            </label>
             <input
               id="ai-baseurl"
               className="field-input"
+              disabled={!isCustomProvider}
               value={form.baseUrl}
               onChange={(e) => setForm((f) => ({ ...f, baseUrl: e.target.value }))}
-              placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1"
+              placeholder="https://api.example.com/v1"
             />
           </div>
 
           <div className="field-row">
             <div className="field">
               <label className="field-label" htmlFor="ai-apikey">
-                API Key {config?.apiKeyMasked ? `（当前已保存：${config.apiKeyMasked}，留空则保持不变）` : "（必填）"}
+                API Key（来源：{keySourceLabel}{config?.apiKeyMasked ? ` · ${config.apiKeyMasked}` : ""}）
               </label>
               <input
                 id="ai-apikey"
                 type="password"
                 className="field-input"
                 autoComplete="new-password"
+                disabled={form.clearApiKey}
                 value={form.apiKey}
                 onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))}
                 placeholder={config?.apiKeyMasked ? "输入新 Key 以覆盖，留空保持当前 Key" : "sk-xxxxxxxxxxxxxxxx"}
               />
+              {config?.keySource === "db" ? (
+                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
+                  <Checkbox
+                    checked={form.clearApiKey}
+                    onChange={(val) => setForm((f) => ({ ...f, clearApiKey: val, apiKey: val ? "" : f.apiKey }))}
+                    ariaLabel="清除数据库已保存的 API Key"
+                  />
+                  <span>清除已保存的 API Key</span>
+                </label>
+              ) : null}
             </div>
             <div className="field">
-              <label className="field-label" htmlFor="ai-limit">每人每小时调用上限（防刷限流）</label>
+              <label className="field-label" htmlFor="ai-limit">每人每小时调用上限（1–500）</label>
               <input
                 id="ai-limit"
                 type="number"
@@ -192,7 +252,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
                 max={500}
                 className="field-input"
                 value={form.hourlyLimit}
-                onChange={(e) => setForm((f) => ({ ...f, hourlyLimit: Number(e.target.value) }))}
+                onChange={(e) => setForm((f) => ({ ...f, hourlyLimit: e.target.value }))}
               />
             </div>
           </div>
@@ -212,13 +272,16 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
             </div>
           ) : null}
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
             <button type="submit" className="btn btn-primary" disabled={saving}>
               <Icon.Check size={14} /> {saving ? "保存中…" : "保存配置"}
             </button>
-            <button type="button" className="btn btn-ai" disabled={testing || !config?.configured} onClick={handleTest}>
+            <button type="button" className="btn btn-ai" disabled={testing || isDirty || !config?.configured} onClick={handleTest}>
               <Icon.Sparkles size={14} /> {testing ? "测试中…" : "测试模型连通性"}
             </button>
+            {isDirty ? (
+              <span style={{ fontSize: 12, color: "var(--warn-text)" }}>配置已修改，请先保存再测试连通性</span>
+            ) : null}
           </div>
         </form>
       </div>
@@ -230,7 +293,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
             <div className="card-title"><Icon.Sliders size={15} /> 近 7 天全员 AI 使用统计</div>
           </div>
           <div className="card-body">
-            <div className="kpi-grid" style={{ marginBottom: 0 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
               <div className="stat-pill">
                 <span className="stat-pill-val tabular accent">{config.usage7d.totalCalls}</span>
                 <span className="stat-pill-label">总调用次数</span>
@@ -244,6 +307,15 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
                 <span className="stat-pill-label">累计消耗 Tokens</span>
               </div>
             </div>
+            {Array.isArray(config.usage7d.byFeature) && config.usage7d.byFeature.length > 0 ? (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
+                {config.usage7d.byFeature.map((row) => (
+                  <span key={row.feature} className="badge badge-neutral tabular">
+                    {FEATURE_LABELS[row.feature] || row.feature}：{row.calls} 次
+                  </span>
+                ))}
+              </div>
+            ) : null}
           </div>
         </div>
       ) : null}

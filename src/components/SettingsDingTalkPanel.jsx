@@ -6,8 +6,9 @@ import {
   testDingTalkWebhook,
   updateDingTalkWebhook
 } from "../sync.js";
-import { CustomSelect, CustomTimePicker, Switch } from "./FormControls.jsx";
+import { Checkbox, CustomSelect, CustomTimePicker, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
+import { Modal } from "./UI.jsx";
 
 const WEEKDAY_LABELS = [
   { val: 1, label: "周一" },
@@ -25,6 +26,12 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [testingId, setTestingId] = useState(null);
+  const [togglingId, setTogglingId] = useState(null);
+
+  // Edit Webhook Modal
+  const [editingWh, setEditingWh] = useState(null);
+  const [editForm, setEditForm] = useState(null);
+  const [savingEdit, setSavingEdit] = useState(false);
 
   const [form, setForm] = useState({
     scopeKey: "",
@@ -65,8 +72,8 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
 
   async function handleCreate(event) {
     event.preventDefault();
-    if (!form.name.trim() || !form.webhookUrl.trim() || busy) return;
-    const [scopeType, scopeId] = String(form.scopeKey || "personal:0").split(":");
+    if (!form.scopeKey || !form.name.trim() || !form.webhookUrl.trim() || busy) return;
+    const [scopeType, scopeId] = String(form.scopeKey).split(":");
     setBusy(true);
     try {
       await createDingTalkWebhook({
@@ -94,16 +101,74 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
     }
   }
 
+  function openEditModal(wh) {
+    setEditingWh(wh);
+    setEditForm({
+      name: wh.name || "",
+      webhookUrl: "",
+      secret: "",
+      clearSecret: false,
+      keyword: wh.keyword || "",
+      isEnabled: Boolean(wh.isEnabled),
+      notifyMentions: Boolean(wh.notifyMentions),
+      notifyBlockers: Boolean(wh.notifyBlockers),
+      morningEnabled: Boolean(wh.morningEnabled),
+      morningTime: wh.morningTime || "09:00",
+      weeklyEnabled: Boolean(wh.weeklyEnabled),
+      weeklyDay: Number(wh.weeklyDay || 5),
+      weeklyTime: wh.weeklyTime || "16:30"
+    });
+  }
+
+  async function handleSaveEdit(event) {
+    event?.preventDefault();
+    if (!editingWh || !editForm?.name?.trim() || savingEdit) return;
+    setSavingEdit(true);
+    try {
+      const payload = {
+        name: editForm.name.trim(),
+        keyword: editForm.keyword.trim(),
+        isEnabled: editForm.isEnabled,
+        notifyMentions: editForm.notifyMentions,
+        notifyBlockers: editForm.notifyBlockers,
+        morningEnabled: editForm.morningEnabled,
+        morningTime: editForm.morningTime,
+        weeklyEnabled: editForm.weeklyEnabled,
+        weeklyDay: Number(editForm.weeklyDay),
+        weeklyTime: editForm.weeklyTime
+      };
+      if (editForm.webhookUrl.trim()) payload.webhookUrl = editForm.webhookUrl.trim();
+      if (editForm.clearSecret) payload.secret = "";
+      else if (editForm.secret.trim()) payload.secret = editForm.secret.trim();
+
+      await updateDingTalkWebhook(editingWh.id, payload);
+      setEditingWh(null);
+      setEditForm(null);
+      await refresh();
+      onToast?.("钉钉机器人配置已更新");
+    } catch (err) {
+      onToast?.(err?.message || "更新失败", "error");
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
   async function handleToggle(wh, field) {
+    if (togglingId === wh.id) return;
+    setTogglingId(wh.id);
     try {
       await updateDingTalkWebhook(wh.id, { [field]: !wh[field] });
       await refresh();
+      onToast?.(wh[field] ? "已暂停该机器人推送" : "已启用该机器人推送");
     } catch (err) {
       onToast?.(err?.message || "更新失败", "error");
+    } finally {
+      setTogglingId(null);
     }
   }
 
   async function handleTest(wh) {
+    if (testingId === wh.id) return;
     setTestingId(wh.id);
     try {
       await testDingTalkWebhook(wh.id);
@@ -154,6 +219,7 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
                 value={form.scopeKey}
                 onChange={(val) => setForm((f) => ({ ...f, scopeKey: val }))}
                 options={scopes.map((s) => ({ value: `${s.scopeType}:${s.scopeId}`, label: s.label }))}
+                placeholder="请选择绑定范围…"
                 ariaLabel="绑定范围"
               />
             </div>
@@ -203,6 +269,11 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
               />
             </div>
           </div>
+          {!form.secret.trim() && !form.keyword.trim() ? (
+            <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: -6, marginBottom: 10 }}>
+              提示：钉钉要求至少启用一种安全设置，建议填写加签密钥 Secret 或自定义关键词。
+            </div>
+          ) : null}
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8, marginBottom: 12 }}>
             <div className="toggle-row" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }} onClick={() => setForm((f) => ({ ...f, notifyMentions: !f.notifyMentions }))}>
@@ -221,8 +292,8 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
                 <span style={{ fontWeight: 600 }}>工作日定时推送晨报</span>
                 <Switch checked={form.morningEnabled} onChange={(val) => setForm((f) => ({ ...f, morningEnabled: val }))} ariaLabel="工作日定时推送晨报" />
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>推送时间</span>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>推送时间（北京时间）</span>
                 <CustomTimePicker
                   variant="sm"
                   style={{ width: 112 }}
@@ -239,7 +310,7 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
                 <span style={{ fontWeight: 600 }}>每周定时推送周报汇总</span>
                 <Switch checked={form.weeklyEnabled} onChange={(val) => setForm((f) => ({ ...f, weeklyEnabled: val }))} ariaLabel="每周定时推送周报汇总" />
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                 <CustomSelect
                   variant="sm"
                   style={{ width: 94 }}
@@ -261,7 +332,7 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
             </div>
           </div>
 
-          <button type="submit" className="btn btn-primary" disabled={!form.name.trim() || !form.webhookUrl.trim() || busy}>
+          <button type="submit" className="btn btn-primary" disabled={!form.scopeKey || !form.name.trim() || !form.webhookUrl.trim() || busy}>
             <Icon.Plus size={14} /> {busy ? "保存中…" : "保存钉钉机器人"}
           </button>
         </form>
@@ -275,7 +346,7 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
           <div style={{ padding: 24, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>正在加载…</div>
         ) : !webhooks.length ? (
           <div style={{ padding: 28, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
-            尚未绑定任何钉钉机器人。绑定后可在「日报 / 周报」一键直推钉钉群，并自动推送 @ 提醒与晨报。
+            尚未绑定任何钉钉机器人。绑定后可在「工作汇报」一键直推钉钉群，并自动推送 @ 提醒与晨报。
           </div>
         ) : (
           <div>
@@ -287,6 +358,7 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
                     <span className="badge badge-active">{scopeLabel(wh)}</span>
                     {!wh.isEnabled ? <span className="badge badge-hold">已暂停</span> : null}
                     {wh.hasSecret ? <span className="badge badge-done">已加签</span> : null}
+                    {wh.keyword ? <span className="badge badge-neutral">词：{wh.keyword}</span> : null}
                   </div>
                   <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 4 }}>
                     {wh.webhookUrlMasked}
@@ -297,13 +369,23 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
                     <span>晨报：{wh.morningEnabled ? `工作日 ${wh.morningTime}` : "关"}</span>
                     <span>周报：{wh.weeklyEnabled ? `${WEEKDAY_LABELS.find((d) => d.val === wh.weeklyDay)?.label || "周五"} ${wh.weeklyTime}` : "关"}</span>
                   </div>
+                  {(wh.lastMorningDate || wh.lastWeeklyDate) ? (
+                    <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 3 }} className="tabular">
+                      {wh.lastMorningDate ? `最近晨报：${wh.lastMorningDate}` : ""}
+                      {wh.lastMorningDate && wh.lastWeeklyDate ? " · " : ""}
+                      {wh.lastWeeklyDate ? `最近周报：${wh.lastWeeklyDate}` : ""}
+                    </div>
+                  ) : null}
                 </div>
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                   <button type="button" className="btn btn-primary btn-sm" disabled={testingId === wh.id} onClick={() => handleTest(wh)}>
                     <Icon.Send size={13} /> {testingId === wh.id ? "发送中…" : "发送测试"}
                   </button>
-                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleToggle(wh, "isEnabled")}>
-                    {wh.isEnabled ? "暂停" : "启用"}
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditModal(wh)}>
+                    <Icon.Edit size={13} /> 编辑
+                  </button>
+                  <button type="button" className="btn btn-secondary btn-sm" disabled={togglingId === wh.id} onClick={() => handleToggle(wh, "isEnabled")}>
+                    {togglingId === wh.id ? "处理中…" : (wh.isEnabled ? "暂停" : "启用")}
                   </button>
                   <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDelete(wh)}>删除</button>
                 </div>
@@ -312,6 +394,142 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
           </div>
         )}
       </div>
+
+      {/* Edit Webhook Modal */}
+      <Modal
+        open={Boolean(editingWh && editForm)}
+        onClose={() => { setEditingWh(null); setEditForm(null); }}
+        title={`编辑钉钉机器人「${editingWh?.name || ""}」`}
+        subtitle={editingWh ? `范围：${scopeLabel(editingWh)} · 留空地址或密钥表示保持原配置不变` : ""}
+        width={520}
+        footer={(
+          <>
+            <span />
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => { setEditingWh(null); setEditForm(null); }}>取消</button>
+              <button type="submit" form="dt-edit-form" className="btn btn-primary" disabled={!editForm?.name?.trim() || savingEdit}>
+                {savingEdit ? "保存中…" : "保存修改"}
+              </button>
+            </div>
+          </>
+        )}
+      >
+        {editForm ? (
+          <form id="dt-edit-form" onSubmit={handleSaveEdit}>
+            <div className="field">
+              <label className="field-label" htmlFor="dt-edit-name">机器人显示名称</label>
+              <input
+                id="dt-edit-name"
+                className="field-input"
+                value={editForm.name}
+                onChange={(e) => setEditForm((f) => ({ ...f, name: e.target.value }))}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="dt-edit-url">
+                更换 Webhook 地址（可选；当前：{editingWh?.webhookUrlMasked}）
+              </label>
+              <input
+                id="dt-edit-url"
+                className="field-input"
+                value={editForm.webhookUrl}
+                onChange={(e) => setEditForm((f) => ({ ...f, webhookUrl: e.target.value }))}
+                placeholder="留空保持当前地址不变"
+              />
+            </div>
+            <div className="field-row">
+              <div className="field">
+                <label className="field-label" htmlFor="dt-edit-secret">
+                  加签密钥 Secret（{editingWh?.hasSecret ? "已配置，留空不变" : "未配置"}）
+                </label>
+                <input
+                  id="dt-edit-secret"
+                  type="password"
+                  className="field-input"
+                  disabled={editForm.clearSecret}
+                  value={editForm.secret}
+                  onChange={(e) => setEditForm((f) => ({ ...f, secret: e.target.value }))}
+                  placeholder="输入新 SECxxxx 覆盖"
+                />
+                {editingWh?.hasSecret ? (
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
+                    <Checkbox
+                      checked={editForm.clearSecret}
+                      onChange={(val) => setEditForm((f) => ({ ...f, clearSecret: val, secret: val ? "" : f.secret }))}
+                      ariaLabel="清除加签密钥"
+                    />
+                    <span>清除已存加签密钥</span>
+                  </label>
+                ) : null}
+              </div>
+              <div className="field">
+                <label className="field-label" htmlFor="dt-edit-kw">自定义关键词</label>
+                <input
+                  id="dt-edit-kw"
+                  className="field-input"
+                  value={editForm.keyword}
+                  onChange={(e) => setEditForm((f) => ({ ...f, keyword: e.target.value }))}
+                  placeholder="如：工作台"
+                />
+              </div>
+            </div>
+
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginBottom: 12 }}>
+              <div className="toggle-row" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }} onClick={() => setEditForm((f) => ({ ...f, notifyMentions: !f.notifyMentions }))}>
+                <span>@ 提及与评论</span>
+                <Switch checked={editForm.notifyMentions} onChange={(val) => setEditForm((f) => ({ ...f, notifyMentions: val }))} ariaLabel="@提及推送" />
+              </div>
+              <div className="toggle-row" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }} onClick={() => setEditForm((f) => ({ ...f, notifyBlockers: !f.notifyBlockers }))}>
+                <span>任务阻塞告警</span>
+                <Switch checked={editForm.notifyBlockers} onChange={(val) => setEditForm((f) => ({ ...f, notifyBlockers: val }))} ariaLabel="阻塞告警" />
+              </div>
+            </div>
+
+            <div className="field-row">
+              <div className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
+                <div className="toggle-row" style={{ padding: 0, border: "none", marginBottom: 8 }} onClick={() => setEditForm((f) => ({ ...f, morningEnabled: !f.morningEnabled }))}>
+                  <span style={{ fontWeight: 600 }}>工作日晨报</span>
+                  <Switch checked={editForm.morningEnabled} onChange={(val) => setEditForm((f) => ({ ...f, morningEnabled: val }))} ariaLabel="工作日晨报" />
+                </div>
+                <CustomTimePicker
+                  variant="sm"
+                  style={{ width: 112 }}
+                  value={editForm.morningTime}
+                  disabled={!editForm.morningEnabled}
+                  onChange={(val) => setEditForm((f) => ({ ...f, morningTime: val }))}
+                  ariaLabel="晨报推送时间"
+                />
+              </div>
+
+              <div className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
+                <div className="toggle-row" style={{ padding: 0, border: "none", marginBottom: 8 }} onClick={() => setEditForm((f) => ({ ...f, weeklyEnabled: !f.weeklyEnabled }))}>
+                  <span style={{ fontWeight: 600 }}>每周周报汇总</span>
+                  <Switch checked={editForm.weeklyEnabled} onChange={(val) => setEditForm((f) => ({ ...f, weeklyEnabled: val }))} ariaLabel="每周周报汇总" />
+                </div>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                  <CustomSelect
+                    variant="sm"
+                    style={{ width: 88 }}
+                    value={String(editForm.weeklyDay)}
+                    disabled={!editForm.weeklyEnabled}
+                    onChange={(val) => setEditForm((f) => ({ ...f, weeklyDay: Number(val) }))}
+                    options={WEEKDAY_LABELS.map((d) => ({ value: String(d.val), label: d.label }))}
+                    ariaLabel="周报星期"
+                  />
+                  <CustomTimePicker
+                    variant="sm"
+                    style={{ width: 108 }}
+                    value={editForm.weeklyTime}
+                    disabled={!editForm.weeklyEnabled}
+                    onChange={(val) => setEditForm((f) => ({ ...f, weeklyTime: val }))}
+                    ariaLabel="周报时间"
+                  />
+                </div>
+              </div>
+            </div>
+          </form>
+        ) : null}
+      </Modal>
     </>
   );
 }

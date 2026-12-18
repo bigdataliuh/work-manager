@@ -1,18 +1,16 @@
-import React, { useMemo, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, getCellItems } from "../data.js";
-import { CustomSelect } from "../components/FormControls.jsx";
+import React, { useCallback, useMemo, useState } from "react";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, deadlineSortValue, getCellItems } from "../data.js";
+import { Checkbox, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
 
-function nextOption(list, current) {
-  const idx = list.indexOf(current);
-  return list[(idx + 1) % list.length];
-}
+const PRIO_RANK = { 高: 0, 中: 1, 低: 2 };
 
 export function TasksView({
   categories,
   categoryColors,
   projects = [],
+  readOnly = false,
   filteredTasks,
   todayKey,
   weekStart,
@@ -22,29 +20,24 @@ export function TasksView({
   onOpenTask,
   onOpenPlanDrawer,
   onQuickUpdateTask,
+  onBatchUpdateTasks,
   onArchiveTask,
   onCreateTask
 }) {
   const [statusFilter, setStatusFilter] = useState("全部");
   const [priorityFilter, setPriorityFilter] = useState("全部");
   const [projectFilter, setProjectFilter] = useState("全部");
+  const [onlyBlocked, setOnlyBlocked] = useState(false);
+  const [onlyOverdue, setOnlyOverdue] = useState(false);
+  const [sortBy, setSortBy] = useState("default"); // default | deadline | priority | progress | name
+  const [selectedIds, setSelectedIds] = useState(() => new Set());
 
   const projectById = useMemo(
     () => new Map(projects.map((p) => [Number(p.id), p])),
     [projects]
   );
 
-  const visibleTasks = useMemo(() => {
-    return filteredTasks.filter((task) => {
-      if (statusFilter !== "全部" && task.status !== statusFilter) return false;
-      if (priorityFilter !== "全部" && task.priority !== priorityFilter) return false;
-      if (projectFilter === "blocked" && !task.blocked) return false;
-      if (projectFilter !== "全部" && projectFilter !== "blocked" && String(task.projectId || "") !== projectFilter) return false;
-      return true;
-    });
-  }, [filteredTasks, statusFilter, priorityFilter, projectFilter]);
-
-  function getWeekProgress(task) {
+  const getWeekProgress = useCallback((task) => {
     let total = 0;
     let done = 0;
     for (const day of Object.keys(task.dailyActions || {})) {
@@ -56,6 +49,85 @@ export function TasksView({
       }
     }
     return { total, done };
+  }, [weekStart, weekEnd]);
+
+  const visibleTasks = useMemo(() => {
+    const list = filteredTasks.filter((task) => {
+      if (statusFilter !== "全部" && task.status !== statusFilter) return false;
+      if (priorityFilter !== "全部" && task.priority !== priorityFilter) return false;
+      if (projectFilter !== "全部" && String(task.projectId || "") !== projectFilter) return false;
+      if (onlyBlocked && !task.blocked) return false;
+      if (onlyOverdue) {
+        const isOverdue = task.status !== "已完成" && task.deadlineMode === "date" && Boolean(task.deadlineDate) && task.deadlineDate < todayKey;
+        if (!isOverdue) return false;
+      }
+      return true;
+    });
+    if (sortBy === "default") return list;
+    return [...list].sort((a, b) => {
+      if (sortBy === "deadline") {
+        const da = deadlineSortValue(a);
+        const db = deadlineSortValue(b);
+        if (da !== db) return da - db;
+        return String(a.name || "").localeCompare(String(b.name || ""), "zh-Hans-CN");
+      }
+      if (sortBy === "priority") {
+        const pa = PRIO_RANK[a.priority] ?? 1;
+        const pb = PRIO_RANK[b.priority] ?? 1;
+        if (pa !== pb) return pa - pb;
+        return deadlineSortValue(a) - deadlineSortValue(b);
+      }
+      if (sortBy === "progress") {
+        const ra = getWeekProgress(a);
+        const rb = getWeekProgress(b);
+        const pctA = ra.total ? ra.done / ra.total : -1;
+        const pctB = rb.total ? rb.done / rb.total : -1;
+        return pctB - pctA;
+      }
+      return String(a.name || "").localeCompare(String(b.name || ""), "zh-Hans-CN");
+    });
+  }, [filteredTasks, statusFilter, priorityFilter, projectFilter, onlyBlocked, onlyOverdue, todayKey, sortBy, getWeekProgress]);
+
+  const hasActiveFilter = filterCat !== "全部" || statusFilter !== "全部" || priorityFilter !== "全部" || projectFilter !== "全部" || onlyBlocked || onlyOverdue || sortBy !== "default";
+
+  function resetAllFilters() {
+    setFilterCat("全部");
+    setStatusFilter("全部");
+    setPriorityFilter("全部");
+    setProjectFilter("全部");
+    setOnlyBlocked(false);
+    setOnlyOverdue(false);
+    setSortBy("default");
+  }
+
+  const visibleSelectedIds = useMemo(
+    () => visibleTasks.filter((t) => selectedIds.has(t.id)).map((t) => t.id),
+    [visibleTasks, selectedIds]
+  );
+
+  const allVisibleSelected = visibleTasks.length > 0 && visibleSelectedIds.length === visibleTasks.length;
+
+  function toggleSelectAll() {
+    if (allVisibleSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(visibleTasks.map((t) => t.id)));
+    }
+  }
+
+  function toggleSelectOne(id) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function runBatch(op, value) {
+    if (!visibleSelectedIds.length || readOnly) return;
+    onBatchUpdateTasks?.(visibleSelectedIds, op, value);
+    if (op === "archive" || op === "delete") setSelectedIds(new Set());
   }
 
   return (
@@ -80,7 +152,23 @@ export function TasksView({
           })}
         </div>
 
-        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <div style={{ display: "flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={`filter-pill ${onlyBlocked ? "active" : ""}`}
+            style={onlyBlocked ? { background: "var(--danger-solid)", color: "#fff" } : undefined}
+            onClick={() => setOnlyBlocked((v) => !v)}
+          >
+            <Icon.AlertOctagon size={12} /> 阻塞
+          </button>
+          <button
+            type="button"
+            className={`filter-pill ${onlyOverdue ? "active" : ""}`}
+            style={onlyOverdue ? { background: "var(--warning)", color: "#fff" } : undefined}
+            onClick={() => setOnlyOverdue((v) => !v)}
+          >
+            <Icon.Clock size={12} /> 逾期
+          </button>
           <CustomSelect
             variant="compact"
             value={statusFilter}
@@ -95,25 +183,102 @@ export function TasksView({
             options={[{ value: "全部", label: "全部优先级" }, ...PRIORITY_OPTIONS.map((p) => ({ value: p, label: `优先级：${p}` }))]}
             ariaLabel="按优先级筛选"
           />
+          {projects.length > 0 ? (
+            <CustomSelect
+              variant="compact"
+              value={projectFilter}
+              onChange={setProjectFilter}
+              options={[
+                { value: "全部", label: "全部项目组" },
+                ...projects.map((p) => ({ value: String(p.id), label: p.name, color: p.color }))
+              ]}
+              ariaLabel="按项目筛选"
+            />
+          ) : null}
           <CustomSelect
             variant="compact"
-            value={projectFilter}
-            onChange={setProjectFilter}
+            value={sortBy}
+            onChange={setSortBy}
             options={[
-              { value: "全部", label: "全部项目/范围" },
-              { value: "blocked", label: "仅看阻塞任务" },
-              ...projects.map((p) => ({ value: String(p.id), label: `项目：${p.name}`, color: p.color }))
+              { value: "default", label: "默认排序" },
+              { value: "deadline", label: "按截止日期" },
+              { value: "priority", label: "按优先级" },
+              { value: "progress", label: "按本周进度" },
+              { value: "name", label: "按任务名称" }
             ]}
-            ariaLabel="按项目或阻塞筛选"
+            ariaLabel="排序方式"
           />
+          {hasActiveFilter ? (
+            <button type="button" className="btn btn-ghost btn-sm" onClick={resetAllFilters}>
+              <Icon.RotateCcw size={12} /> 重置
+            </button>
+          ) : null}
         </div>
       </div>
 
       <div className="stage-scroll">
         <div className="stage-container">
-          <div className="card" style={{ overflow: "hidden" }}>
+          {!readOnly && visibleSelectedIds.length > 0 ? (
+            <div className="card" style={{ padding: "10px 14px", marginBottom: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", borderColor: "var(--accent)", background: "var(--accent-soft)" }}>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "var(--accent)" }}>
+                已选中 {visibleSelectedIds.length} 项任务
+              </span>
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => runBatch("status", "已完成")}>
+                  <Icon.Check size={13} /> 标记完成
+                </button>
+                <button type="button" className="btn btn-success btn-sm" onClick={() => runBatch("archive")}>
+                  <Icon.Archive size={13} /> 批量归档
+                </button>
+                <CustomSelect
+                  variant="compact"
+                  value=""
+                  placeholder="改优先级…"
+                  options={PRIORITY_OPTIONS.map((p) => ({ value: p, label: `设为 ${p} 优先级` }))}
+                  onChange={(val) => { if (val) runBatch("priority", val); }}
+                  ariaLabel="批量修改优先级"
+                />
+                <CustomSelect
+                  variant="compact"
+                  value=""
+                  placeholder="改分类…"
+                  options={categories.map((c) => ({ value: c, label: c, color: catColor(c, categoryColors) }))}
+                  onChange={(val) => { if (val) runBatch("category", val); }}
+                  ariaLabel="批量修改分类"
+                />
+                {projects.length > 0 ? (
+                  <CustomSelect
+                    variant="compact"
+                    value=""
+                    placeholder="改项目组…"
+                    options={[
+                      { value: "__none__", label: "移出项目组" },
+                      ...projects.filter((p) => p.status === "active").map((p) => ({ value: String(p.id), label: p.name, color: p.color }))
+                    ]}
+                    onChange={(val) => { if (val) runBatch("projectId", val === "__none__" ? null : Number(val)); }}
+                    ariaLabel="批量修改项目组"
+                  />
+                ) : null}
+                <button type="button" className="btn btn-danger btn-sm" onClick={() => runBatch("delete")}>
+                  <Icon.Trash size={13} /> 删除
+                </button>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedIds(new Set())}>
+                  取消
+                </button>
+              </div>
+            </div>
+          ) : null}
+
+          <div className="card" style={{ overflow: "visible" }}>
             <div className="task-list-row head">
-              <span>任务名称（点击状态/优先级可快速切换）</span>
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                {!readOnly ? (
+                  <span onClick={(e) => e.stopPropagation()}>
+                    <Checkbox checked={allVisibleSelected} onChange={toggleSelectAll} ariaLabel="全选当前列表" />
+                  </span>
+                ) : null}
+                <span>任务名称</span>
+              </span>
               <span>分类</span>
               <span>优先级</span>
               <span>状态</span>
@@ -128,35 +293,55 @@ export function TasksView({
                 title="没有符合条件的任务"
                 description="调整上方筛选条件，或者点击下方按钮新建一个任务。"
                 actions={(
-                  <button type="button" className="btn btn-primary" onClick={onCreateTask}>
-                    <Icon.Plus size={15} /> 新建任务
-                  </button>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    {hasActiveFilter ? (
+                      <button type="button" className="btn btn-secondary" onClick={resetAllFilters}>
+                        重置筛选
+                      </button>
+                    ) : null}
+                    {!readOnly ? (
+                      <button type="button" className="btn btn-primary" onClick={onCreateTask}>
+                        <Icon.Plus size={15} /> 新建任务
+                      </button>
+                    ) : null}
+                  </div>
                 )}
               />
             ) : visibleTasks.map((task) => {
               const progress = getWeekProgress(task);
               const pct = progress.total ? Math.round((progress.done / progress.total) * 100) : 0;
+              const isSelected = selectedIds.has(task.id);
               return (
-                <div key={task.id} className="task-list-row" onClick={() => onOpenTask(task)}>
-                  <div style={{ minWidth: 0 }}>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                        {task.name}
+                <div key={task.id} className={`task-list-row ${isSelected ? "selected" : ""}`} onClick={() => onOpenTask(task)}>
+                  <div style={{ minWidth: 0, display: "flex", alignItems: "flex-start", gap: 8 }}>
+                    {!readOnly ? (
+                      <span style={{ paddingTop: 2 }} onClick={(e) => e.stopPropagation()}>
+                        <Checkbox checked={isSelected} onChange={() => toggleSelectOne(task.id)} ariaLabel={`选择 ${task.name}`} />
                       </span>
-                      {task.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
-                      {task.projectId && projectById.get(Number(task.projectId)) ? (
-                        <span className="badge-project">
-                          <span className="pill-dot" style={{ background: projectById.get(Number(task.projectId)).color }} />
-                          {projectById.get(Number(task.projectId)).name}
+                    ) : null}
+                    <div style={{ minWidth: 0, flex: 1 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {task.name}
                         </span>
+                        {task.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
+                        {task.projectId && projectById.get(Number(task.projectId)) ? (
+                          <span className="badge-project">
+                            <span className="pill-dot" style={{ background: projectById.get(Number(task.projectId)).color }} />
+                            {projectById.get(Number(task.projectId)).name}
+                          </span>
+                        ) : null}
+                        <span className="col-show-md">
+                          <DeadlineChip task={task} todayKey={todayKey} />
+                        </span>
+                      </div>
+                      {task.responsible || task.participants || task.checklist?.length ? (
+                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
+                          {task.responsible}{task.participants ? ` · ${task.participants}` : ""}
+                          {task.checklist?.length ? ` · 清单 ${task.checklist.filter((c) => c.done).length}/${task.checklist.length}` : ""}
+                        </div>
                       ) : null}
                     </div>
-                    {task.responsible || task.participants || task.checklist?.length ? (
-                      <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
-                        {task.responsible}{task.participants ? ` · ${task.participants}` : ""}
-                        {task.checklist?.length ? ` · 清单 ${task.checklist.filter((c) => c.done).length}/${task.checklist.length}` : ""}
-                      </div>
-                    ) : null}
                   </div>
 
                   <div>
@@ -166,32 +351,34 @@ export function TasksView({
                     </span>
                   </div>
 
-                  <div>
-                    <button
-                      type="button"
-                      style={{ background: "none", border: "none", padding: 0, cursor: "pointer" }}
-                      title="点击切换优先级"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onQuickUpdateTask({ ...task, priority: nextOption(PRIORITY_OPTIONS, task.priority) });
-                      }}
-                    >
+                  <div onClick={(event) => event.stopPropagation()}>
+                    {readOnly ? (
                       <PriorityBadge priority={task.priority} />
-                    </button>
+                    ) : (
+                      <CustomSelect
+                        variant="compact"
+                        style={{ minWidth: 68 }}
+                        value={task.priority}
+                        options={PRIORITY_OPTIONS.map((p) => ({ value: p, label: p }))}
+                        onChange={(val) => onQuickUpdateTask({ ...task, priority: val }, `优先级已设为「${val}」`)}
+                        ariaLabel="修改优先级"
+                      />
+                    )}
                   </div>
 
-                  <div>
-                    <button
-                      type="button"
-                      style={{ background: "none", border: "none", padding: 0, cursor: "pointer" }}
-                      title="点击切换状态"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onQuickUpdateTask({ ...task, status: nextOption(STATUS_OPTIONS, task.status) });
-                      }}
-                    >
+                  <div onClick={(event) => event.stopPropagation()}>
+                    {readOnly ? (
                       <StatusBadge status={task.status} />
-                    </button>
+                    ) : (
+                      <CustomSelect
+                        variant="compact"
+                        style={{ minWidth: 88 }}
+                        value={task.status}
+                        options={STATUS_OPTIONS.map((s) => ({ value: s, label: s }))}
+                        onChange={(val) => onQuickUpdateTask({ ...task, status: val }, `状态已更新为「${val}」`)}
+                        ariaLabel="修改状态"
+                      />
+                    )}
                   </div>
 
                   <div className="col-hide-md">
@@ -214,24 +401,28 @@ export function TasksView({
                   </div>
 
                   <div style={{ display: "flex", justifyContent: "flex-end", gap: 4 }} onClick={(event) => event.stopPropagation()}>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-icon btn-sm"
-                      title="记录今日计划"
-                      aria-label="记录今日计划"
-                      onClick={() => onOpenPlanDrawer(task.id, todayKey)}
-                    >
-                      <Icon.Calendar size={14} />
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-icon btn-sm"
-                      title="完结归档"
-                      aria-label="完结归档"
-                      onClick={() => onArchiveTask(task.id)}
-                    >
-                      <Icon.Archive size={14} />
-                    </button>
+                    {!readOnly ? (
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon btn-sm"
+                          title="记录今日计划"
+                          aria-label="记录今日计划"
+                          onClick={() => onOpenPlanDrawer(task.id, todayKey)}
+                        >
+                          <Icon.Calendar size={14} />
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-icon btn-sm"
+                          title="完结归档"
+                          aria-label="完结归档"
+                          onClick={() => onArchiveTask(task.id)}
+                        >
+                          <Icon.Archive size={14} />
+                        </button>
+                      </>
+                    ) : null}
                   </div>
                 </div>
               );

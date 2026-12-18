@@ -10,6 +10,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
   projectById,
   mentionUsers,
   currentUser,
+  readOnly = false,
   days,
   todayKey,
   muted,
@@ -23,6 +24,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
   onOpenPlanDrawer,
   onToggleItemDone,
   onDragStartItem,
+  onDragEndItem,
   onDragOverCell,
   onDragLeaveCell,
   onDropOnCell
@@ -34,7 +36,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
 
   function submitInline(day) {
     const text = inlineText.trim();
-    if (text) onCommitInlineAdd(task.id, day, text);
+    if (text && !readOnly) onCommitInlineAdd(task.id, day, text);
     setInlineText("");
     onCancelInlineAdd();
   }
@@ -81,24 +83,31 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
         const day = dateKey(date);
         const items = getCellItems(task, day);
         const isTodayCell = day === todayKey;
-        const isAdding = inlineCell?.taskId === task.id && inlineCell?.day === day;
-        const isDropTarget = dragTarget?.taskId === task.id && dragTarget?.day === day;
+        const isDeadlineCell = task.deadlineMode === "date" && task.deadlineDate === day && task.status !== "已完成";
+        const isAdding = !readOnly && inlineCell?.taskId === task.id && inlineCell?.day === day;
+        const isDropTarget = !readOnly && dragTarget?.taskId === task.id && dragTarget?.day === day;
 
         return (
           <div
             key={day}
             className={`week-day-cell ${isTodayCell ? "today" : ""} ${isDropTarget ? "drop-over" : ""}`}
             onDragOver={(event) => {
+              if (readOnly) return;
               event.preventDefault();
               onDragOverCell(task.id, day);
             }}
-            onDragLeave={() => onDragLeaveCell(task.id, day)}
+            onDragLeave={(event) => {
+              if (readOnly) return;
+              if (event.currentTarget.contains(event.relatedTarget)) return;
+              onDragLeaveCell(task.id, day);
+            }}
             onDrop={(event) => {
+              if (readOnly) return;
               event.preventDefault();
               onDropOnCell(task.id, day);
             }}
             onClick={() => {
-              if (isAdding) return;
+              if (readOnly || isAdding) return;
               if (items?.length) {
                 onOpenPlanDrawer(task.id, day);
               } else {
@@ -108,33 +117,42 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
               }
             }}
           >
+            {isDeadlineCell ? (
+              <div style={{ fontSize: 10.5, fontWeight: 700, color: day < todayKey ? "var(--danger-text)" : "var(--warn-text)", marginBottom: 4, display: "flex", alignItems: "center", gap: 4 }}>
+                <Icon.Clock size={11} /> 截止日
+              </div>
+            ) : null}
+
             {items?.map((item, index) => {
               const label = item.title || item.content.split("\n")[0];
               return (
                 <div
                   key={`${task.id}-${day}-${index}`}
                   className={`week-plan-pill ${item.done ? "done" : ""} ${item.status === "waiting" ? "waiting" : ""}`}
-                  draggable
-                  title={`${label}${item.content && item.title ? `\n${item.content}` : ""}\n拖拽可改期 · 点击打开详情`}
+                  draggable={!readOnly}
+                  title={`${label}${item.content && item.title ? `\n${item.content}` : ""}${readOnly ? "" : "\n拖拽可改期 · 点击打开详情"}`}
                   onDragStart={(event) => {
+                    if (readOnly) return;
                     event.stopPropagation();
                     event.dataTransfer.effectAllowed = "move";
                     event.dataTransfer.setData("text/plain", `${task.id}|${day}|${index}`);
                     onDragStartItem({ taskId: task.id, day, visibleIndex: index });
                   }}
+                  onDragEnd={() => onDragEndItem?.()}
                   onClick={(event) => {
                     event.stopPropagation();
-                    onOpenPlanDrawer(task.id, day);
+                    if (!readOnly) onOpenPlanDrawer(task.id, day);
                   }}
                 >
                   <button
                     type="button"
+                    disabled={readOnly}
                     className={`check-circle sm ${item.done ? "done" : ""}`}
                     aria-label={item.done ? "取消完成" : "标记完成"}
                     aria-pressed={item.done}
                     onClick={(event) => {
                       event.stopPropagation();
-                      onToggleItemDone(task.id, day, index);
+                      if (!readOnly) onToggleItemDone(task.id, day, index);
                     }}
                   >
                     {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
@@ -147,7 +165,16 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
             })}
 
             {isAdding ? (
-              <div className="inline-add-box" onClick={(event) => event.stopPropagation()}>
+              <div
+                className="inline-add-box"
+                onClick={(event) => event.stopPropagation()}
+                onBlur={(event) => {
+                  if (event.currentTarget.contains(event.relatedTarget)) return;
+                  if (document.querySelector(".mention-dropdown")) return;
+                  if (inlineText.trim()) submitInline(day);
+                  else onCancelInlineAdd();
+                }}
+              >
                 <MentionInput
                   inputRef={inputRef}
                   className="inline-add-input"
@@ -158,6 +185,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
                   placeholder="输入计划，打 @ 选同事，回车保存…"
                   onChange={setInlineText}
                   onKeyDown={(event) => {
+                    if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
                     if (event.key === "Enter") {
                       event.preventDefault();
                       submitInline(day);
@@ -198,7 +226,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
                   </div>
                 </div>
               </div>
-            ) : items?.length ? (
+            ) : !readOnly && items?.length ? (
               <div className="week-cell-footer-add">
                 <button
                   type="button"
@@ -225,11 +253,11 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
                   编辑
                 </button>
               </div>
-            ) : (
+            ) : !readOnly ? (
               <div className="week-cell-add-hint">
                 <Icon.Plus size={13} /> 速记
               </div>
-            )}
+            ) : null}
           </div>
         );
       })}
@@ -243,6 +271,8 @@ export function WeekView({
   projects = [],
   mentionUsers = [],
   currentUser = null,
+  readOnly = false,
+  weekOffset = 0,
   filteredTasks,
   allTasksCount,
   days,
@@ -267,6 +297,9 @@ export function WeekView({
   const [inlineCell, setInlineCell] = useState(null);
   const [dragSource, setDragSource] = useState(null);
   const [dragTarget, setDragTarget] = useState(null);
+  const [workdaysOnly, setWorkdaysOnly] = useState(false);
+
+  const visibleDays = useMemo(() => (workdaysOnly ? days.slice(0, 5) : days), [days, workdaysOnly]);
 
   const projectById = useMemo(
     () => new Map(projects.map((p) => [Number(p.id), p])),
@@ -278,13 +311,14 @@ export function WeekView({
   const query = searchQuery.trim().toLowerCase();
 
   const nearbyDayKeys = useMemo(() => {
+    if (weekOffset !== 0) return [];
     const today = new Date(`${todayKey}T00:00:00`);
     return [-1, 0, 1].map((offset) => {
       const date = new Date(today);
       date.setDate(today.getDate() + offset);
       return dateKey(date);
     });
-  }, [todayKey]);
+  }, [todayKey, weekOffset]);
 
   const sections = useMemo(() => {
     const isActive = (task) => {
@@ -320,7 +354,7 @@ export function WeekView({
           done += items.filter((i) => i.done).length;
         }
       });
-      map[key] = { count, done };
+      map[key] = { count, done, pending: count - done };
     });
     return map;
   }, [days, filteredTasks]);
@@ -333,7 +367,7 @@ export function WeekView({
 
   function handleDrop(targetTaskId, targetDay) {
     setDragTarget(null);
-    if (!dragSource) return;
+    if (!dragSource || readOnly) return;
     if (dragSource.taskId === targetTaskId && dragSource.day === targetDay) {
       setDragSource(null);
       return;
@@ -370,10 +404,14 @@ export function WeekView({
           })}
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-            点击空格回车速记 · 拖拽计划可改期
-          </span>
+        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+          <button
+            type="button"
+            className={`filter-pill ${workdaysOnly ? "active" : ""}`}
+            onClick={() => setWorkdaysOnly((v) => !v)}
+          >
+            {workdaysOnly ? "仅工作日（周一–五）" : "完整 7 天"}
+          </button>
           <div className="segmented">
             <button
               type="button"
@@ -393,26 +431,29 @@ export function WeekView({
         </div>
       </div>
 
-      <div className="week-stage">
+      <div className="week-stage" style={{ "--week-cols": visibleDays.length }}>
         <div className="week-grid-row week-header">
           <div className="week-corner">
             <span>事项</span>
             <span className="badge badge-neutral tabular">{filteredTasks.length}</span>
           </div>
-          {days.map((date) => {
+          {visibleDays.map((date) => {
             const key = dateKey(date);
             const isTodayCol = key === todayKey;
             const stat = dayTotals[key];
+            const overloaded = stat.pending >= 6;
             return (
               <div
                 key={key}
                 ref={isTodayCol ? todayColRef : null}
                 className={`week-day-head ${isTodayCol ? "today" : ""}`}
               >
-                <div className="week-day-dow">{dayLabel(date)}{isTodayCol ? " · 今天" : ""}</div>
+                <div className="week-day-dow">
+                  {dayLabel(date)}{isTodayCol ? " · 今天" : ""}
+                </div>
                 <div className="week-day-num tabular">{date.getMonth() + 1}/{date.getDate()}</div>
-                <div className="week-day-count tabular">
-                  {stat.count > 0 ? `${stat.done}/${stat.count} 完成` : "—"}
+                <div className="week-day-count tabular" style={overloaded ? { color: "var(--danger-text)", fontWeight: 600 } : undefined}>
+                  {stat.count > 0 ? `${stat.done}/${stat.count}${overloaded ? " · 负荷高" : " 完成"}` : "—"}
                 </div>
               </div>
             );
@@ -428,7 +469,7 @@ export function WeekView({
                 ? "试试切换分类、清空搜索词，或新建一条任务。"
                 : "创建任务后，你可以在周历格子里点击直接回车记计划，或拖拽排期。"
             }
-            actions={(
+            actions={!readOnly ? (
               <>
                 <button type="button" className="btn btn-primary" onClick={onCreateTask}>
                   <Icon.Plus size={15} /> 新建任务
@@ -439,7 +480,7 @@ export function WeekView({
                   </button>
                 ) : null}
               </>
-            )}
+            ) : null}
           />
         ) : sections.map(({ category, activeTasks, silentTasks, total }) => {
           const expanded = isSilentExpanded(category);
@@ -456,6 +497,7 @@ export function WeekView({
                     <button
                       type="button"
                       className="btn btn-ghost btn-sm"
+                      style={{ position: "sticky", left: 260 }}
                       onClick={() => onToggleSilentCategory(category, expanded)}
                     >
                       {expanded ? `收起静默任务 (${silentTasks.length})` : `展开静默任务 (${silentTasks.length})`}
@@ -472,7 +514,8 @@ export function WeekView({
                   projectById={projectById}
                   mentionUsers={mentionUsers}
                   currentUser={currentUser}
-                  days={days}
+                  readOnly={readOnly}
+                  days={visibleDays}
                   todayKey={todayKey}
                   muted={false}
                   highlighted={highlightedTaskId === task.id}
@@ -485,6 +528,7 @@ export function WeekView({
                   onOpenPlanDrawer={onOpenPlanDrawer}
                   onToggleItemDone={onToggleItemDone}
                   onDragStartItem={setDragSource}
+                  onDragEndItem={() => { setDragSource(null); setDragTarget(null); }}
                   onDragOverCell={(taskId, day) => setDragTarget((prev) => (prev?.taskId === taskId && prev?.day === day ? prev : { taskId, day }))}
                   onDragLeaveCell={(taskId, day) => setDragTarget((prev) => (prev?.taskId === taskId && prev?.day === day ? null : prev))}
                   onDropOnCell={handleDrop}
@@ -499,7 +543,8 @@ export function WeekView({
                   projectById={projectById}
                   mentionUsers={mentionUsers}
                   currentUser={currentUser}
-                  days={days}
+                  readOnly={readOnly}
+                  days={visibleDays}
                   todayKey={todayKey}
                   muted
                   highlighted={highlightedTaskId === task.id}
@@ -512,6 +557,7 @@ export function WeekView({
                   onOpenPlanDrawer={onOpenPlanDrawer}
                   onToggleItemDone={onToggleItemDone}
                   onDragStartItem={setDragSource}
+                  onDragEndItem={() => { setDragSource(null); setDragTarget(null); }}
                   onDragOverCell={(taskId, day) => setDragTarget((prev) => (prev?.taskId === taskId && prev?.day === day ? prev : { taskId, day }))}
                   onDragLeaveCell={(taskId, day) => setDragTarget((prev) => (prev?.taskId === taskId && prev?.day === day ? null : prev))}
                   onDropOnCell={handleDrop}

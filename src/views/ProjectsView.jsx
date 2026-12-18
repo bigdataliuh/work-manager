@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   createProject,
   createProjectTask,
@@ -17,12 +17,20 @@ import { Avatar, DeadlineChip, EmptyState, Modal, PriorityBadge, StatusBadge } f
 import { appendUserMention, findMentionedUsers, getMentionLabel, groupUsersByDepartment, rankMentionCandidates, removeUserMention } from "../mentions.js";
 
 const PROJECT_COLORS = ["#2563EB", "#0F766E", "#7C3AED", "#D97706", "#DC2626", "#0284C7", "#059669", "#DB2777"];
+const KANBAN_MOVE_OPTIONS = [
+  { value: "待启动", label: "移至：待启动" },
+  { value: "进行中", label: "移至：进行中" },
+  { value: "blocked", label: "移至：阻塞预警" },
+  { value: "已完成", label: "移至：已完成" }
+];
 
 export function ProjectsView({
   currentUser,
   isSuperAdmin,
   canCreateProject,
   projects,
+  selectedProjectId = null,
+  onSelectProjectId,
   mentionUsers,
   todayKey,
   weekStart,
@@ -37,14 +45,28 @@ export function ProjectsView({
   onAskConfirm,
   onToast
 }) {
-  const [selectedId, setSelectedId] = useState(() => projects[0]?.id || null);
+  const [internalSelectedId, setInternalSelectedId] = useState(() => selectedProjectId || projects[0]?.id || null);
+  const selectedId = selectedProjectId || internalSelectedId;
+  const setSelectedId = useCallback((id) => {
+    setInternalSelectedId(id);
+    onSelectProjectId?.(id);
+  }, [onSelectProjectId]);
+
   const [board, setBoard] = useState(null);
   const [loading, setLoading] = useState(false);
+  const boardReqIdRef = useRef(0);
   const [boardMode, setBoardMode] = useState("kanban"); // "kanban" | "list"
   const [statusFilter, setStatusFilter] = useState("all"); // all | active | blocked | done
   const [memberFilter, setMemberFilter] = useState("all");
+  const [priorityFilter, setPriorityFilter] = useState("all");
+  const [onlyOverdue, setOnlyOverdue] = useState(false);
+  const [boardSearch, setBoardSearch] = useState("");
+  const [showAllMembers, setShowAllMembers] = useState(false);
   const [dragTask, setDragTask] = useState(null);
   const [dragOverCol, setDragOverCol] = useState(null);
+
+  // Blocker reason prompt when moving card to blocked column
+  const [blockerPrompt, setBlockerPrompt] = useState({ open: false, task: null, reason: "" });
 
   // Quick-create project task modal
   const [newTaskOpen, setNewTaskOpen] = useState(false);
@@ -52,6 +74,8 @@ export function ProjectsView({
     name: "",
     category: categories[0] || "日常任务",
     priority: "高",
+    status: "进行中",
+    assigneeUserId: "",
     deadlineDate: "",
     participants: "",
     description: ""
@@ -59,7 +83,7 @@ export function ProjectsView({
 
   // Create / Edit Project modal
   const [projectModal, setProjectModal] = useState({ open: false, mode: "create", project: null });
-  const [form, setForm] = useState({ name: "", code: "", description: "", color: PROJECT_COLORS[0] });
+  const [form, setForm] = useState({ name: "", code: "", description: "", color: PROJECT_COLORS[0], status: "active" });
   const [memberModalOpen, setMemberModalOpen] = useState(false);
   const [memberDraft, setMemberDraft] = useState(new Map()); // userId -> "lead" | "member"
   const [memberSearch, setMemberSearch] = useState("");
@@ -76,6 +100,8 @@ export function ProjectsView({
     [projects, effectiveProjectId]
   );
 
+  const isArchivedProject = activeProject?.status === "archived";
+
   const canManageActive = Boolean(
     activeProject && (isSuperAdmin || activeProject.memberRole === "lead")
   );
@@ -85,14 +111,18 @@ export function ProjectsView({
       setBoard(null);
       return;
     }
+    const reqId = ++boardReqIdRef.current;
     setLoading(true);
     try {
       const res = await getProjectBoard(effectiveProjectId, { today: todayKey, weekStart, weekEnd });
+      if (reqId !== boardReqIdRef.current) return;
       setBoard(res);
     } catch (err) {
-      onToast?.(err?.message || "加载项目看板失败", "error");
+      if (reqId === boardReqIdRef.current) {
+        onToast?.(err?.message || "加载项目看板失败", "error");
+      }
     } finally {
-      setLoading(false);
+      if (reqId === boardReqIdRef.current) setLoading(false);
     }
   }, [effectiveProjectId, todayKey, weekStart, weekEnd, onToast]);
 
@@ -106,24 +136,34 @@ export function ProjectsView({
   );
 
   async function handleCreateProjectTask(event) {
-    event.preventDefault();
-    if (!activeProject || !newTaskForm.name.trim() || saving) return;
+    event?.preventDefault();
+    if (!activeProject || isArchivedProject || !newTaskForm.name.trim() || saving) return;
     setSaving(true);
     try {
-      await createProjectTask(activeProject.id, {
+      const created = await createProjectTask(activeProject.id, {
         name: newTaskForm.name.trim(),
         category: newTaskForm.category,
         priority: newTaskForm.priority,
-        status: "进行中",
+        status: newTaskForm.status || "进行中",
+        assigneeUserId: newTaskForm.assigneeUserId ? Number(newTaskForm.assigneeUserId) : undefined,
         deadlineMode: newTaskForm.deadlineDate ? "date" : "none",
         deadlineDate: newTaskForm.deadlineDate || "",
         participants: newTaskForm.participants,
         description: newTaskForm.description
       });
       setNewTaskOpen(false);
-      setNewTaskForm({ name: "", category: categories[0] || "日常任务", priority: "高", deadlineDate: "", participants: "", description: "" });
+      setNewTaskForm({
+        name: "",
+        category: categories[0] || "日常任务",
+        priority: "高",
+        status: "进行中",
+        assigneeUserId: currentUser?.id ? String(currentUser.id) : "",
+        deadlineDate: "",
+        participants: "",
+        description: ""
+      });
       await refreshBoard();
-      onOwnWorkspaceMutated?.();
+      onOwnWorkspaceMutated?.(created?.workspaceUserId || currentUser?.id);
       onToast?.("项目任务已创建并同步至看板");
     } catch (err) {
       onToast?.(err?.message || "创建项目任务失败", "error");
@@ -132,20 +172,27 @@ export function ProjectsView({
     }
   }
 
-  async function handleKanbanMove(task, targetCol) {
-    if (!task?.workspaceUser?.id || !task?.id) return;
+  async function executeKanbanMove(task, targetCol, blockerReason = "") {
+    if (!task?.workspaceUser?.id || !task?.id || task.archived || isArchivedProject) return;
     let patch = null;
     if (targetCol === "blocked") {
-      if (task.blocked && task.status !== "已完成") return;
-      patch = { blocked: true, status: task.status === "已完成" ? "进行中" : task.status };
+      patch = {
+        blocked: true,
+        blockerReason: String(blockerReason || "").trim(),
+        status: task.status === "已完成" ? "进行中" : task.status
+      };
     } else {
       if (task.status === targetCol && !task.blocked) return;
-      patch = { status: targetCol, blocked: false };
+      patch = {
+        status: targetCol,
+        blocked: false,
+        blockerReason: ""
+      };
     }
     try {
       await patchCollabTask(task.workspaceUser.id, task.id, patch, task.version ?? null);
       await refreshBoard();
-      if (task.workspaceUser.id === currentUser?.id) onOwnWorkspaceMutated?.();
+      onOwnWorkspaceMutated?.(task.workspaceUser.id);
       onToast?.(targetCol === "blocked" ? `已标记「${task.name}」为阻塞` : `已移至「${targetCol}」`);
     } catch (err) {
       if (err?.status === 409) {
@@ -157,18 +204,55 @@ export function ProjectsView({
     }
   }
 
+  function handleKanbanMove(task, targetCol) {
+    if (!task?.workspaceUser?.id || !task?.id || task.archived || isArchivedProject) return;
+    if (targetCol === "blocked") {
+      if (task.blocked && task.status !== "已完成") return;
+      setBlockerPrompt({ open: true, task, reason: task.blockerReason || "" });
+      return;
+    }
+    executeKanbanMove(task, targetCol);
+  }
+
+  const allBoardTasks = useMemo(() => {
+    const active = (board?.tasks || []).map((t) => ({ ...t, archived: false }));
+    const archived = (board?.archivedTasks || []).map((t) => ({ ...t, archived: true, status: "已完成", blocked: false }));
+    return [...active, ...archived];
+  }, [board]);
+
+  const matchesBoardFilters = useCallback((t) => {
+    if (memberFilter !== "all" && String(t.workspaceUser?.id) !== memberFilter) return false;
+    if (priorityFilter !== "all" && t.priority !== priorityFilter) return false;
+    if (onlyOverdue) {
+      const overdue = !t.archived && t.status !== "已完成" && t.deadlineMode === "date" && Boolean(t.deadlineDate) && t.deadlineDate < todayKey;
+      if (!overdue) return false;
+    }
+    const q = boardSearch.trim().toLowerCase();
+    if (q) {
+      const hay = [t.name, t.responsible, t.participants, t.blockerReason, t.workspaceUser?.displayName, t.workspaceUser?.username]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  }, [memberFilter, priorityFilter, onlyOverdue, todayKey, boardSearch]);
+
   const kanbanColumns = useMemo(() => {
-    const list = (board?.tasks || []).filter((t) => memberFilter === "all" || String(t.workspaceUser?.id) === memberFilter);
+    const activeList = (board?.tasks || []).filter(matchesBoardFilters);
+    const archivedList = (board?.archivedTasks || [])
+      .map((t) => ({ ...t, archived: true, status: "已完成", blocked: false }))
+      .filter(matchesBoardFilters);
     return [
-      { key: "待启动", label: "待启动", tone: "neutral", tasks: list.filter((t) => !t.blocked && t.status === "待启动") },
-      { key: "进行中", label: "进行中", tone: "active", tasks: list.filter((t) => !t.blocked && (t.status === "进行中" || t.status === "已搁置")) },
-      { key: "blocked", label: "阻塞预警", tone: "danger", tasks: list.filter((t) => t.blocked && t.status !== "已完成") },
-      { key: "已完成", label: "已完成", tone: "success", tasks: list.filter((t) => t.status === "已完成") }
+      { key: "待启动", label: "待启动", tone: "neutral", tasks: activeList.filter((t) => !t.blocked && t.status === "待启动") },
+      { key: "进行中", label: "进行中", tone: "active", tasks: activeList.filter((t) => !t.blocked && (t.status === "进行中" || t.status === "已搁置")) },
+      { key: "blocked", label: "阻塞预警", tone: "danger", tasks: activeList.filter((t) => t.blocked && t.status !== "已完成") },
+      { key: "已完成", label: "已完成", tone: "success", tasks: [...activeList.filter((t) => t.status === "已完成"), ...archivedList] }
     ];
-  }, [board, memberFilter]);
+  }, [board, matchesBoardFilters]);
 
   function openCreateModal() {
-    setForm({ name: "", code: "", description: "", color: PROJECT_COLORS[projects.length % PROJECT_COLORS.length] });
+    setForm({ name: "", code: "", description: "", color: PROJECT_COLORS[projects.length % PROJECT_COLORS.length], status: "active" });
     setProjectModal({ open: true, mode: "create", project: null });
   }
 
@@ -177,7 +261,8 @@ export function ProjectsView({
       name: project.name || "",
       code: project.code || "",
       description: project.description || "",
-      color: project.color || PROJECT_COLORS[0]
+      color: project.color || PROJECT_COLORS[0],
+      status: project.status === "archived" ? "archived" : "active"
     });
     setProjectModal({ open: true, mode: "edit", project });
   }
@@ -192,7 +277,7 @@ export function ProjectsView({
   }
 
   async function handleSaveProject(event) {
-    event.preventDefault();
+    event?.preventDefault();
     if (!form.name.trim() || saving) return;
     setSaving(true);
     try {
@@ -205,7 +290,7 @@ export function ProjectsView({
         await updateProject(projectModal.project.id, form);
         await onRefreshProjects?.();
         await refreshBoard();
-        onToast?.("项目信息已更新");
+        onToast?.(form.status === "archived" ? "项目组已归档" : "项目信息已更新");
       }
       setProjectModal({ open: false, mode: "create", project: null });
     } catch (err) {
@@ -215,7 +300,7 @@ export function ProjectsView({
     }
   }
 
-  async function handleSaveMembers() {
+  async function executeSaveMembers() {
     if (!activeProject || !memberDraft.size || saving) return;
     setSaving(true);
     try {
@@ -230,6 +315,25 @@ export function ProjectsView({
     } finally {
       setSaving(false);
     }
+  }
+
+  function handleSaveMembers() {
+    if (!activeProject || !memberDraft.size || saving) return;
+    // Warn if a non-super-admin lead is removing or demoting themselves
+    const myNextRole = currentUser ? memberDraft.get(currentUser.id) : null;
+    if (!isSuperAdmin && activeProject.memberRole === "lead" && myNextRole !== "lead") {
+      onAskConfirm?.({
+        title: myNextRole ? "确认卸任该项目负责人？" : "确认将自己移出该项目组？",
+        message: myNextRole
+          ? "保存后你将不再具备该项目的成员与配置管理权限。"
+          : "保存后你将立即失去对该项目组的访问权限。",
+        confirmLabel: "确认保存",
+        confirmTone: "danger",
+        onConfirm: executeSaveMembers
+      });
+      return;
+    }
+    executeSaveMembers();
   }
 
   function handleDeleteProject(project) {
@@ -251,15 +355,14 @@ export function ProjectsView({
   }
 
   const filteredTasks = useMemo(() => {
-    const list = board?.tasks || [];
-    return list.filter((t) => {
-      if (memberFilter !== "all" && String(t.workspaceUser?.id) !== memberFilter) return false;
-      if (statusFilter === "active" && t.status === "已完成") return false;
-      if (statusFilter === "blocked" && !t.blocked) return false;
-      if (statusFilter === "done" && t.status !== "已完成") return false;
+    return allBoardTasks.filter((t) => {
+      if (!matchesBoardFilters(t)) return false;
+      if (statusFilter === "active" && (t.archived || t.status === "已完成")) return false;
+      if (statusFilter === "blocked" && (!t.blocked || t.archived || t.status === "已完成")) return false;
+      if (statusFilter === "done" && !t.archived && t.status !== "已完成") return false;
       return true;
     });
-  }, [board, statusFilter, memberFilter]);
+  }, [allBoardTasks, matchesBoardFilters, statusFilter]);
 
   const memberDeptGroups = useMemo(
     () => groupUsersByDepartment(mentionUsers, currentUser?.departmentId || null),
@@ -286,6 +389,9 @@ export function ProjectsView({
     }
     return mentionUsers;
   }, [mentionUsers, memberSearch, memberDeptFilter, memberDeptGroups, currentUser?.departmentId]);
+
+  const activeMembers = activeProject?.members || [];
+  const visibleMembers = showAllMembers ? activeMembers : activeMembers.slice(0, 8);
 
   return (
     <div className="stage-scroll">
@@ -325,6 +431,10 @@ export function ProjectsView({
                       setSelectedId(p.id);
                       setMemberFilter("all");
                       setStatusFilter("all");
+                      setPriorityFilter("all");
+                      setOnlyOverdue(false);
+                      setBoardSearch("");
+                      setShowAllMembers(false);
                     }}
                   >
                     <span className="pill-dot" style={{ background: p.color, width: 10, height: 10 }} />
@@ -352,13 +462,17 @@ export function ProjectsView({
                           <span className="pill-dot" style={{ background: activeProject.color, width: 11, height: 11 }} />
                           <h2 style={{ margin: 0, fontSize: 18, fontWeight: 700 }}>{activeProject.name}</h2>
                           {activeProject.code ? <span className="badge badge-neutral">{activeProject.code}</span> : null}
-                          <span className="badge badge-active">跨部门隔离空间</span>
+                          {isArchivedProject ? (
+                            <span className="badge badge-hold">已归档（只读）</span>
+                          ) : (
+                            <span className="badge badge-active">跨部门隔离空间</span>
+                          )}
                         </div>
                         {activeProject.description ? (
                           <div style={{ fontSize: 13, color: "var(--ink-secondary)", marginTop: 6 }}>{activeProject.description}</div>
                         ) : null}
                         <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginTop: 10 }}>
-                          {(activeProject.members || []).map((m) => (
+                          {visibleMembers.map((m) => (
                             <span key={m.userId} className="badge badge-neutral" style={{ gap: 5 }}>
                               <Avatar name={m.displayName || m.username} seed={m.username} size={18} />
                               <span>{m.displayName || m.username}</span>
@@ -366,20 +480,41 @@ export function ProjectsView({
                               {m.memberRole === "lead" ? <span style={{ color: "var(--accent)", fontWeight: 700 }}>负责人</span> : null}
                             </span>
                           ))}
+                          {activeMembers.length > 8 ? (
+                            <button
+                              type="button"
+                              className="btn btn-ghost btn-sm"
+                              style={{ height: 24, fontSize: 11.5 }}
+                              onClick={() => setShowAllMembers((v) => !v)}
+                            >
+                              {showAllMembers ? "收起成员" : `+${activeMembers.length - 8} 名成员`}
+                            </button>
+                          ) : null}
                         </div>
                       </div>
 
                       <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() => {
-                            setNewTaskForm({ name: "", category: categories[0] || "日常任务", priority: "高", deadlineDate: "", participants: "", description: "" });
-                            setNewTaskOpen(true);
-                          }}
-                        >
-                          <Icon.Plus size={13} /> 新建项目任务
-                        </button>
+                        {!isArchivedProject ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => {
+                              setNewTaskForm({
+                                name: "",
+                                category: categories[0] || "日常任务",
+                                priority: "高",
+                                status: "进行中",
+                                assigneeUserId: currentUser?.id ? String(currentUser.id) : "",
+                                deadlineDate: "",
+                                participants: "",
+                                description: ""
+                              });
+                              setNewTaskOpen(true);
+                            }}
+                          >
+                            <Icon.Plus size={13} /> 新建项目任务
+                          </button>
+                        ) : null}
                         <button type="button" className="btn btn-secondary btn-sm" onClick={() => onGoToProjectReport?.(activeProject.id)}>
                           <Icon.FileText size={13} /> 生成项目周报
                         </button>
@@ -391,7 +526,7 @@ export function ProjectsView({
                             <button type="button" className="btn btn-secondary btn-sm" onClick={() => openEditModal(activeProject)}>
                               <Icon.Edit size={13} /> 编辑
                             </button>
-                            <button type="button" className="btn btn-danger btn-sm" onClick={() => handleDeleteProject(activeProject)}>
+                            <button type="button" className="btn btn-danger btn-sm" aria-label="删除项目组" onClick={() => handleDeleteProject(activeProject)}>
                               <Icon.Trash size={13} />
                             </button>
                           </>
@@ -480,27 +615,57 @@ export function ProjectsView({
                               </button>
                             ))}
                           </div>
-                        ) : (
-                          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                            支持多人拖拽流转状态 · 点击卡片直接共编清单与排期
-                          </span>
-                        )}
+                        ) : null}
                       </div>
 
-                      <CustomSelect
-                        variant="compact"
-                        value={memberFilter}
-                        onChange={setMemberFilter}
-                        options={[
-                          { value: "all", label: "全部项目成员" },
-                          ...(activeProject.members || []).map((m) => ({
-                            value: String(m.userId),
-                            label: m.displayName || m.username,
-                            sub: m.departmentName || undefined
-                          }))
-                        ]}
-                        ariaLabel="按成员筛选"
-                      />
+                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        <div className="search-box" style={{ minWidth: 150 }}>
+                          <Icon.Search size={13} className="search-box-icon" />
+                          <input
+                            value={boardSearch}
+                            onChange={(e) => setBoardSearch(e.target.value)}
+                            placeholder="搜任务/成员…"
+                            aria-label="筛选项目任务"
+                          />
+                          {boardSearch ? (
+                            <button type="button" className="search-box-clear" aria-label="清空" onClick={() => setBoardSearch("")}>
+                              <Icon.X size={12} />
+                            </button>
+                          ) : null}
+                        </div>
+                        <button
+                          type="button"
+                          className={`filter-pill ${onlyOverdue ? "active" : ""}`}
+                          style={onlyOverdue ? { background: "var(--warning)", color: "#fff" } : undefined}
+                          onClick={() => setOnlyOverdue((v) => !v)}
+                        >
+                          逾期
+                        </button>
+                        <CustomSelect
+                          variant="compact"
+                          value={priorityFilter}
+                          onChange={setPriorityFilter}
+                          options={[
+                            { value: "all", label: "全部优先级" },
+                            ...PRIORITY_OPTIONS.map((p) => ({ value: p, label: `${p}优先级` }))
+                          ]}
+                          ariaLabel="按优先级筛选"
+                        />
+                        <CustomSelect
+                          variant="compact"
+                          value={memberFilter}
+                          onChange={setMemberFilter}
+                          options={[
+                            { value: "all", label: "全部项目成员" },
+                            ...activeMembers.map((m) => ({
+                              value: String(m.userId),
+                              label: m.displayName || m.username,
+                              sub: m.departmentName || undefined
+                            }))
+                          ]}
+                          ariaLabel="按成员筛选"
+                        />
+                      </div>
                     </div>
 
                     {loading && !board ? (
@@ -512,13 +677,16 @@ export function ProjectsView({
                             key={col.key}
                             className={`kanban-col ${dragOverCol === col.key ? "drag-over" : ""}`}
                             onDragOver={(e) => {
+                              if (isArchivedProject) return;
                               e.preventDefault();
                               if (dragOverCol !== col.key) setDragOverCol(col.key);
                             }}
-                            onDragLeave={() => {
+                            onDragLeave={(e) => {
+                              if (e.currentTarget.contains(e.relatedTarget)) return;
                               if (dragOverCol === col.key) setDragOverCol(null);
                             }}
                             onDrop={(e) => {
+                              if (isArchivedProject) return;
                               e.preventDefault();
                               setDragOverCol(null);
                               if (dragTask) {
@@ -533,15 +701,25 @@ export function ProjectsView({
                             </div>
                             <div className="kanban-col-body">
                               {!col.tasks.length ? (
-                                <div className="kanban-empty">拖拽任务至此列</div>
+                                <div className="kanban-empty">{isArchivedProject ? "暂无任务" : "拖拽任务至此列"}</div>
                               ) : col.tasks.map((task) => {
                                 const isMine = task.workspaceUser?.id === currentUser?.id;
+                                const canDrag = !task.archived && !isArchivedProject;
+                                const currentColKey = task.blocked && task.status !== "已完成"
+                                  ? "blocked"
+                                  : (task.status === "已搁置" ? "进行中" : task.status);
                                 return (
                                   <div
-                                    key={`${task.workspaceUser?.id}-${task.id}`}
+                                    key={`${task.workspaceUser?.id}-${task.id}-${task.archived ? "arch" : "live"}`}
                                     className="kanban-card"
-                                    draggable
-                                    onDragStart={() => setDragTask(task)}
+                                    style={task.archived ? { opacity: 0.82 } : undefined}
+                                    draggable={canDrag}
+                                    onDragStart={(e) => {
+                                      if (!canDrag) return;
+                                      e.dataTransfer.effectAllowed = "move";
+                                      e.dataTransfer.setData("text/plain", String(task.id));
+                                      setDragTask(task);
+                                    }}
                                     onDragEnd={() => { setDragTask(null); setDragOverCol(null); }}
                                     onClick={() => onOpenCollabTask?.({ workspaceUserId: task.workspaceUser?.id, taskId: task.id })}
                                   >
@@ -555,6 +733,8 @@ export function ProjectsView({
                                       </div>
                                     ) : null}
                                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+                                      {task.archived ? <span className="badge badge-done">已归档</span> : null}
+                                      {!task.archived && task.status === "已搁置" ? <StatusBadge status="已搁置" /> : null}
                                       <DeadlineChip task={task} todayKey={todayKey} />
                                       {task.checklistTotal > 0 ? (
                                         <span className="badge badge-neutral tabular">清单 {task.checklistDone}/{task.checklistTotal}</span>
@@ -571,9 +751,20 @@ export function ProjectsView({
                                         </span>
                                       </span>
                                       <span style={{ fontSize: 11, color: "var(--ink-faint)", flexShrink: 0 }} className="tabular">
-                                        {isMine ? "我的" : "共编"}{task.version ? ` · v${task.version}` : ""}
+                                        {task.archived ? "只读归档" : `${isMine ? "我的" : "共编"}${task.version ? ` · v${task.version}` : ""}`}
                                       </span>
                                     </div>
+                                    {canDrag ? (
+                                      <div className="kanban-touch-move" style={{ marginTop: 8 }} onClick={(e) => e.stopPropagation()}>
+                                        <CustomSelect
+                                          variant="compact"
+                                          value={currentColKey}
+                                          options={KANBAN_MOVE_OPTIONS}
+                                          onChange={(val) => handleKanbanMove(task, val)}
+                                          ariaLabel="快速流转状态"
+                                        />
+                                      </div>
+                                    ) : null}
                                   </div>
                                 );
                               })}
@@ -591,10 +782,11 @@ export function ProjectsView({
                       const isMine = task.workspaceUser?.id === currentUser?.id;
                       return (
                         <div
-                          key={`${task.workspaceUser?.id}-${task.id}`}
+                          key={`${task.workspaceUser?.id}-${task.id}-${task.archived ? "arch" : "live"}`}
                           className="project-task-card"
+                          style={task.archived ? { opacity: 0.85 } : undefined}
                           onClick={() => {
-                            if (isMine) onOpenOwnTask?.(task.id);
+                            if (isMine && !task.archived) onOpenOwnTask?.(task.id);
                             else onOpenCollabTask?.({ workspaceUserId: task.workspaceUser?.id, taskId: task.id });
                           }}
                         >
@@ -602,7 +794,7 @@ export function ProjectsView({
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
                               <strong style={{ fontSize: 14 }}>{task.name}</strong>
                               <PriorityBadge priority={task.priority} />
-                              <StatusBadge status={task.status} />
+                              {task.archived ? <span className="badge badge-done">已归档</span> : <StatusBadge status={task.status} />}
                               {task.blocked ? <span className="badge badge-blocked"><Icon.AlertOctagon size={11} /> 阻塞</span> : null}
                               <DeadlineChip task={task} todayKey={todayKey} />
                             </div>
@@ -629,7 +821,7 @@ export function ProjectsView({
                             </div>
                           </div>
                           <span className="btn btn-ghost btn-sm" style={{ flexShrink: 0 }}>
-                            {isMine ? "编辑" : "协作共编"} <Icon.ArrowRight size={13} />
+                            {task.archived ? "查看快照" : (isMine ? "编辑" : "协作共编")} <Icon.ArrowRight size={13} />
                           </span>
                         </div>
                       );
@@ -642,6 +834,55 @@ export function ProjectsView({
         )}
       </div>
 
+      {/* Blocker Reason Prompt Modal */}
+      <Modal
+        open={blockerPrompt.open}
+        onClose={() => setBlockerPrompt({ open: false, task: null, reason: "" })}
+        title="填写阻塞说明"
+        subtitle={blockerPrompt.task ? `任务「${blockerPrompt.task.name}」即将移入阻塞预警列` : ""}
+        width={420}
+        footer={(
+          <>
+            <span />
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setBlockerPrompt({ open: false, task: null, reason: "" })}>
+                取消
+              </button>
+              <button
+                type="submit"
+                form="proj-blocker-form"
+                className="btn btn-danger"
+              >
+                <Icon.AlertOctagon size={13} /> 确认标记阻塞
+              </button>
+            </div>
+          </>
+        )}
+      >
+        <form
+          id="proj-blocker-form"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const target = blockerPrompt.task;
+            const reason = blockerPrompt.reason;
+            setBlockerPrompt({ open: false, task: null, reason: "" });
+            if (target) executeKanbanMove(target, "blocked", reason);
+          }}
+        >
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label className="field-label" htmlFor="proj-blocker-reason">阻塞卡点或待协助事项（可选，将同步推送提醒）</label>
+            <input
+              id="proj-blocker-reason"
+              className="field-input"
+              autoFocus
+              value={blockerPrompt.reason}
+              onChange={(e) => setBlockerPrompt((p) => ({ ...p, reason: e.target.value }))}
+              placeholder="如：等待法务审定合同条款 / 等客户确认终稿"
+            />
+          </div>
+        </form>
+      </Modal>
+
       {/* Create / Edit Project Modal */}
       <Modal
         open={projectModal.open}
@@ -653,14 +894,14 @@ export function ProjectsView({
             <span />
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn btn-secondary" onClick={() => setProjectModal({ open: false, mode: "create", project: null })}>取消</button>
-              <button type="button" className="btn btn-primary" disabled={!form.name.trim() || saving} onClick={handleSaveProject}>
+              <button type="submit" form="proj-edit-form" className="btn btn-primary" disabled={!form.name.trim() || saving}>
                 {saving ? "保存中…" : "保存"}
               </button>
             </div>
           </>
         )}
       >
-        <form onSubmit={handleSaveProject}>
+        <form id="proj-edit-form" onSubmit={handleSaveProject}>
           <div className="field">
             <label className="field-label" htmlFor="proj-name">项目组名称</label>
             <input id="proj-name" className="field-input" autoFocus value={form.name} onChange={(e) => setForm((f) => ({ ...f, name: e.target.value }))} placeholder="如：朝天宫文创联名专项组" />
@@ -673,6 +914,27 @@ export function ProjectsView({
             <label className="field-label" htmlFor="proj-desc">项目简介（可选）</label>
             <textarea id="proj-desc" className="field-textarea" rows={2} value={form.description} onChange={(e) => setForm((f) => ({ ...f, description: e.target.value }))} placeholder="说明项目目标或交付里程碑" />
           </div>
+          {projectModal.mode === "edit" ? (
+            <div className="field">
+              <span className="field-label">项目状态</span>
+              <div className="segmented full">
+                <button
+                  type="button"
+                  className={`segmented-item ${form.status !== "archived" ? "active" : ""}`}
+                  onClick={() => setForm((f) => ({ ...f, status: "active" }))}
+                >
+                  推进中
+                </button>
+                <button
+                  type="button"
+                  className={`segmented-item ${form.status === "archived" ? "active" : ""}`}
+                  onClick={() => setForm((f) => ({ ...f, status: "archived" }))}
+                >
+                  已归档（只读）
+                </button>
+              </div>
+            </div>
+          ) : null}
           <div className="field">
             <span className="field-label">主题色</span>
             <div className="swatch-row">
@@ -696,21 +958,21 @@ export function ProjectsView({
         open={newTaskOpen}
         onClose={() => setNewTaskOpen(false)}
         title={`在「${activeProject?.name || ""}」新建任务`}
-        subtitle="任务将归属到你的工作台并自动同步到该项目协同看板，供全组共编"
-        width={480}
+        subtitle="可指派给项目组内任意成员并自动同步到协同看板，供全组共编"
+        width={490}
         footer={(
           <>
             <span />
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn btn-secondary" onClick={() => setNewTaskOpen(false)}>取消</button>
-              <button type="button" className="btn btn-primary" disabled={!newTaskForm.name.trim() || saving} onClick={handleCreateProjectTask}>
+              <button type="submit" form="proj-new-task-form" className="btn btn-primary" disabled={!newTaskForm.name.trim() || saving}>
                 <Icon.Plus size={14} /> {saving ? "创建中…" : "创建并上墙"}
               </button>
             </div>
           </>
         )}
       >
-        <form onSubmit={handleCreateProjectTask}>
+        <form id="proj-new-task-form" onSubmit={handleCreateProjectTask}>
           <div className="field">
             <label className="field-label" htmlFor="proj-new-task-name">任务名称</label>
             <input
@@ -721,6 +983,36 @@ export function ProjectsView({
               onChange={(e) => setNewTaskForm((f) => ({ ...f, name: e.target.value }))}
               placeholder="如：现场点位采集方案评审"
             />
+          </div>
+          <div className="field-row">
+            <div className="field">
+              <span className="field-label">归属成员（主责工作台）</span>
+              <CustomSelect
+                value={newTaskForm.assigneeUserId}
+                onChange={(val) => setNewTaskForm((f) => ({ ...f, assigneeUserId: val }))}
+                options={activeMembers.map((m) => ({
+                  value: String(m.userId),
+                  label: m.userId === currentUser?.id ? `${m.displayName || m.username}（我）` : (m.displayName || m.username),
+                  sub: m.departmentName || undefined
+                }))}
+                ariaLabel="选择任务归属成员"
+              />
+            </div>
+            <div className="field">
+              <span className="field-label">初始状态</span>
+              <div className="segmented full">
+                {["待启动", "进行中"].map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    className={`segmented-item ${newTaskForm.status === st ? "active" : ""}`}
+                    onClick={() => setNewTaskForm((f) => ({ ...f, status: st }))}
+                  >
+                    {st}
+                  </button>
+                ))}
+              </div>
+            </div>
           </div>
           <div className="field-row">
             <div className="field">
@@ -773,8 +1065,8 @@ export function ProjectsView({
               mentionedUsers={newTaskMentionedUsers}
               currentUser={currentUser}
               triggerLabel="选择参与人"
-              onAdd={(u) => setNewTaskForm((f) => ({ ...f, participants: appendUserMention(f.participants, u) }))}
-              onRemove={(u) => setNewTaskForm((f) => ({ ...f, participants: removeUserMention(f.participants, u) }))}
+              onAdd={(u) => setNewTaskForm((f) => ({ ...f, participants: appendUserMention(f.participants, u, mentionUsers) }))}
+              onRemove={(u) => setNewTaskForm((f) => ({ ...f, participants: removeUserMention(f.participants, u, mentionUsers) }))}
             />
           </div>
           <div className="field">
@@ -857,6 +1149,7 @@ export function ProjectsView({
             aria-label="按部门筛选同事"
             onWheel={(e) => {
               if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                e.preventDefault();
                 e.currentTarget.scrollLeft += e.deltaY;
               }
             }}

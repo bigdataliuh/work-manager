@@ -1,4 +1,4 @@
-import React, { useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { CATEGORY_PALETTE, catColor } from "../data.js";
 import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
@@ -17,8 +17,27 @@ const SHORTCUTS = [
   { keys: "T", label: "跳回今天 / 本周" },
   { keys: "← / →", label: "周历切上一周 / 下一周" },
   { keys: "Ctrl / ⌘ + Z", label: "撤销上一次操作" },
+  { keys: "Ctrl / ⌘ + Shift + Z", label: "重做上一次撤销" },
   { keys: "Esc", label: "关闭当前抽屉或弹窗" }
 ];
+
+function collectSubtreeDeptIds(departments, rootId) {
+  if (!rootId) return new Set();
+  const ids = new Set([Number(rootId)]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const d of departments || []) {
+      const id = Number(d.id);
+      const pid = d.parentId ? Number(d.parentId) : null;
+      if (pid && ids.has(pid) && !ids.has(id)) {
+        ids.add(id);
+        grew = true;
+      }
+    }
+  }
+  return ids;
+}
 
 export function SettingsView({
   currentUser,
@@ -30,6 +49,10 @@ export function SettingsView({
   departments = [],
   categories,
   categoryColors,
+  tasks = [],
+  archivedTasks = [],
+  initialTab = null,
+  onTabChange,
   sync,
   backupInfo,
   preferences,
@@ -58,8 +81,10 @@ export function SettingsView({
   onToast,
   onLogout
 }) {
-  const [tab, setTab] = useState("account");
+  const [tab, setTabState] = useState(initialTab || "account");
   const [pwForm, setPwForm] = useState({ currentPassword: "", newPassword: "", confirmPassword: "" });
+  const [showPwCurrent, setShowPwCurrent] = useState(false);
+  const [showPwNew, setShowPwNew] = useState(false);
   const [pwBusy, setPwBusy] = useState(false);
 
   // Category inline UI states (ZERO window.prompt)
@@ -73,6 +98,8 @@ export function SettingsView({
   // Admin user forms (ZERO window.prompt)
   const [userSearch, setUserSearch] = useState("");
   const [userDeptFilter, setUserDeptFilter] = useState("");
+  const [creatingUser, setCreatingUser] = useState(false);
+  const [showCreatePw, setShowCreatePw] = useState(false);
   const [createForm, setCreateForm] = useState({
     username: "",
     displayName: "",
@@ -80,18 +107,51 @@ export function SettingsView({
     password: "",
     role: "user",
     adminLevel: 3,
-    departmentId: "",
+    departmentId: !isSuperAdmin && currentUser?.departmentId ? String(currentUser.departmentId) : "",
     deptRole: "member"
   });
   const [editingUserOrg, setEditingUserOrg] = useState(null);
   const [editOrgForm, setEditOrgForm] = useState({ displayName: "", jobTitle: "", departmentId: "", deptRole: "member" });
+  const [savingOrg, setSavingOrg] = useState(false);
   const [resetTarget, setResetTarget] = useState(null);
   const [resetPasswordVal, setResetPasswordVal] = useState("");
+  const [showResetPw, setShowResetPw] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
 
   const fileRef = useRef(null);
 
+  const tabs = useMemo(() => [
+    { key: "account", label: "账号与安全", icon: <Icon.Shield size={15} /> },
+    { key: "appearance", label: "外观与快捷键", icon: <Icon.Sliders size={15} /> },
+    { key: "categories", label: "分类管理", icon: <Icon.Folder size={15} /> },
+    { key: "dingtalk", label: "钉钉推送", icon: <Icon.Send size={15} /> },
+    ...(isSuperAdmin ? [{ key: "ai", label: "AI 助手配置", icon: <Icon.Sparkles size={15} /> }] : []),
+    ...(isSuperAdmin ? [{ key: "org", label: "部门架构", icon: <Icon.Building size={15} /> }] : []),
+    ...(isAdmin ? [{ key: "users", label: "团队账号", icon: <Icon.Users size={15} /> }] : []),
+    { key: "data", label: "同步与时光机", icon: <Icon.History size={15} /> }
+  ], [isSuperAdmin, isAdmin]);
+
+  useEffect(() => {
+    if (initialTab && tabs.some((t) => t.key === initialTab)) {
+      setTabState(initialTab);
+    }
+  }, [initialTab, tabs]);
+
+  function selectTab(nextTab) {
+    setTabState(nextTab);
+    onTabChange?.(nextTab);
+  }
+
+  // Allowed departments for sub-admins when creating accounts
+  const assignableDepartments = useMemo(() => {
+    if (isSuperAdmin || !currentUser?.departmentId) return departments;
+    const allowed = collectSubtreeDeptIds(departments, currentUser.departmentId);
+    return departments.filter((d) => allowed.has(Number(d.id)));
+  }, [isSuperAdmin, currentUser?.departmentId, departments]);
+
   function canManage(user) {
+    if (typeof user?.canManage === "boolean") return user.canManage;
+    if (user?.id === currentUser?.id) return false;
     return isSuperAdmin || user.role !== "admin";
   }
 
@@ -119,6 +179,7 @@ export function SettingsView({
 
   async function submitPassword(event) {
     event.preventDefault();
+    if (pwBusy) return;
     setPwBusy(true);
     try {
       const ok = await onChangePassword(pwForm);
@@ -130,39 +191,50 @@ export function SettingsView({
 
   async function submitCreateUser(event) {
     event.preventDefault();
-    const ok = await onCreateAdminUser({
-      ...createForm,
-      departmentId: createForm.departmentId ? Number(createForm.departmentId) : null
-    });
-    if (ok) {
-      setCreateForm({
-        username: "",
-        displayName: "",
-        jobTitle: "",
-        password: "",
-        role: "user",
-        adminLevel: 3,
-        departmentId: "",
-        deptRole: "member"
+    if (creatingUser || !createForm.username.trim() || createForm.password.length < 4) return;
+    setCreatingUser(true);
+    try {
+      const ok = await onCreateAdminUser({
+        ...createForm,
+        departmentId: createForm.departmentId ? Number(createForm.departmentId) : null
       });
+      if (ok) {
+        setCreateForm({
+          username: "",
+          displayName: "",
+          jobTitle: "",
+          password: "",
+          role: "user",
+          adminLevel: 3,
+          departmentId: !isSuperAdmin && currentUser?.departmentId ? String(currentUser.departmentId) : "",
+          deptRole: "member"
+        });
+      }
+    } finally {
+      setCreatingUser(false);
     }
   }
 
   async function submitEditUserOrg(event) {
-    event.preventDefault();
-    if (!editingUserOrg) return;
-    const ok = await onUpdateAdminUserOrg?.(editingUserOrg, {
-      displayName: editOrgForm.displayName.trim() || editingUserOrg.displayName,
-      jobTitle: editOrgForm.jobTitle.trim(),
-      departmentId: editOrgForm.departmentId ? Number(editOrgForm.departmentId) : null,
-      deptRole: editOrgForm.departmentId ? editOrgForm.deptRole : "member"
-    });
-    if (ok) setEditingUserOrg(null);
+    event?.preventDefault();
+    if (!editingUserOrg || savingOrg) return;
+    setSavingOrg(true);
+    try {
+      const ok = await onUpdateAdminUserOrg?.(editingUserOrg, {
+        displayName: editOrgForm.displayName.trim() || editingUserOrg.displayName,
+        jobTitle: editOrgForm.jobTitle.trim(),
+        departmentId: editOrgForm.departmentId ? Number(editOrgForm.departmentId) : null,
+        deptRole: editOrgForm.departmentId ? editOrgForm.deptRole : "member"
+      });
+      if (ok) setEditingUserOrg(null);
+    } finally {
+      setSavingOrg(false);
+    }
   }
 
   async function submitResetPassword(event) {
-    event.preventDefault();
-    if (!resetTarget || resetPasswordVal.length < 4) return;
+    event?.preventDefault();
+    if (!resetTarget || resetPasswordVal.length < 8 || resetBusy) return;
     setResetBusy(true);
     try {
       const ok = await onResetUserPassword(resetTarget, resetPasswordVal);
@@ -177,17 +249,6 @@ export function SettingsView({
 
   const pwStrength = checkStrongPassword(pwForm.newPassword, pwForm.currentPassword);
 
-  const tabs = [
-    { key: "account", label: "账号与安全", icon: <Icon.Shield size={15} /> },
-    { key: "appearance", label: "外观与快捷键", icon: <Icon.Sliders size={15} /> },
-    { key: "categories", label: "分类管理", icon: <Icon.Folder size={15} /> },
-    { key: "dingtalk", label: "钉钉推送", icon: <Icon.Send size={15} /> },
-    ...(isSuperAdmin ? [{ key: "ai", label: "AI 助手配置", icon: <Icon.Sparkles size={15} /> }] : []),
-    ...(isSuperAdmin ? [{ key: "org", label: "部门架构", icon: <Icon.Building size={15} /> }] : []),
-    ...(isAdmin ? [{ key: "users", label: "团队账号", icon: <Icon.Users size={15} /> }] : []),
-    { key: "data", label: "同步与时光机", icon: <Icon.History size={15} /> }
-  ];
-
   const filteredAdminUsers = adminUsers.filter((user) => {
     if (userDeptFilter === "__none__" && user.departmentId) return false;
     if (userDeptFilter && userDeptFilter !== "__none__" && String(user.departmentId || "") !== userDeptFilter) return false;
@@ -201,6 +262,9 @@ export function SettingsView({
     );
   });
 
+  const deletingCatActiveCount = deletingCat ? tasks.filter((t) => t.category === deletingCat).length : 0;
+  const deletingCatArchivedCount = deletingCat ? archivedTasks.filter((t) => t.category === deletingCat).length : 0;
+
   return (
     <div className="stage-scroll">
       <div className="stage-container">
@@ -211,7 +275,7 @@ export function SettingsView({
                 key={item.key}
                 type="button"
                 className={`nav-item ${tab === item.key ? "active" : ""}`}
-                onClick={() => setTab(item.key)}
+                onClick={() => selectTab(item.key)}
               >
                 {item.icon}
                 <span>{item.label}</span>
@@ -244,19 +308,52 @@ export function SettingsView({
                   <div className="card-header">
                     <div className="card-title"><Icon.Key size={15} /> 修改登录密码</div>
                   </div>
-                  <form className="card-body" onSubmit={submitPassword} style={{ maxWidth: 440 }}>
+                  <form className="card-body" onSubmit={submitPassword} style={{ maxWidth: 460 }}>
                     <div className="field">
                       <label className="field-label" htmlFor="pw-current">当前密码</label>
-                      <input id="pw-current" type="password" className="field-input" autoComplete="current-password" value={pwForm.currentPassword} onChange={(e) => setPwForm((p) => ({ ...p, currentPassword: e.target.value }))} />
+                      <div className="password-wrap">
+                        <input
+                          id="pw-current"
+                          type={showPwCurrent ? "text" : "password"}
+                          className="field-input"
+                          autoComplete="current-password"
+                          value={pwForm.currentPassword}
+                          onChange={(e) => setPwForm((p) => ({ ...p, currentPassword: e.target.value }))}
+                        />
+                        <button type="button" className="password-toggle" aria-label={showPwCurrent ? "隐藏密码" : "显示密码"} onClick={() => setShowPwCurrent((v) => !v)}>
+                          {showPwCurrent ? <Icon.EyeOff size={15} /> : <Icon.Eye size={15} />}
+                        </button>
+                      </div>
                     </div>
                     <div className="field-row">
                       <div className="field">
                         <label className="field-label" htmlFor="pw-new">新密码</label>
-                        <input id="pw-new" type="password" className="field-input" autoComplete="new-password" placeholder="至少 8 位，含大小写字母与数字" value={pwForm.newPassword} onChange={(e) => setPwForm((p) => ({ ...p, newPassword: e.target.value }))} />
+                        <div className="password-wrap">
+                          <input
+                            id="pw-new"
+                            type={showPwNew ? "text" : "password"}
+                            className="field-input"
+                            autoComplete="new-password"
+                            placeholder="8–128 位，含大小写字母与数字"
+                            value={pwForm.newPassword}
+                            onChange={(e) => setPwForm((p) => ({ ...p, newPassword: e.target.value }))}
+                          />
+                          <button type="button" className="password-toggle" aria-label={showPwNew ? "隐藏密码" : "显示密码"} onClick={() => setShowPwNew((v) => !v)}>
+                            {showPwNew ? <Icon.EyeOff size={15} /> : <Icon.Eye size={15} />}
+                          </button>
+                        </div>
                       </div>
                       <div className="field">
                         <label className="field-label" htmlFor="pw-confirm">确认新密码</label>
-                        <input id="pw-confirm" type="password" className="field-input" autoComplete="new-password" placeholder="再次输入新密码" value={pwForm.confirmPassword} onChange={(e) => setPwForm((p) => ({ ...p, confirmPassword: e.target.value }))} />
+                        <input
+                          id="pw-confirm"
+                          type={showPwNew ? "text" : "password"}
+                          className="field-input"
+                          autoComplete="new-password"
+                          placeholder="再次输入新密码"
+                          value={pwForm.confirmPassword}
+                          onChange={(e) => setPwForm((p) => ({ ...p, confirmPassword: e.target.value }))}
+                        />
                       </div>
                     </div>
                     <PasswordStrengthChecklist password={pwForm.newPassword} currentPassword={pwForm.currentPassword} />
@@ -414,6 +511,7 @@ export function SettingsView({
                                   <button
                                     key={hex}
                                     type="button"
+                                    aria-label={`将分类 ${category} 设为颜色 ${hex}`}
                                     className={`swatch-dot ${currentColor === hex ? "active" : ""}`}
                                     style={{ background: hex }}
                                     onClick={() => {
@@ -473,7 +571,19 @@ export function SettingsView({
                     <div className="field-row">
                       <div className="field">
                         <label className="field-label" htmlFor="new-u-pass">初始密码</label>
-                        <input id="new-u-pass" type="password" className="field-input" placeholder="至少 4 位（如姓名全拼）" value={createForm.password} onChange={(e) => setCreateForm((c) => ({ ...c, password: e.target.value }))} />
+                        <div className="password-wrap">
+                          <input
+                            id="new-u-pass"
+                            type={showCreatePw ? "text" : "password"}
+                            className="field-input"
+                            placeholder="至少 4 位（首次登录将强制改强密码）"
+                            value={createForm.password}
+                            onChange={(e) => setCreateForm((c) => ({ ...c, password: e.target.value }))}
+                          />
+                          <button type="button" className="password-toggle" aria-label={showCreatePw ? "隐藏密码" : "显示密码"} onClick={() => setShowCreatePw((v) => !v)}>
+                            {showCreatePw ? <Icon.EyeOff size={15} /> : <Icon.Eye size={15} />}
+                          </button>
+                        </div>
                       </div>
                       <div className="field">
                         <label className="field-label" htmlFor="new-u-dept">所属部门</label>
@@ -484,8 +594,8 @@ export function SettingsView({
                             value={createForm.departmentId}
                             onChange={(val) => setCreateForm((c) => ({ ...c, departmentId: val }))}
                             options={[
-                              { value: "", label: "未分配部门" },
-                              ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                              ...(isSuperAdmin ? [{ value: "", label: "未分配部门" }] : []),
+                              ...assignableDepartments.map((d) => ({ value: String(d.id), label: d.name }))
                             ]}
                             ariaLabel="所属部门"
                           />
@@ -535,8 +645,8 @@ export function SettingsView({
                         </div>
                       </div>
                     ) : null}
-                    <button type="submit" className="btn btn-primary" disabled={!createForm.username.trim() || createForm.password.length < 4}>
-                      创建账号
+                    <button type="submit" className="btn btn-primary" disabled={creatingUser || !createForm.username.trim() || createForm.password.length < 4}>
+                      {creatingUser ? "创建中…" : "创建账号"}
                     </button>
                     <div className="field-help">新创建的账号在首次登录时会被强制要求修改为至少 8 位且包含大小写字母与数字的新密码。</div>
                   </form>
@@ -546,15 +656,15 @@ export function SettingsView({
                   <div className="card-header" style={{ flexWrap: "wrap" }}>
                     <div className="card-title"><Icon.Users size={15} /> 账号列表 ({filteredAdminUsers.length})</div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      {departments.length > 0 ? (
+                      {assignableDepartments.length > 0 ? (
                         <CustomSelect
                           variant="compact"
                           value={userDeptFilter}
                           onChange={setUserDeptFilter}
                           options={[
                             { value: "", label: "全部部门" },
-                            { value: "__none__", label: "未分配部门" },
-                            ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                            ...(isSuperAdmin ? [{ value: "__none__", label: "未分配部门" }] : []),
+                            ...assignableDepartments.map((d) => ({ value: String(d.id), label: d.name }))
                           ]}
                           ariaLabel="按部门筛选"
                         />
@@ -566,56 +676,59 @@ export function SettingsView({
                     </div>
                   </div>
                   <div>
-                    {filteredAdminUsers.map((user) => (
-                      <div key={user.id} className="admin-table-row">
-                        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                          <Avatar name={user.displayName || user.username} seed={user.username} size={32} />
-                          <div>
-                            <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                              {user.displayName || user.username}
-                              {user.mustChangePassword ? <span className="badge badge-neutral" style={{ marginLeft: 6 }}>待改初密</span> : null}
-                              {!user.isActive ? <span className="badge badge-hold" style={{ marginLeft: 6 }}>已停用</span> : null}
-                            </div>
-                            <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                              @{user.username} · {roleLabel(user)}
+                    {filteredAdminUsers.map((user) => {
+                      const manageable = canManage(user);
+                      return (
+                        <div key={user.id} className="admin-table-row">
+                          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                            <Avatar name={user.displayName || user.username} seed={user.username} size={32} />
+                            <div>
+                              <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                                {user.displayName || user.username}
+                                {user.mustChangePassword ? <span className="badge badge-neutral" style={{ marginLeft: 6 }}>待改初密</span> : null}
+                                {!user.isActive ? <span className="badge badge-hold" style={{ marginLeft: 6 }}>已停用</span> : null}
+                              </div>
+                              <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
+                                @{user.username} · {roleLabel(user)}
+                              </div>
                             </div>
                           </div>
+                          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                            <button type="button" className="btn btn-secondary btn-sm" onClick={() => onSwitchWorkspace(user)}>工作台</button>
+                            {isSuperAdmin && manageable ? (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm"
+                                onClick={() => {
+                                  setEditingUserOrg(user);
+                                  setEditOrgForm({
+                                    displayName: user.displayName || "",
+                                    jobTitle: user.jobTitle || "",
+                                    departmentId: user.departmentId ? String(user.departmentId) : "",
+                                    deptRole: user.deptRole === "manager" ? "manager" : "member"
+                                  });
+                                }}
+                              >
+                                部门/职位
+                              </button>
+                            ) : null}
+                            {manageable ? (
+                              <>
+                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setResetTarget(user); setResetPasswordVal(""); setShowResetPw(false); }}>
+                                  重置密码
+                                </button>
+                                <button type="button" className="btn btn-secondary btn-sm" onClick={() => onToggleUserActive(user)}>
+                                  {user.isActive ? "停用" : "启用"}
+                                </button>
+                                <button type="button" className="btn btn-danger btn-sm" onClick={() => onDeleteAdminUser(user)}>
+                                  删除
+                                </button>
+                              </>
+                            ) : null}
+                          </div>
                         </div>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-                          <button type="button" className="btn btn-secondary btn-sm" onClick={() => onSwitchWorkspace(user)}>工作台</button>
-                          {isSuperAdmin && user.id !== currentUser.id ? (
-                            <button
-                              type="button"
-                              className="btn btn-secondary btn-sm"
-                              onClick={() => {
-                                setEditingUserOrg(user);
-                                setEditOrgForm({
-                                  displayName: user.displayName || "",
-                                  jobTitle: user.jobTitle || "",
-                                  departmentId: user.departmentId ? String(user.departmentId) : "",
-                                  deptRole: user.deptRole === "manager" ? "manager" : "member"
-                                });
-                              }}
-                            >
-                              部门/职位
-                            </button>
-                          ) : null}
-                          {canManage(user) ? (
-                            <>
-                              <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setResetTarget(user); setResetPasswordVal(""); }}>
-                                重置密码
-                              </button>
-                              <button type="button" className="btn btn-secondary btn-sm" disabled={user.id === currentUser.id} onClick={() => onToggleUserActive(user)}>
-                                {user.isActive ? "停用" : "启用"}
-                              </button>
-                              <button type="button" className="btn btn-danger btn-sm" disabled={user.id === currentUser.id} onClick={() => onDeleteAdminUser(user)}>
-                                删除
-                              </button>
-                            </>
-                          ) : null}
-                        </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               </>
@@ -699,8 +812,8 @@ export function SettingsView({
         open={Boolean(deletingCat)}
         onClose={() => setDeletingCat(null)}
         title={`删除分类「${deletingCat || ""}」`}
-        subtitle="原属于该分类的任务会安全迁移到目标分类，不会丢失"
-        width={420}
+        subtitle={`当前有 ${deletingCatActiveCount} 项活跃任务、${deletingCatArchivedCount} 项归档任务使用该分类，删除后将安全迁移到目标分类`}
+        width={430}
         footer={(
           <>
             <span />
@@ -736,13 +849,15 @@ export function SettingsView({
           <>
             <span />
             <div style={{ display: "flex", gap: 8 }}>
-              <button type="button" className="btn btn-secondary" onClick={() => setEditingUserOrg(null)}>取消</button>
-              <button type="button" className="btn btn-primary" onClick={submitEditUserOrg}>保存修改</button>
+              <button type="button" className="btn btn-secondary" onClick={() => setEditingUserOrg(null)} disabled={savingOrg}>取消</button>
+              <button type="submit" form="edit-user-org-form" className="btn btn-primary" disabled={savingOrg}>
+                {savingOrg ? "保存中…" : "保存修改"}
+              </button>
             </div>
           </>
         )}
       >
-        <form onSubmit={submitEditUserOrg}>
+        <form id="edit-user-org-form" onSubmit={submitEditUserOrg}>
           <div className="field-row">
             <div className="field">
               <label className="field-label" htmlFor="edit-org-display">显示姓名</label>
@@ -801,23 +916,36 @@ export function SettingsView({
         onClose={() => setResetTarget(null)}
         title={`重置「${resetTarget?.displayName || resetTarget?.username || ""}」的密码`}
         subtitle="重置后该账号在所有设备上的现有登录会立即失效，且下次登录必须修改为强密码"
-        width={400}
+        width={420}
         footer={(
           <>
             <span />
             <div style={{ display: "flex", gap: 8 }}>
               <button type="button" className="btn btn-secondary" onClick={() => setResetTarget(null)} disabled={resetBusy}>取消</button>
-              <button type="button" className="btn btn-primary" disabled={resetBusy || resetPasswordVal.length < 4} onClick={submitResetPassword}>
+              <button type="submit" form="admin-reset-pw-form" className="btn btn-primary" disabled={resetBusy || resetPasswordVal.length < 8}>
                 {resetBusy ? "重置中…" : "确认重置"}
               </button>
             </div>
           </>
         )}
       >
-        <form onSubmit={submitResetPassword}>
+        <form id="admin-reset-pw-form" onSubmit={submitResetPassword}>
           <div className="field">
-            <label className="field-label" htmlFor="admin-reset-pw">临时重置密码（至少 4 位）</label>
-            <input id="admin-reset-pw" type="password" className="field-input" autoFocus placeholder="输入临时密码，用户登录后需强制改密" value={resetPasswordVal} onChange={(e) => setResetPasswordVal(e.target.value)} />
+            <label className="field-label" htmlFor="admin-reset-pw">临时重置密码（至少 8 位）</label>
+            <div className="password-wrap">
+              <input
+                id="admin-reset-pw"
+                type={showResetPw ? "text" : "password"}
+                className="field-input"
+                autoFocus
+                placeholder="输入至少 8 位临时密码"
+                value={resetPasswordVal}
+                onChange={(e) => setResetPasswordVal(e.target.value)}
+              />
+              <button type="button" className="password-toggle" aria-label={showResetPw ? "隐藏密码" : "显示密码"} onClick={() => setShowResetPw((v) => !v)}>
+                {showResetPw ? <Icon.EyeOff size={15} /> : <Icon.Eye size={15} />}
+              </button>
+            </div>
           </div>
         </form>
       </Modal>
