@@ -17,7 +17,7 @@ export function getDbPool() {
       keepAliveInitialDelay: 10000,
       maxIdle: 5,
       idleTimeout: 60000,
-      charset: "utf8mb4"
+      charset: "UTF8MB4_UNICODE_CI"
     });
   }
 

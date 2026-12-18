@@ -205,97 +205,128 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd }) {
   );
   const metaByUser = new Map(metaRows.map((r) => [Number(r.user_id), r]));
 
-  const [taskAggRows] = await pool.query(
-    `SELECT workspace_user_id,
-            SUM(CASE WHEN is_archived = 0 THEN 1 ELSE 0 END) AS active_tasks,
-            SUM(CASE WHEN is_archived = 1 THEN 1 ELSE 0 END) AS archived_tasks,
-            SUM(CASE WHEN is_archived = 0 AND priority = '高' AND status <> '已完成' THEN 1 ELSE 0 END) AS high_priority,
-            SUM(CASE WHEN is_archived = 0 AND blocked = 1 AND status <> '已完成' THEN 1 ELSE 0 END) AS blocked_cnt,
-            SUM(CASE WHEN is_archived = 0 AND status <> '已完成' AND deadline_mode = 'date' AND deadline_date IS NOT NULL AND ? <> '' AND deadline_date < ? THEN 1 ELSE 0 END) AS overdue_cnt,
-            SUM(CASE WHEN is_archived = 0 AND status <> '已完成' AND deadline_mode = 'date' AND deadline_date IS NOT NULL AND ? <> '' AND ? <> '' AND deadline_date >= ? AND deadline_date <= ? THEN 1 ELSE 0 END) AS due_soon_cnt
+  // Single indexed scan of visible members' tasks (no JSON.parse, no dialect-sensitive CASE/GROUP BY)
+  const [taskRows] = await pool.query(
+    `SELECT workspace_user_id, id, name, category, priority, status, blocked, blocker_reason,
+            deadline_mode, deadline_date, is_archived
        FROM tasks
       WHERE workspace_user_id IN (?)
-      GROUP BY workspace_user_id`,
-    [safeToday, safeToday, safeToday, safeWeekEnd, safeToday, safeWeekEnd, ids]
+      ORDER BY workspace_user_id ASC, is_archived ASC, sort_order ASC, created_at ASC`,
+    [ids]
   );
-  const taskAggByUser = new Map(taskAggRows.map((r) => [Number(r.workspace_user_id), r]));
 
-  const planAggByUser = new Map();
-  if (safeToday || (safeWeekStart && safeWeekEnd)) {
-    const [planAggRows] = await pool.query(
-      `SELECT tda.workspace_user_id,
-              SUM(CASE WHEN ? <> '' AND tda.day_key = ? THEN 1 ELSE 0 END) AS today_total,
-              SUM(CASE WHEN ? <> '' AND tda.day_key = ? AND (tda.done = 1 OR tda.status = 'done') THEN 1 ELSE 0 END) AS today_done,
-              SUM(CASE WHEN ? <> '' AND ? <> '' AND tda.day_key BETWEEN ? AND ? THEN 1 ELSE 0 END) AS week_total,
-              SUM(CASE WHEN ? <> '' AND ? <> '' AND tda.day_key BETWEEN ? AND ? AND (tda.done = 1 OR tda.status = 'done') THEN 1 ELSE 0 END) AS week_done
+  const statsByUser = new Map();
+  const getStats = (uid) => {
+    let s = statsByUser.get(uid);
+    if (!s) {
+      s = {
+        activeTaskCount: 0,
+        archivedTaskCount: 0,
+        highPriorityCount: 0,
+        blockedCount: 0,
+        overdueCount: 0,
+        dueSoonCount: 0,
+        todayPlanTotal: 0,
+        todayPlanDone: 0,
+        weekPlanTotal: 0,
+        weekPlanDone: 0,
+        topTasks: []
+      };
+      statsByUser.set(uid, s);
+    }
+    return s;
+  };
+
+  for (const r of taskRows) {
+    const uid = Number(r.workspace_user_id);
+    const s = getStats(uid);
+    if (r.is_archived) {
+      s.archivedTaskCount += 1;
+      continue;
+    }
+    s.activeTaskCount += 1;
+    const isDone = r.status === "已完成";
+    if (!isDone) {
+      if (r.priority === "高") s.highPriorityCount += 1;
+      if (r.blocked) s.blockedCount += 1;
+      if (r.deadline_mode === "date" && r.deadline_date && safeToday) {
+        if (r.deadline_date < safeToday) s.overdueCount += 1;
+        else if (safeWeekEnd && r.deadline_date <= safeWeekEnd) s.dueSoonCount += 1;
+      }
+      if (r.name && s.topTasks.length < 3) {
+        s.topTasks.push({
+          id: r.id,
+          name: r.name,
+          category: r.category || "",
+          priority: r.priority || "中",
+          status: r.status || "进行中",
+          blocked: Boolean(r.blocked),
+          blockerReason: r.blocker_reason || ""
+        });
+      }
+    }
+  }
+
+  // Indexed date-window scan of daily actions for today & current week
+  const hasToday = Boolean(safeToday);
+  const hasWeek = Boolean(safeWeekStart && safeWeekEnd);
+  if (hasToday || hasWeek) {
+    const dateConds = [];
+    const dateParams = [];
+    if (hasToday) {
+      dateConds.push("tda.day_key = ?");
+      dateParams.push(safeToday);
+    }
+    if (hasWeek) {
+      dateConds.push("tda.day_key BETWEEN ? AND ?");
+      dateParams.push(safeWeekStart, safeWeekEnd);
+    }
+
+    const [planRows] = await pool.query(
+      `SELECT tda.workspace_user_id, tda.day_key, tda.status, tda.done
          FROM task_daily_actions tda
          JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
         WHERE tda.workspace_user_id IN (?)
           AND t.is_archived = 0
           AND tda.status <> 'canceled'
-          AND (tda.day_key = ? OR tda.day_key BETWEEN ? AND ?)
-        GROUP BY tda.workspace_user_id`,
-      [
-        safeToday, safeToday,
-        safeToday, safeToday,
-        safeWeekStart, safeWeekEnd, safeWeekStart, safeWeekEnd,
-        safeWeekStart, safeWeekEnd, safeWeekStart, safeWeekEnd,
-        ids,
-        safeToday, safeWeekStart, safeWeekEnd
-      ]
+          AND (${dateConds.join(" OR ")})`,
+      [ids, ...dateParams]
     );
-    for (const r of planAggRows) planAggByUser.set(Number(r.workspace_user_id), r);
-  }
 
-  const [activeTaskRows] = await pool.query(
-    `SELECT workspace_user_id, id, name, category, priority, status, blocked, blocker_reason
-       FROM tasks
-      WHERE workspace_user_id IN (?) AND is_archived = 0 AND status <> '已完成' AND name <> ''
-      ORDER BY workspace_user_id ASC, sort_order ASC, created_at ASC`,
-    [ids]
-  );
-  const topTasksByUser = new Map();
-  for (const r of activeTaskRows) {
-    const uid = Number(r.workspace_user_id);
-    let list = topTasksByUser.get(uid);
-    if (!list) {
-      list = [];
-      topTasksByUser.set(uid, list);
-    }
-    if (list.length < 3) {
-      list.push({
-        id: r.id,
-        name: r.name,
-        category: r.category || "",
-        priority: r.priority || "中",
-        status: r.status || "进行中",
-        blocked: Boolean(r.blocked),
-        blockerReason: r.blocker_reason || ""
-      });
+    for (const r of planRows) {
+      const s = getStats(Number(r.workspace_user_id));
+      const isDone = Boolean(r.done) || r.status === "done";
+      if (hasToday && r.day_key === safeToday) {
+        s.todayPlanTotal += 1;
+        if (isDone) s.todayPlanDone += 1;
+      }
+      if (hasWeek && r.day_key >= safeWeekStart && r.day_key <= safeWeekEnd) {
+        s.weekPlanTotal += 1;
+        if (isDone) s.weekPlanDone += 1;
+      }
     }
   }
 
   return users.map((user) => {
     const uid = Number(user.id);
     const meta = metaByUser.get(uid);
-    const tAgg = taskAggByUser.get(uid);
-    const pAgg = planAggByUser.get(uid);
+    const s = statsByUser.get(uid);
 
     return {
       user,
       revision: Number(meta?.revision || 0),
       updatedAt: meta?.updated_at ? new Date(meta.updated_at).toISOString() : null,
-      activeTaskCount: Number(tAgg?.active_tasks || 0),
-      archivedTaskCount: Number(tAgg?.archived_tasks || 0),
-      highPriorityCount: Number(tAgg?.high_priority || 0),
-      blockedCount: Number(tAgg?.blocked_cnt || 0),
-      overdueCount: Number(tAgg?.overdue_cnt || 0),
-      dueSoonCount: Number(tAgg?.due_soon_cnt || 0),
-      todayPlanTotal: Number(pAgg?.today_total || 0),
-      todayPlanDone: Number(pAgg?.today_done || 0),
-      weekPlanTotal: Number(pAgg?.week_total || 0),
-      weekPlanDone: Number(pAgg?.week_done || 0),
-      topTasks: topTasksByUser.get(uid) || []
+      activeTaskCount: s?.activeTaskCount || 0,
+      archivedTaskCount: s?.archivedTaskCount || 0,
+      highPriorityCount: s?.highPriorityCount || 0,
+      blockedCount: s?.blockedCount || 0,
+      overdueCount: s?.overdueCount || 0,
+      dueSoonCount: s?.dueSoonCount || 0,
+      todayPlanTotal: s?.todayPlanTotal || 0,
+      todayPlanDone: s?.todayPlanDone || 0,
+      weekPlanTotal: s?.weekPlanTotal || 0,
+      weekPlanDone: s?.weekPlanDone || 0,
+      topTasks: s?.topTasks || []
     };
   });
 }
@@ -437,7 +468,7 @@ export async function buildTeamReport({
     }
 
     // 2. Indexed SQL query for archived tasks in period + active blockers/deadline risks
-    const taskParams = projectFilter ? [ids, projectFilter] : [ids];
+    const taskParams = projectFilter ? [ids, projectFilter, "已完成"] : [ids, "已完成"];
     const [taskRows] = await pool.query(
       `SELECT t.workspace_user_id, t.name, t.category, t.status, t.blocked, t.blocker_reason,
               t.deadline_mode, t.deadline_date, t.is_archived, t.archived_at
@@ -445,7 +476,7 @@ export async function buildTeamReport({
         WHERE t.workspace_user_id IN (?)${projectSql}
           AND (
             t.is_archived = 1
-            OR (t.is_archived = 0 AND t.status <> '已完成' AND (t.blocked = 1 OR (t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL)))
+            OR (t.is_archived = 0 AND t.status <> ? AND (t.blocked = 1 OR (t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL)))
           )`,
       taskParams
     );

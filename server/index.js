@@ -1336,8 +1336,8 @@ app.post("/api/admin/users/:id/password", requireAuth, requireAdmin, async (requ
   }
 });
 
-app.use((error, _request, response, _next) => {
-  console.error(error);
+app.use((error, request, response, _next) => {
+  console.error(`[api-error] ${request.method} ${request.originalUrl}`, error?.code || "", error?.sqlMessage || error?.message || error);
   if (error?.status && error.status < 500) {
     response.status(error.status).json({
       message: error.message || "Bad request."

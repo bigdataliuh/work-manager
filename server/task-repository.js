@@ -1383,13 +1383,14 @@ export async function getAnalyticsOverview({ users = [], projectId = null, today
   // 4. Category distribution (top 10)
   const [categoryRows] = await pool.query(
     `SELECT t.category,
+            COUNT(*) AS total_cnt,
             SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS active_cnt,
             SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END) AS done_cnt,
             SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END) AS blocked_cnt
        FROM tasks t
       WHERE t.workspace_user_id IN (?)${projectClause}
       GROUP BY t.category
-      ORDER BY (active_cnt + done_cnt) DESC
+      ORDER BY total_cnt DESC
       LIMIT 10`,
     baseParams
   );
@@ -1423,24 +1424,24 @@ export async function getAnalyticsOverview({ users = [], projectId = null, today
 
   // 6. Department workload & completion breakdown
   const [deptTaskRows] = await pool.query(
-    `SELECT COALESCE(u.department_id, 0) AS dept_id,
-            COALESCE(d.name, '公司管理层 / 未分配') AS dept_name,
+    `SELECT u.department_id AS dept_id,
+            d.name AS dept_name,
             COUNT(DISTINCT u.id) AS active_members,
-            COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS active_tasks,
-            COALESCE(SUM(CASE WHEN t.is_archived = 1 OR t.status = '已完成' THEN 1 ELSE 0 END), 0) AS completed_tasks,
-            COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS blocked_tasks,
-            COALESCE(SUM(CASE WHEN t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END), 0) AS overdue_tasks
+            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS active_tasks,
+            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND (t.is_archived = 1 OR t.status = '已完成') THEN 1 ELSE 0 END), 0) AS completed_tasks,
+            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.blocked = 1 AND t.status <> '已完成' THEN 1 ELSE 0 END), 0) AS blocked_tasks,
+            COALESCE(SUM(CASE WHEN t.id IS NOT NULL AND t.is_archived = 0 AND t.status <> '已完成' AND t.deadline_mode = 'date' AND t.deadline_date IS NOT NULL AND t.deadline_date < ? THEN 1 ELSE 0 END), 0) AS overdue_tasks
        FROM users u
        LEFT JOIN departments d ON d.id = u.department_id
        LEFT JOIN tasks t ON t.workspace_user_id = u.id${pid ? " AND t.project_id = ?" : ""}
       WHERE u.id IN (?)
-      GROUP BY COALESCE(u.department_id, 0), COALESCE(d.name, '公司管理层 / 未分配')
+      GROUP BY u.department_id, d.name
       ORDER BY active_tasks DESC, active_members DESC`,
     pid ? [today, pid, userIds] : [today, userIds]
   );
 
   const [deptPlanRows] = await pool.query(
-    `SELECT COALESCE(u.department_id, 0) AS dept_id,
+    `SELECT u.department_id AS dept_id,
             COUNT(*) AS plan_total,
             SUM(CASE WHEN tda.done = 1 OR tda.status = 'done' THEN 1 ELSE 0 END) AS plan_done
        FROM task_daily_actions tda
@@ -1449,17 +1450,17 @@ export async function getAnalyticsOverview({ users = [], projectId = null, today
       WHERE tda.workspace_user_id IN (?)
         AND tda.status <> 'canceled'
         AND tda.day_key BETWEEN ? AND ?${projectClause}
-      GROUP BY COALESCE(u.department_id, 0)`,
+      GROUP BY u.department_id`,
     pid ? [userIds, startDay, today, pid] : [userIds, startDay, today]
   );
-  const deptPlanMap = new Map(deptPlanRows.map((r) => [Number(r.dept_id), { total: Number(r.plan_total || 0), done: Number(r.plan_done || 0) }]));
+  const deptPlanMap = new Map(deptPlanRows.map((r) => [Number(r.dept_id || 0), { total: Number(r.plan_total || 0), done: Number(r.plan_done || 0) }]));
 
   const departmentBreakdown = deptTaskRows.map((r) => {
-    const deptId = Number(r.dept_id);
+    const deptId = Number(r.dept_id || 0);
     const plans = deptPlanMap.get(deptId) || { total: 0, done: 0 };
     return {
       departmentId: deptId || null,
-      departmentName: r.dept_name,
+      departmentName: r.dept_name || "公司管理层 / 未分配",
       memberCount: Number(r.active_members || 0),
       activeTasks: Number(r.active_tasks || 0),
       completedTasks: Number(r.completed_tasks || 0),

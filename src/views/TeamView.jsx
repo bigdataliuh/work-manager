@@ -335,7 +335,10 @@ export function TeamView({
       setMembers(list);
     } catch (error) {
       console.error(error);
-      onToast?.("团队总览加载失败", "error");
+      const detail = error?.status === 401
+        ? "登录态已失效，请刷新页面重新登录"
+        : (error?.message || "请点击刷新重试");
+      onToast?.(`团队总览加载失败：${detail}`, "error");
     } finally {
       setLoading(false);
     }
