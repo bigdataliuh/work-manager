@@ -4,7 +4,7 @@ import { dateKey, dayLabel, getIsoWeekInfo, getMonday, shiftDayKey } from "../da
 import { Icon } from "./Icons.jsx";
 
 // Shared fixed-position portal popover with smart viewport collision & upward flip.
-function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 140, matchTriggerWidth = true, maxHeight = 280 } = {}) {
+export function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 140, matchTriggerWidth = true, maxHeight = 280, zIndex = 1100 } = {}) {
   const [style, setStyle] = useState({ position: "fixed", top: -9999, left: -9999, visibility: "hidden" });
 
   const reposition = useCallback(() => {
@@ -37,10 +37,10 @@ function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 140, matc
       minWidth: matchTriggerWidth ? rect.width : minWidth,
       width: matchTriggerWidth ? undefined : width,
       maxWidth: Math.min(360, vw - 16),
-      zIndex: 1100,
+      zIndex,
       visibility: "visible"
     });
-  }, [triggerRef, popoverRef, minWidth, matchTriggerWidth, maxHeight]);
+  }, [triggerRef, popoverRef, minWidth, matchTriggerWidth, maxHeight, zIndex]);
 
   useLayoutEffect(() => {
     if (!open) return undefined;
@@ -63,7 +63,7 @@ function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 140, matc
   return style;
 }
 
-function useDismissOnOutsideAndEsc(open, refs, onClose) {
+export function useDismissOnOutsideAndEsc(open, refs, onClose) {
   useEffect(() => {
     if (!open) return undefined;
     function onPointerDown(event) {

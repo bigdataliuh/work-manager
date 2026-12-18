@@ -10,6 +10,7 @@ export function CollabDetailDrawer({
   target, // { workspaceUserId, taskId, day, notification }
   todayKey,
   mentionUsers,
+  currentUser,
   projects,
   onClose,
   onClaimToMyToday,
@@ -282,6 +283,7 @@ export function CollabDetailDrawer({
                 rows={2}
                 className="field-textarea"
                 users={mentionUsers}
+                currentUser={currentUser}
                 value={commentText}
                 onChange={setCommentText}
                 placeholder="写下进展、反馈或卡点，输入 @ 可直接提及同事…"

@@ -1,16 +1,18 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createEmptyPlanItem, genId, isValidDayKey, normalizePlanItems, shiftDayKey } from "../data.js";
+import { appendUserMention, findMentionedUsers, hasMentionSyntax, isUserMentionedInText, removeUserMention } from "../mentions.js";
 import { CustomDatePicker } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
-import { Drawer, MentionPicker } from "./UI.jsx";
+import { MentionPicker } from "./MentionPicker.jsx";
+import { Drawer } from "./UI.jsx";
 
 function makeEditorItem(item = null) {
   return { ...(item || createEmptyPlanItem()), _editorKey: genId() };
 }
 
 function planHasMentions(item) {
-  return /(^|\s)@[^@\s]+/.test([item?.title, item?.content].filter(Boolean).join(" "));
+  return hasMentionSyntax([item?.title, item?.content].filter(Boolean).join(" "));
 }
 
 const STATUS_TABS = [
@@ -26,6 +28,7 @@ export function PlanDrawer({
   day,
   initialItems,
   mentionUsers,
+  currentUser,
   onClose,
   onRequestCloseWithDirty,
   onSave,
@@ -69,13 +72,23 @@ export function PlanDrawer({
     });
   }
 
-  function appendMention(index, user) {
-    const token = `@${user.username}`;
+  function addMention(index, user) {
     setItems((current) => current.map((item, idx) => {
       if (idx !== index) return item;
-      const content = String(item.content || "");
-      if (content.split(/\s+/).includes(token)) return item;
-      return { ...item, content: content ? `${content} ${token}` : token };
+      const combined = [item.title, item.content].filter(Boolean).join(" ");
+      if (isUserMentionedInText(combined, user)) return item;
+      return { ...item, content: appendUserMention(item.content, user) };
+    }));
+  }
+
+  function removeMention(index, user) {
+    setItems((current) => current.map((item, idx) => {
+      if (idx !== index) return item;
+      return {
+        ...item,
+        title: removeUserMention(item.title, user),
+        content: removeUserMention(item.content, user)
+      };
     }));
   }
 
@@ -136,7 +149,9 @@ export function PlanDrawer({
         </>
       )}
     >
-      {items.map((item, index) => (
+      {items.map((item, index) => {
+        const mentionedInItem = findMentionedUsers([item.title, item.content].filter(Boolean).join(" "), mentionUsers);
+        return (
         <div key={item._editorKey} className={`plan-card ${item.status === "canceled" ? "canceled" : ""}`}>
           <div className="plan-card-head">
             <span style={{ fontSize: 12, fontWeight: 600, color: "var(--ink-muted)" }}>计划 {index + 1}</span>
@@ -171,6 +186,7 @@ export function PlanDrawer({
             <MentionInput
               className="field-input"
               users={mentionUsers}
+              currentUser={currentUser}
               placeholder="标题（显示在周历与今日清单中，打 @ 提及同事）"
               value={item.title}
               onChange={(val) => updateItem(index, { title: val })}
@@ -181,12 +197,19 @@ export function PlanDrawer({
             className="field-textarea"
             rows={2}
             users={mentionUsers}
+            currentUser={currentUser}
             placeholder="详细说明或进展备注（可选，打 @ 弹出选人）"
             value={item.content}
             onChange={(val) => updateItem(index, { content: val })}
           />
 
-          <MentionPicker users={mentionUsers} onMention={(user) => appendMention(index, user)} />
+          <MentionPicker
+            users={mentionUsers}
+            mentionedUsers={mentionedInItem}
+            currentUser={currentUser}
+            onAdd={(user) => addMention(index, user)}
+            onRemove={(user) => removeMention(index, user)}
+          />
 
           <div className="plan-card-actions">
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -245,7 +268,8 @@ export function PlanDrawer({
             </div>
           ) : null}
         </div>
-      ))}
+        );
+      })}
 
       <button
         type="button"

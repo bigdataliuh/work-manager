@@ -257,6 +257,7 @@ export function TodayView({
                 <MentionInput
                   className="quick-add-input"
                   users={mentionUsers}
+                  currentUser={user}
                   value={quickTitle}
                   onChange={setQuickTitle}
                   placeholder={effectiveTargetId === "__inbox__" ? "随手记一件临时小事，回车立即记录…" : "添加一条今日计划，打 @ 弹出同事列表…"}

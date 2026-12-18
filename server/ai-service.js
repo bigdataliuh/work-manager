@@ -360,6 +360,40 @@ function addDaysIso(dayKey, delta) {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
 }
 
+const MENTION_STOP_RE = /[\s@,，。；;:：、()[\]{}<>《》"'“”‘’!?！？]/;
+const EMAIL_LOCAL_RE = /[A-Za-z0-9._+-]/;
+
+export function normalizeMentionTextToChinese(text, mentionUsers = []) {
+  const input = String(text || "");
+  if (!input || !input.includes("@") || !Array.isArray(mentionUsers) || !mentionUsers.length) return input;
+  const byUsername = new Map();
+  for (const u of mentionUsers) {
+    const uname = String(u?.username || "").trim().toLowerCase();
+    const label = String(u?.displayName || u?.display_name || "").trim();
+    if (uname && label) byUsername.set(uname, label);
+  }
+  if (!byUsername.size) return input;
+
+  let out = "";
+  let i = 0;
+  while (i < input.length) {
+    if (input[i] === "@" && (i === 0 || !EMAIL_LOCAL_RE.test(input[i - 1]))) {
+      let end = i + 1;
+      while (end < input.length && !MENTION_STOP_RE.test(input[end])) end += 1;
+      const token = input.slice(i + 1, end);
+      const mapped = byUsername.get(token.toLowerCase());
+      if (mapped) {
+        out += `@${mapped}`;
+        i = end;
+        continue;
+      }
+    }
+    out += input[i];
+    i += 1;
+  }
+  return out;
+}
+
 export function localParseNaturalInput({ text, todayKey, categories = ["日常任务"], projects = [], mentionUsers = [] }) {
   const raw = String(text || "").trim();
   const baseDay = /^\d{4}-\d{2}-\d{2}$/.test(todayKey) ? todayKey : new Date().toISOString().slice(0, 10);
@@ -418,9 +452,15 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
   }
 
   const mentioned = [];
+  const seenMentionIds = new Set();
   for (const u of mentionUsers) {
-    if (raw.includes(`@${u.username}`) || (u.displayName && raw.includes(`@${u.displayName}`))) {
-      mentioned.push(`@${u.username}`);
+    if (!u) continue;
+    const uname = String(u.username || "").trim();
+    const dname = String(u.displayName || "").trim();
+    const matched = (uname && raw.toLowerCase().includes(`@${uname.toLowerCase()}`)) || (dname && raw.includes(`@${dname}`));
+    if (matched && !seenMentionIds.has(u.id ?? uname)) {
+      seenMentionIds.add(u.id ?? uname);
+      mentioned.push(`@${dname || uname}`);
     }
   }
 
@@ -488,7 +528,7 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
       "deadlineDate": "YYYY-MM-DD或空字符串",
       "deadlineText": "仅当deadlineMode为text时填写",
       "responsible": "负责人姓名，未指定填 我",
-      "participants": "若提到同事请转为 @username 空格分隔，否则空字符串",
+      "participants": "若提到同事请转为 @中文姓名 空格分隔（使用同事列表中的 name 字段，严禁使用拼音 username），否则空字符串",
       "description": "补充背景说明（可选）",
       "checklist": ["子步骤1", "子步骤2"],
       "dailyPlans": [
@@ -517,7 +557,7 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
 
   const validProjectIds = new Set(projects.map((p) => Number(p.id)));
   const safeTasks = parsed.tasks.slice(0, 12).map((t) => ({
-    name: String(t?.name || "").trim().slice(0, 100),
+    name: normalizeMentionTextToChinese(String(t?.name || "").trim(), mentionUsers).slice(0, 100),
     category: categories.includes(t?.category) ? t.category : (categories[0] || "日常任务"),
     projectId: validProjectIds.has(Number(t?.projectId)) ? Number(t.projectId) : null,
     priority: ["高", "中", "低"].includes(t?.priority) ? t.priority : "中",
@@ -525,9 +565,9 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
     deadlineMode: ["none", "date", "text"].includes(t?.deadlineMode) ? t.deadlineMode : (t?.deadlineDate ? "date" : "none"),
     deadlineDate: /^\d{4}-\d{2}-\d{2}$/.test(String(t?.deadlineDate || "")) ? String(t.deadlineDate) : "",
     deadlineText: String(t?.deadlineText || "").trim().slice(0, 60),
-    responsible: String(t?.responsible || "我").trim().slice(0, 40),
-    participants: String(t?.participants || "").trim().slice(0, 200),
-    description: normalizeAiText(t?.description || "").slice(0, 1000),
+    responsible: normalizeMentionTextToChinese(String(t?.responsible || "我").trim(), mentionUsers).slice(0, 40),
+    participants: normalizeMentionTextToChinese(String(t?.participants || "").trim(), mentionUsers).slice(0, 200),
+    description: normalizeMentionTextToChinese(normalizeAiText(t?.description || ""), mentionUsers).slice(0, 1000),
     checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => normalizeAiText(s || "")).filter(Boolean).slice(0, 10) : [],
     dailyPlans: Array.isArray(t?.dailyPlans)
       ? t.dailyPlans
@@ -535,8 +575,8 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
           .slice(0, 10)
           .map((p) => ({
             day: /^\d{4}-\d{2}-\d{2}$/.test(String(p.day || "")) ? String(p.day) : todayKey,
-            title: normalizeAiText(p.title || p.content || "").slice(0, 100),
-            content: normalizeAiText(p.content || "").slice(0, 300)
+            title: normalizeMentionTextToChinese(normalizeAiText(p.title || p.content || ""), mentionUsers).slice(0, 100),
+            content: normalizeMentionTextToChinese(normalizeAiText(p.content || ""), mentionUsers).slice(0, 300)
           }))
       : []
   })).filter((t) => t.name);
@@ -628,7 +668,7 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
       "priority": "高"|"中"|"低",
       "deadlineDate": "YYYY-MM-DD或空字符串",
       "responsible": "负责人姓名",
-      "participants": "若提到同事请用 @username 空格分隔",
+      "participants": "若提到同事请用 @中文姓名 空格分隔（使用团队成员列表中的 name 字段，严禁使用拼音 username）",
       "description": "任务背景与交付要求",
       "firstDayPlan": { "day": "YYYY-MM-DD", "title": "第一步落地动作" }
     }
@@ -648,20 +688,20 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
 
   const validProjectIds = new Set(projects.map((p) => Number(p.id)));
   const actionItems = (Array.isArray(parsed.actionItems) ? parsed.actionItems : []).slice(0, 15).map((item) => ({
-    name: String(item?.name || "").trim().slice(0, 100),
+    name: normalizeMentionTextToChinese(String(item?.name || "").trim(), mentionUsers).slice(0, 100),
     category: categories.includes(item?.category) ? item.category : (categories[0] || "日常任务"),
     projectId: validProjectIds.has(Number(item?.projectId)) ? Number(item.projectId) : null,
     priority: ["高", "中", "低"].includes(item?.priority) ? item.priority : "中",
     deadlineMode: /^\d{4}-\d{2}-\d{2}$/.test(String(item?.deadlineDate || "")) ? "date" : "none",
     deadlineDate: /^\d{4}-\d{2}-\d{2}$/.test(String(item?.deadlineDate || "")) ? String(item.deadlineDate) : "",
     deadlineText: "",
-    responsible: String(item?.responsible || "我").trim().slice(0, 40),
-    participants: String(item?.participants || "").trim().slice(0, 200),
-    description: String(item?.description || "").trim().slice(0, 800),
+    responsible: normalizeMentionTextToChinese(String(item?.responsible || "我").trim(), mentionUsers).slice(0, 40),
+    participants: normalizeMentionTextToChinese(String(item?.participants || "").trim(), mentionUsers).slice(0, 200),
+    description: normalizeMentionTextToChinese(String(item?.description || "").trim(), mentionUsers).slice(0, 800),
     dailyPlans: item?.firstDayPlan?.title
       ? [{
           day: /^\d{4}-\d{2}-\d{2}$/.test(String(item.firstDayPlan.day || "")) ? String(item.firstDayPlan.day) : todayKey,
-          title: String(item.firstDayPlan.title).trim().slice(0, 100),
+          title: normalizeMentionTextToChinese(String(item.firstDayPlan.title).trim(), mentionUsers).slice(0, 100),
           content: ""
         }]
       : []

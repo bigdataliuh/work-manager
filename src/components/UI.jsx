@@ -248,12 +248,15 @@ export function DeadlineChip({ task, todayKey }) {
 
 export function Avatar({ name, seed, size = 28 }) {
   const bg = getAvatarColor(seed || name);
-  const initials = getUserInitials(name);
-  const fontSize = size <= 18 ? 9 : Math.max(10, Math.round(size * 0.36));
+  const fullInitials = getUserInitials(name);
+  const initials = size <= 18
+    ? (Array.from(String(name || fullInitials).trim())[0] || fullInitials.slice(0, 1)).toUpperCase()
+    : fullInitials;
+  const fontSize = size <= 18 ? Math.max(9, Math.round(size * 0.52)) : Math.max(10, Math.round(size * 0.36));
   return (
     <span
       className="avatar"
-      style={{ width: size, height: size, background: bg, fontSize, lineHeight: 1 }}
+      style={{ width: size, height: size, background: bg, fontSize, lineHeight: 1, whiteSpace: "nowrap", overflow: "hidden" }}
       aria-hidden="true"
     >
       {initials}
@@ -261,28 +264,7 @@ export function Avatar({ name, seed, size = 28 }) {
   );
 }
 
-export function MentionPicker({ users = [], onMention }) {
-  const list = users.filter((user) => user?.username);
-  if (!list.length) return null;
-  return (
-    <div className="mention-picker">
-      <span style={{ fontSize: 11.5, color: "var(--ink-muted)", fontWeight: 600, display: "inline-flex", alignItems: "center", gap: 3 }}>
-        <Icon.At size={12} /> 提及
-      </span>
-      {list.map((user) => (
-        <button
-          key={user.id}
-          type="button"
-          className="mention-chip"
-          title={`@${user.username}`}
-          onClick={() => onMention?.(user)}
-        >
-          {user.displayName || user.username}
-        </button>
-      ))}
-    </div>
-  );
-}
+export { MentionPicker } from "./MentionPicker.jsx";
 
 export function ProgressRing({ value = 0, total = 0, size = 54, stroke = 5 }) {
   const radius = (size - stroke) / 2;

@@ -1,13 +1,15 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyTask, formatDateInput, genId, getCellItems } from "../data.js";
+import { appendUserMention, findMentionedUsers, hasMentionSyntax, removeUserMention } from "../mentions.js";
 import { addTaskComment, aiBreakdownTask, listTaskComments } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
-import { Avatar, Drawer, Field, MentionPicker } from "./UI.jsx";
+import { MentionPicker } from "./MentionPicker.jsx";
+import { Avatar, Drawer } from "./UI.jsx";
 
 function taskHasMentions(task) {
-  return /(^|\s)@[^@\s]+/.test([task?.name, task?.responsible, task?.participants].filter(Boolean).join(" "));
+  return hasMentionSyntax([task?.name, task?.responsible, task?.participants, task?.description].filter(Boolean).join(" "));
 }
 
 export function TaskDrawer({
@@ -20,6 +22,7 @@ export function TaskDrawer({
   categoryColors,
   projects = [],
   mentionUsers,
+  currentUser,
   onClose,
   onSave,
   onArchive,
@@ -90,14 +93,24 @@ export function TaskDrawer({
     }
   }
 
-  function appendMention(user) {
-    const token = `@${user.username}`;
-    setDraft((current) => {
-      const participants = String(current.participants || "");
-      if (participants.split(/\s+/).includes(token)) return current;
-      return { ...current, participants: participants ? `${participants} ${token}` : token };
-    });
+  function addMention(user) {
+    setDraft((current) => ({
+      ...current,
+      participants: appendUserMention(current.participants, user)
+    }));
   }
+
+  function removeMention(user) {
+    setDraft((current) => ({
+      ...current,
+      participants: removeUserMention(current.participants, user)
+    }));
+  }
+
+  const mentionedParticipants = useMemo(
+    () => findMentionedUsers(draft.participants, mentionUsers),
+    [draft.participants, mentionUsers]
+  );
 
   function addChecklistItem() {
     const text = newCheckText.trim();
@@ -454,12 +467,23 @@ export function TaskDrawer({
         </div>
 
         <div className="field-row">
-          <Field label="负责人" value={draft.responsible} onChange={(value) => update("responsible", value)} placeholder="谁负责" />
+          <div className="field">
+            <span className="field-label">负责人</span>
+            <MentionInput
+              className="field-input"
+              users={mentionUsers}
+              currentUser={currentUser}
+              value={draft.responsible}
+              onChange={(value) => update("responsible", value)}
+              placeholder="谁负责（可打 @ 选人）"
+            />
+          </div>
           <div className="field">
             <span className="field-label">参与人（打 @ 弹出选人）</span>
             <MentionInput
               className="field-input"
               users={mentionUsers}
+              currentUser={currentUser}
               value={draft.participants}
               onChange={(value) => update("participants", value)}
               placeholder="输入 @ 选择同事"
@@ -467,7 +491,14 @@ export function TaskDrawer({
           </div>
         </div>
 
-        <MentionPicker users={mentionUsers} onMention={appendMention} />
+        <MentionPicker
+          users={mentionUsers}
+          mentionedUsers={mentionedParticipants}
+          currentUser={currentUser}
+          triggerLabel="选择参与人"
+          onAdd={addMention}
+          onRemove={removeMention}
+        />
 
         {/* Description */}
         <div className="field" style={{ marginTop: 12 }}>
@@ -477,6 +508,7 @@ export function TaskDrawer({
             rows={3}
             className="field-textarea"
             users={mentionUsers}
+            currentUser={currentUser}
             value={draft.description || ""}
             onChange={(value) => update("description", value)}
             placeholder="记录背景要求、验收标准、对接人信息等（可选）"
@@ -648,6 +680,7 @@ export function TaskDrawer({
               rows={2}
               className="field-textarea"
               users={mentionUsers}
+              currentUser={currentUser}
               value={commentText}
               onChange={setCommentText}
               placeholder="补充进展或 @同事 协同处理…"

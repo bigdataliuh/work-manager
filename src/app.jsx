@@ -1881,6 +1881,7 @@ function App() {
                 categoryColors={data.categoryColors}
                 projects={projects}
                 mentionUsers={mentionUsers}
+                currentUser={currentUser}
                 filteredTasks={filteredTasks}
                 allTasksCount={data.tasks.length}
                 days={days}
@@ -1943,6 +1944,7 @@ function App() {
         categoryColors={data.categoryColors}
         projects={projects}
         mentionUsers={mentionUsers}
+        currentUser={currentUser}
         onClose={() => setTaskDrawer({ open: false, mode: "create", task: null })}
         onSave={(draft) => {
           if (taskDrawer.mode === "edit") {
@@ -1976,6 +1978,7 @@ function App() {
         target={collabDrawer.target}
         todayKey={todayKey}
         mentionUsers={mentionUsers}
+        currentUser={currentUser}
         projects={projects}
         onClose={() => setCollabDrawer({ open: false, target: null })}
         onClaimToMyToday={handleClaimCollabToToday}
@@ -1998,6 +2001,8 @@ function App() {
         categories={data.categories}
         projects={projects.filter((p) => p.status === "active")}
         tasks={data.tasks}
+        mentionUsers={mentionUsers}
+        currentUser={currentUser}
         onClose={() => setAiModal({ open: false, tab: "capture" })}
         onImportTasks={(parsedTasks) => {
           dispatch({ type: "addTasksBatch", tasks: parsedTasks });
@@ -2022,6 +2027,7 @@ function App() {
         day={planDrawer.day}
         initialItems={planDrawerItems}
         mentionUsers={mentionUsers}
+        currentUser={currentUser}
         onClose={() => setPlanDrawer({ open: false, taskId: null, day: null })}
         onRequestCloseWithDirty={(proceed) => askConfirm({
           title: "放弃未保存的计划改动？",

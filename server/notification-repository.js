@@ -62,26 +62,33 @@ function textHash(parts) {
     .slice(0, 20);
 }
 
+const MENTION_STOP_RE = /[\s@,，。；;:：、()[\]{}<>《》"'“”‘’!?！？]/;
+const EMAIL_LOCAL_RE = /[A-Za-z0-9._+-]/;
+const CJK_RE = /[\u4e00-\u9fff]/;
+
 function normalizeMentionIdentifier(value) {
   return String(value || "").trim().toLowerCase();
 }
 
-function extractMentionTokens(text) {
+export function extractMentionTokens(text) {
   const tokens = new Set();
   const input = String(text || "");
-  const pattern = /(^|[\s,，。；;:：、()[\]{}<>《》"'“”‘’])@([^\s@,，。；;:：、()[\]{}<>《》"'“”‘’]+)/g;
-  let match;
-
-  while ((match = pattern.exec(input))) {
-    const token = normalizeMentionIdentifier(match[2]);
+  for (let i = 0; i < input.length; i += 1) {
+    if (input[i] !== "@") continue;
+    if (i > 0 && EMAIL_LOCAL_RE.test(input[i - 1])) continue;
+    let end = i + 1;
+    while (end < input.length && !MENTION_STOP_RE.test(input[end])) {
+      end += 1;
+    }
+    const token = normalizeMentionIdentifier(input.slice(i + 1, end));
     if (token) tokens.add(token);
+    i = end - 1;
   }
-
   return tokens;
 }
 
 function taskText(task = {}) {
-  return [task.name, task.responsible, task.participants].filter(Boolean).join("\n");
+  return [task.name, task.responsible, task.participants, task.description].filter(Boolean).join("\n");
 }
 
 function planText(item = {}) {
@@ -89,30 +96,54 @@ function planText(item = {}) {
 }
 
 function taskSignature(task = {}) {
-  return textHash([task.name, task.responsible, task.participants]);
+  return textHash([task.name, task.responsible, task.participants, task.description]);
 }
 
 function planSignature(item = {}) {
   return textHash([item.title, item.content]);
 }
 
-function buildUserMentionMap(users) {
-  const map = new Map();
+export function buildUserMentionMap(users = []) {
+  const exactMap = new Map();
+  const chinesePrefixes = [];
+  const seenPrefix = new Set();
+
   users.forEach((user) => {
     const username = normalizeMentionIdentifier(user.username);
-    const displayName = normalizeMentionIdentifier(user.display_name);
-    if (username) map.set(username, user);
-    if (username === SUPER_ADMIN_USERNAME && ROOT_STEALTH_ALIAS) map.set(ROOT_STEALTH_ALIAS, user);
-    if (displayName) map.set(displayName, user);
+    const displayNameRaw = String(user.display_name ?? user.displayName ?? "").trim();
+    const displayName = normalizeMentionIdentifier(displayNameRaw);
+    if (username) exactMap.set(username, user);
+    if (username === SUPER_ADMIN_USERNAME && ROOT_STEALTH_ALIAS) exactMap.set(ROOT_STEALTH_ALIAS, user);
+    if (displayName) {
+      exactMap.set(displayName, user);
+      if (CJK_RE.test(displayNameRaw) && displayNameRaw.length >= 2 && !seenPrefix.has(displayName)) {
+        seenPrefix.add(displayName);
+        chinesePrefixes.push({ name: displayName, user });
+      }
+    }
   });
-  return map;
+
+  chinesePrefixes.sort((a, b) => b.name.length - a.name.length);
+  return { exactMap, chinesePrefixes };
 }
 
-function resolveMentionedUsers(text, mentionMap) {
+export function resolveMentionedUsers(text, mentionIndex) {
   const recipients = new Map();
+  const exactMap = mentionIndex?.exactMap instanceof Map
+    ? mentionIndex.exactMap
+    : (mentionIndex instanceof Map ? mentionIndex : new Map());
+  const chinesePrefixes = Array.isArray(mentionIndex?.chinesePrefixes) ? mentionIndex.chinesePrefixes : [];
+
   extractMentionTokens(text).forEach((token) => {
-    const user = mentionMap.get(token);
-    if (user) recipients.set(Number(user.id), user);
+    const direct = exactMap.get(token);
+    if (direct) {
+      recipients.set(Number(direct.id), direct);
+      return;
+    }
+    const prefixMatch = chinesePrefixes.find((entry) => token.startsWith(entry.name));
+    if (prefixMatch) {
+      recipients.set(Number(prefixMatch.user.id), prefixMatch.user);
+    }
   });
   return recipients;
 }
@@ -270,7 +301,11 @@ export async function createMentionNotifications(connection, { actorUserId, work
         sourceType: "task",
         sourceKey: `${workspaceUserId}:task:${taskId}:${currentTaskSignature}`,
         sourceTitle: task.name || "未命名任务",
-        sourceContent: [task.responsible ? `负责人：${task.responsible}` : "", task.participants ? `参与人：${task.participants}` : ""]
+        sourceContent: [
+          task.responsible ? `负责人：${task.responsible}` : "",
+          task.participants ? `参与人：${task.participants}` : "",
+          task.description ? `说明：${clip(task.description, 200)}` : ""
+        ]
           .filter(Boolean)
           .join("\n"),
         sourceMeta: task.category || ""

@@ -3,12 +3,13 @@ import { collectUnfinishedPastPlans } from "../data.js";
 import { aiExtractMeeting, aiParseInput, aiPlanToday } from "../sync.js";
 import { Checkbox } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
+import { MentionInput } from "./MentionInput.jsx";
 import { Modal, PriorityBadge } from "./UI.jsx";
 
 const SAMPLE_PROMPTS = [
   "下周三前完成朝天宫项目方案终稿，高优先级，明天先核对预算表，周五找领导评审",
   "明天上午整理行政报销单找财务盖章，后天下午提交季度盘点表",
-  "本周五前完成客户合同审核，紧急，@admin 一起确认条款"
+  "本周五前完成客户合同审核，紧急，@张三 一起确认条款"
 ];
 
 export function AiAssistantModal({
@@ -19,6 +20,8 @@ export function AiAssistantModal({
   categories,
   projects,
   tasks,
+  mentionUsers = [],
+  currentUser = null,
   onClose,
   onImportTasks,
   onApplyTodayPlans,
@@ -219,12 +222,15 @@ export function AiAssistantModal({
                 <Icon.Mic size={13} /> {listening ? "停止语音" : "语音输入"}
               </button>
             </div>
-            <textarea
+            <MentionInput
+              as="textarea"
               className="field-textarea"
               rows={3}
+              users={mentionUsers}
+              currentUser={currentUser}
               value={captureText}
-              onChange={(e) => setCaptureText(e.target.value)}
-              placeholder="例如：下周三前完成朝天宫项目方案评审，高优先级，@张三 一起跟进，明天先核对报价，周五出初稿"
+              onChange={setCaptureText}
+              placeholder="例如：下周三前完成朝天宫项目方案评审，高优先级，打 @ 可选同事，明天先核对报价，周五出初稿"
             />
             <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 8 }}>
               {SAMPLE_PROMPTS.map((sample, idx) => (

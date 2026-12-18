@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { extractJsonFromText, localParseNaturalInput, normalizeAiText } from "../server/ai-service.js";
+import { extractJsonFromText, localParseNaturalInput, normalizeAiText, normalizeMentionTextToChinese } from "../server/ai-service.js";
 import {
   canAccessTeamOverview,
   canAccessUserWorkspace,
@@ -14,10 +14,20 @@ import {
   presentUserForActor,
   validateStrongPassword
 } from "../server/auth-repository.js";
+import { buildUserMentionMap, resolveMentionedUsers } from "../server/notification-repository.js";
 import { COMPANY_DEPARTMENTS, COMPANY_USERS, RETIRED_USERNAMES } from "../server/seed-company-org.js";
 import { decryptSecret, encryptSecret, maskSecret } from "../server/crypto-utils.js";
 import { signDingTalkUrl, validateDingTalkWebhookUrl } from "../server/dingtalk-service.js";
 import { buildWorkReport, getIsoWeekInfo, getMonthBounds, normalizeData, normalizeTask } from "../src/data.js";
+import {
+  appendUserMention,
+  findMentionedUsers,
+  findMentionTriggerAtCaret,
+  formatMentionToken,
+  groupUsersByDepartment,
+  rankMentionCandidates,
+  removeUserMention
+} from "../src/mentions.js";
 
 describe("V2.1 department isolation permission matrix", () => {
   const superAdmin = { id: 1, username: "admin", role: "admin", adminLevel: 1, departmentId: null, deptRole: "member" };
@@ -377,7 +387,55 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
     assert.equal(task.category, "紧急任务");
     assert.equal(task.projectId, 7);
     assert.equal(task.deadlineDate, "2026-12-23"); // Next Wednesday
-    assert.equal(task.participants, "@zhangsan");
+    assert.equal(task.participants, "@张三");
+  });
+
+  test("Chinese @mentions insert displayName, resolve adjacent/no-space/legacy mentions, and ignore emails", () => {
+    const users = [
+      { id: 1, username: "buyanwen", displayName: "卜彦文", departmentId: 51, departmentName: "数智拓展", deptRole: "member", jobTitle: "" },
+      { id: 2, username: "zoukexuan", displayName: "邹可萱", departmentId: 51, departmentName: "数智拓展", deptRole: "member", jobTitle: "" },
+      { id: 3, username: "tanglinchao", displayName: "汤林超", departmentId: 50, departmentName: "数智产品部", deptRole: "manager", jobTitle: "数智产品部部长" },
+      { id: 4, username: "admin", displayName: "刘昊", departmentId: 51, departmentName: "数智拓展", deptRole: "manager", jobTitle: "数智拓展总监" }
+    ];
+
+    assert.equal(formatMentionToken(users[0]), "@卜彦文");
+    assert.equal(appendUserMention("现场预采集10个点位", users[0]), "现场预采集10个点位 @卜彦文");
+    // Does not duplicate if already mentioned via legacy pinyin or Chinese
+    assert.equal(appendUserMention("@buyanwen 现场预采集", users[0]), "@buyanwen 现场预采集");
+    assert.equal(appendUserMention("请@卜彦文确认", users[0]), "请@卜彦文确认");
+
+    // Recognizes Chinese, no-space Chinese, adjacent @, and legacy pinyin while ignoring email addresses
+    const detected = findMentionedUsers("联系@卜彦文确认，@邹可萱@汤林超 协同，抄送@buyanwen，邮箱 hr@company.com", users);
+    assert.deepEqual(detected.map((u) => u.displayName), ["卜彦文", "邹可萱", "汤林超"]);
+
+    // Clean removal of both legacy pinyin and Chinese mentions
+    assert.equal(removeUserMention("@buyanwen @zoukexuan 现场预采集10个点位", users[0]), "@zoukexuan 现场预采集10个点位");
+    assert.equal(removeUserMention("@卜彦文 @邹可萱 现场预采集10个点位", users[1]), "@卜彦文 现场预采集10个点位");
+    assert.equal(removeUserMention("联系@卜彦文确认", users[0]), "联系确认");
+
+    // Trigger works directly after Chinese text, but ignores email local parts
+    assert.deepEqual(findMentionTriggerAtCaret("联系@卜", 4), { query: "卜", start: 2, end: 4 });
+    assert.equal(findMentionTriggerAtCaret("test@comp", 9), null);
+
+    // Smart ranking (pinyin query still finds Chinese user; own dept & recent prioritized)
+    const pinyinHits = rankMentionCandidates(users, { query: "buyan" });
+    assert.equal(pinyinHits[0]?.displayName, "卜彦文");
+    const groups = groupUsersByDepartment(users, 51);
+    assert.equal(groups[0].name, "数智拓展");
+    assert.equal(groups[0].isOwnDept, true);
+    assert.equal(groups[0].users[0].displayName, "刘昊"); // dept manager first
+
+    // Backend notification mention index resolves Chinese, no-space, legacy pinyin, and stealth alias
+    const dbRows = users.map((u) => ({ id: u.id, username: u.username, display_name: u.displayName }));
+    const index = buildUserMentionMap(dbRows);
+    const resolved = resolveMentionedUsers("请@卜彦文确认方案，@邹可萱@liuhao 一起看，邮箱 test@admin.com", index);
+    assert.deepEqual([...resolved.values()].map((u) => u.display_name).sort(), ["刘昊", "卜彦文", "邹可萱"]);
+
+    // AI normalizer converts accidental @username outputs to @中文姓名
+    assert.equal(
+      normalizeMentionTextToChinese("@buyanwen @zoukexuan 跟进，联系 hr@buyanwen.com", users),
+      "@卜彦文 @邹可萱 跟进，联系 hr@buyanwen.com"
+    );
   });
 
   test("normalizeData & buildWorkReport handle inbox, checklist, links, projectId, and blockers", () => {

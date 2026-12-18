@@ -9,6 +9,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
   categoryColors,
   projectById,
   mentionUsers,
+  currentUser,
   days,
   todayKey,
   muted,
@@ -151,6 +152,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
                   inputRef={inputRef}
                   className="inline-add-input"
                   users={mentionUsers}
+                  currentUser={currentUser}
                   value={inlineText}
                   autoFocus
                   placeholder="输入计划，打 @ 选同事，回车保存…"
@@ -240,6 +242,7 @@ export function WeekView({
   categoryColors,
   projects = [],
   mentionUsers = [],
+  currentUser = null,
   filteredTasks,
   allTasksCount,
   days,
@@ -468,6 +471,7 @@ export function WeekView({
                   categoryColors={categoryColors}
                   projectById={projectById}
                   mentionUsers={mentionUsers}
+                  currentUser={currentUser}
                   days={days}
                   todayKey={todayKey}
                   muted={false}
@@ -494,6 +498,7 @@ export function WeekView({
                   categoryColors={categoryColors}
                   projectById={projectById}
                   mentionUsers={mentionUsers}
+                  currentUser={currentUser}
                   days={days}
                   todayKey={todayKey}
                   muted
