@@ -966,6 +966,8 @@ textarea:focus-visible,
   font-size: 12.5px;
   color: var(--ink-muted);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .topbar-center {
@@ -2355,7 +2357,7 @@ textarea:focus-visible,
 
 .org-flat-list-head {
   display: grid;
-  grid-template-columns: minmax(210px, 1.15fr) minmax(180px, 1.25fr) minmax(260px, 1.1fr) 92px;
+  grid-template-columns: minmax(190px, 1.1fr) minmax(150px, 1.1fr) minmax(270px, 1.25fr) 86px;
   gap: 12px;
   padding: 10px 16px;
   background: var(--surface-subtle);
@@ -2372,7 +2374,7 @@ textarea:focus-visible,
 
 .org-member-row {
   display: grid;
-  grid-template-columns: minmax(210px, 1.15fr) minmax(180px, 1.25fr) minmax(260px, 1.1fr) 92px;
+  grid-template-columns: minmax(190px, 1.1fr) minmax(150px, 1.1fr) minmax(270px, 1.25fr) 86px;
   gap: 12px;
   align-items: center;
   padding: 11px 16px;
@@ -2459,9 +2461,10 @@ textarea:focus-visible,
 
 .org-member-stats {
   display: grid;
-  grid-template-columns: 52px 70px minmax(72px, 1fr) auto;
-  gap: 10px;
+  grid-template-columns: 44px 66px minmax(72px, 1fr) minmax(56px, auto);
+  gap: 8px;
   align-items: center;
+  min-width: 0;
 }
 
 .org-stat-cell {
@@ -2504,10 +2507,12 @@ textarea:focus-visible,
 
 .org-stat-risk {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   justify-content: flex-end;
   min-width: 52px;
+  max-width: 112px;
 }
 
 .org-stat-ok {
@@ -3057,10 +3062,13 @@ textarea:focus-visible,
    Responsive Adjustments
    ========================================================================== */
 
-@media (max-width: 1240px) {
+@media (max-width: 1360px) {
   .topbar-sub {
     display: none;
   }
+}
+
+@media (max-width: 1240px) {
   .search-box input {
     width: 160px;
   }

@@ -295,15 +295,15 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
           <div className="card-body">
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
               <div className="stat-pill">
-                <span className="stat-pill-val tabular accent">{config.usage7d.totalCalls}</span>
+                <span className="stat-pill-val tabular accent">{config.usage7d.totalCalls ?? 0}</span>
                 <span className="stat-pill-label">总调用次数</span>
               </div>
               <div className="stat-pill">
-                <span className="stat-pill-val tabular">{config.usage7d.activeUsers}</span>
+                <span className="stat-pill-val tabular">{config.usage7d.activeUsers ?? 0}</span>
                 <span className="stat-pill-label">活跃使用人数</span>
               </div>
               <div className="stat-pill">
-                <span className="stat-pill-val tabular">{config.usage7d.totalTokens.toLocaleString("zh-CN")}</span>
+                <span className="stat-pill-val tabular">{Number(config.usage7d.totalTokens || 0).toLocaleString("zh-CN")}</span>
                 <span className="stat-pill-label">累计消耗 Tokens</span>
               </div>
             </div>

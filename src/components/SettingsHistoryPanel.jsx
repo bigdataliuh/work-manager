@@ -34,7 +34,7 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
     setPreviewLoading(true);
     try {
       const snap = await getStateHistorySnapshot(workspaceId, entry.revision);
-      setPreviewData(snap?.state || snap);
+      setPreviewData(snap?.snapshot?.state || snap?.state || snap);
     } catch (err) {
       onToast?.(err?.message || "快照详情加载失败", "error");
       setPreviewEntry(null);
