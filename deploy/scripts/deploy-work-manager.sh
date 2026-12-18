@@ -4,14 +4,17 @@
 # Installed by scripts/deploy.ps1 through: sudo -n tee /usr/local/bin/deploy-work-manager
 #
 # Usage:
-#   deploy-work-manager            deploy /home/deploy/work-manager-release.tgz
-#   deploy-work-manager rollback   restore the most recent pre-deploy backup
+#   deploy-work-manager              deploy /home/deploy/work-manager-release.tgz
+#   deploy-work-manager rollback     restore the most recent pre-deploy backup
+#   deploy-work-manager seed-org     run idempotent company org seed
+#   deploy-work-manager setup-https  install Certbot, issue TLS cert, enable auto-renew & update .env
 set -euo pipefail
 
 APP_DIR=/opt/work-manager-clean
 RELEASE_TGZ=/home/deploy/work-manager-release.tgz
 BACKUP_DIR=/var/backups/work-manager
 NGINX_CONF=/etc/nginx/conf.d/work-manager.conf
+DOMAIN=jswc.ai-nanjing.cn
 PUBLIC_HOST=47.96.74.166
 PM2_APP=work-manager-api
 KEEP_BACKUPS=5
@@ -190,9 +193,107 @@ seed_org() {
   log "company org seed complete"
 }
 
+setup_https() {
+  local domain="${1:-$DOMAIN}"
+  local webroot=/var/www/certbot
+  local certbot_bin=/opt/certbot/bin/certbot
+  local pypi_mirror=https://mirrors.aliyun.com/pypi/simple/
+
+  mkdir -p "$webroot"
+  chmod 755 "$webroot"
+
+  if [ ! -x "$certbot_bin" ]; then
+    log "installing Certbot in /opt/certbot"
+    python3 -m venv /opt/certbot
+    /opt/certbot/bin/pip install --quiet --upgrade pip -i "$pypi_mirror"
+    /opt/certbot/bin/pip install --quiet certbot -i "$pypi_mirror"
+  else
+    log "Certbot already installed at $certbot_bin"
+  fi
+  ln -sf "$certbot_bin" /usr/local/bin/certbot
+
+  if [ -f "/etc/letsencrypt/live/$domain/fullchain.pem" ] && [ -f "/etc/letsencrypt/live/$domain/privkey.pem" ]; then
+    log "certificate already exists for $domain"
+  else
+    log "issuing Let's Encrypt certificate for $domain via webroot $webroot"
+    /usr/local/bin/certbot certonly --webroot -w "$webroot" \
+      -d "$domain" \
+      --non-interactive --agree-tos --register-unsafely-without-email \
+      --deploy-hook "systemctl reload nginx"
+  fi
+
+  [ -f "/etc/letsencrypt/live/$domain/fullchain.pem" ] || fail "missing fullchain.pem for $domain"
+  [ -f "/etc/letsencrypt/live/$domain/privkey.pem" ] || fail "missing privkey.pem for $domain"
+  log "cert expiry: $(openssl x509 -in "/etc/letsencrypt/live/$domain/fullchain.pem" -noout -enddate)"
+
+  cat >/etc/systemd/system/certbot-renew.service <<'EOF'
+[Unit]
+Description=Renew Let's Encrypt certificates
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/certbot renew --quiet --deploy-hook "systemctl reload nginx"
+EOF
+
+  cat >/etc/systemd/system/certbot-renew.timer <<'EOF'
+[Unit]
+Description=Run Certbot renewal twice daily
+
+[Timer]
+OnCalendar=*-*-* 03,15:00:00
+RandomizedDelaySec=1800
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  systemctl daemon-reload
+  systemctl enable --now certbot-renew.timer
+  log "validating automatic renewal (dry-run)"
+  /usr/local/bin/certbot renew --dry-run
+
+  if [ -f "$APP_DIR/.env" ]; then
+    log "updating COOKIE_SECURE and PUBLIC_APP_URL in $APP_DIR/.env"
+    python3 - "$APP_DIR/.env" "https://$domain" <<'PY'
+import sys
+from pathlib import Path
+
+env_path = Path(sys.argv[1])
+public_url = sys.argv[2]
+lines = env_path.read_text(encoding="utf-8").splitlines()
+updates = {
+    "COOKIE_SECURE": "true",
+    "PUBLIC_APP_URL": public_url,
+}
+seen = set()
+out = []
+for line in lines:
+    stripped = line.lstrip()
+    key = line.split("=", 1)[0].strip() if "=" in line and not stripped.startswith("#") else None
+    if key in updates:
+        out.append(f"{key}={updates[key]}")
+        seen.add(key)
+    else:
+        out.append(line)
+for k, v in updates.items():
+    if k not in seen:
+        out.append(f"{k}={v}")
+env_path.write_text("\n".join(out) + "\n", encoding="utf-8")
+PY
+    chmod 600 "$APP_DIR/.env"
+    grep -E '^(COOKIE_SECURE|PUBLIC_APP_URL|CORS_ORIGIN)=' "$APP_DIR/.env" || true
+  else
+    log "WARNING: $APP_DIR/.env not found"
+  fi
+
+  log "setup-https complete for $domain"
+}
+
 case "${1:-deploy}" in
   deploy) deploy ;;
   rollback) rollback ;;
   seed-org) seed_org ;;
-  *) fail "unknown command: $1 (expected: deploy | rollback | seed-org)" ;;
+  setup-https) setup_https "${2:-$DOMAIN}" ;;
+  *) fail "unknown command: $1 (expected: deploy | rollback | seed-org | setup-https)" ;;
 esac
