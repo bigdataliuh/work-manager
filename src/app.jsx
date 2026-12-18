@@ -2013,7 +2013,7 @@ function App() {
       isSuperAdmin={isSuperAdmin}
       departments={departments}
       persistedStateRef={teamUiStateRef}
-      onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: "today", fromTeam: true })}
+      onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: user?.id === currentUser?.id ? "today" : "week", fromTeam: true })}
       onGoToDepartmentReport={(deptId) => {
         setReportTarget({ scope: "department", mode: "weekly", departmentId: deptId || null, projectId: null });
         setView("report");
@@ -2215,7 +2215,7 @@ function App() {
             pushToast("已升级为正式任务并加入今日计划", "success", { onUndo: makeBoundUndo() });
           }}
           onCarryOverAll={handleCarryOverAll}
-          onSwitchWorkspace={(u) => switchWorkspaceUser(u, { targetView: "today" })}
+          onSwitchWorkspace={(u) => switchWorkspaceUser(u, { targetView: u?.id === currentUser?.id ? "today" : "week" })}
           onLoadSample={handleLoadSample}
           renderProjects={renderProjects}
           renderReport={renderReport}
@@ -2458,7 +2458,10 @@ function App() {
                   <CustomSelect
                     variant="compact"
                     value={workspaceUser?.id ? String(workspaceUser.id) : ""}
-                    onChange={(val) => switchWorkspaceUser(adminUsers.find((u) => u.id === Number(val)), { targetView: null })}
+                    onChange={(val) => {
+                      const target = adminUsers.find((u) => u.id === Number(val));
+                      switchWorkspaceUser(target, { targetView: target && target.id !== currentUser?.id ? "week" : null });
+                    }}
                     options={adminUsers.map((user) => ({
                       value: String(user.id),
                       label: user.id === currentUser.id ? `我的工作台 (${user.displayName || user.username})` : `${user.displayName || user.username} 的工作台`,
