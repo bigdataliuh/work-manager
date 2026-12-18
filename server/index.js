@@ -38,6 +38,8 @@ const app = express();
 const port = Number(process.env.PORT || 8787);
 const corsOrigin = process.env.CORS_ORIGIN || true;
 
+app.disable("x-powered-by");
+app.set("trust proxy", "loopback");
 app.use(cors({ origin: corsOrigin, credentials: true }));
 app.use(express.json({ limit: "2mb" }));
 
@@ -394,6 +396,8 @@ await ensureNotificationSchema();
 await ensureSchema();
 await migrateLegacyStateToAdmin();
 
-app.listen(port, () => {
-  console.log(`work-manager api listening on :${port}`);
+const host = process.env.HOST || "127.0.0.1";
+
+app.listen(port, host, () => {
+  console.log(`work-manager api listening on ${host}:${port}`);
 });

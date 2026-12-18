@@ -4,9 +4,9 @@
   "description": "Work manager with local cache, server-backed sync, and Alibaba Cloud deployment support.",
   "main": "app.js",
   "scripts": {
-    "build:web": "esbuild src/app.jsx --bundle --format=iife --platform=browser --outfile=app.js",
+    "build:web": "node scripts/build.mjs",
     "build": "npm run build:web",
-    "check": "npm run build",
+    "check": "node --check server/index.js && npm run build",
     "start": "node server/index.js",
     "start:web": "py -m http.server 4173",
     "dev:server": "node --watch server/index.js"

@@ -69,7 +69,7 @@ Create `.env` from `.env.example` and set production values:
 ```env
 PORT=8787
 CORS_ORIGIN=https://your-domain.com
-DB_HOST=rm-bp18im9s0s260c50w.mysql.rds.aliyuncs.com
+DB_HOST=your-rds-instance.mysql.rds.aliyuncs.com
 DB_PORT=3306
 DB_USER=work_manager_app
 DB_PASSWORD=replace_with_real_password

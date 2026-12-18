@@ -1,0 +1,176 @@
+#!/usr/bin/env bash
+# work-manager deployment script (runs as root via: sudo -n /usr/local/bin/deploy-work-manager)
+# Source of truth: deploy/scripts/deploy-work-manager.sh in Git.
+# Installed by scripts/deploy.ps1 through: sudo -n tee /usr/local/bin/deploy-work-manager
+#
+# Usage:
+#   deploy-work-manager            deploy /home/deploy/work-manager-release.tgz
+#   deploy-work-manager rollback   restore the most recent pre-deploy backup
+set -euo pipefail
+
+APP_DIR=/opt/work-manager-clean
+RELEASE_TGZ=/home/deploy/work-manager-release.tgz
+BACKUP_DIR=/var/backups/work-manager
+NGINX_CONF=/etc/nginx/conf.d/work-manager.conf
+PUBLIC_HOST=47.96.74.166
+PM2_APP=work-manager-api
+KEEP_BACKUPS=5
+
+log() { printf '[deploy] %s\n' "$*"; }
+fail() { printf '[deploy] ERROR: %s\n' "$*" >&2; exit 1; }
+
+http_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 10 -H "Host: $PUBLIC_HOST" "$1" || true; }
+
+wait_for_api() {
+  for _ in $(seq 1 30); do
+    if curl -fsS --max-time 5 http://127.0.0.1:8787/api/health >/dev/null 2>&1; then return 0; fi
+    sleep 1
+  done
+  return 1
+}
+
+restart_api() {
+  pm2 restart "$PM2_APP" --update-env >/dev/null || pm2 restart 0 --update-env >/dev/null
+}
+
+secure_permissions() {
+  chown -R root:root "$APP_DIR"
+  chmod 755 "$APP_DIR"
+  find "$APP_DIR" -path "$APP_DIR/node_modules" -prune -o -type d -exec chmod 755 {} +
+  find "$APP_DIR" -path "$APP_DIR/node_modules" -prune -o -type f -exec chmod 644 {} +
+  if [ -f "$APP_DIR/.env" ]; then chmod 600 "$APP_DIR/.env"; fi
+}
+
+# Remove everything except server-only state (.env) and installed dependencies.
+clean_app_dir() {
+  find "$APP_DIR" -mindepth 1 -maxdepth 1 ! -name .env ! -name node_modules -exec rm -rf {} +
+}
+
+backup_current() {
+  local ts="$1"
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+  tar -czf "$BACKUP_DIR/app-$ts.tgz" -C "$APP_DIR" --exclude=./node_modules .
+  if [ -f "$NGINX_CONF" ]; then cp -p "$NGINX_CONF" "$BACKUP_DIR/nginx-$ts.conf"; fi
+  # prune old backups
+  ls -1t "$BACKUP_DIR"/app-*.tgz 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | while read -r f; do
+    rm -f "$f" "$BACKUP_DIR/nginx-$(basename "$f" .tgz | sed 's/^app-//').conf"
+  done
+  log "backup written: $BACKUP_DIR/app-$ts.tgz"
+}
+
+restore_backup() {
+  local ts="$1"
+  log "restoring backup $ts"
+  clean_app_dir
+  tar -xzf "$BACKUP_DIR/app-$ts.tgz" -C "$APP_DIR"
+  secure_permissions
+  if [ -f "$BACKUP_DIR/nginx-$ts.conf" ]; then
+    cp -p "$BACKUP_DIR/nginx-$ts.conf" "$NGINX_CONF"
+    nginx -t && systemctl reload nginx
+  fi
+  restart_api
+  wait_for_api || log "WARNING: api health still failing after restore"
+}
+
+install_nginx_conf() {
+  local src="$1"
+  if [ ! -f "$src" ]; then log "no nginx conf in release; leaving current config"; return 0; fi
+  if cmp -s "$src" "$NGINX_CONF"; then log "nginx conf unchanged"; return 0; fi
+  install -m 644 -o root -g root "$src" "$NGINX_CONF"
+  if ! nginx -t; then return 1; fi
+  systemctl reload nginx
+  sleep 1
+  log "nginx conf installed and reloaded"
+}
+
+# The legacy setup served the whole app directory with `python3 -m http.server 8080`.
+# Nginx now serves public/ directly, so retire that process once nginx is verified.
+retire_legacy_static_server() {
+  local ids
+  ids=$(pm2 jlist 2>/dev/null | node -e '
+    let s = ""; process.stdin.on("data", d => s += d).on("end", () => {
+      try {
+        const list = JSON.parse(s);
+        const ids = list.filter(p => {
+          const env = p.pm2_env || {};
+          const cmd = [env.pm_exec_path, ...(env.args || [])].join(" ");
+          return /http\.server/.test(cmd) && /8080/.test(cmd);
+        }).map(p => p.pm_id);
+        console.log(ids.join(" "));
+      } catch { console.log(""); }
+    });') || ids=""
+  if [ -n "$ids" ]; then
+    for id in $ids; do pm2 delete "$id" >/dev/null && log "retired legacy static server (pm2 id $id)"; done
+    pm2 save >/dev/null
+  fi
+}
+
+verify() {
+  local ok=0
+  wait_for_api || { log "direct api health failed"; ok=1; }
+  [ "$(http_code http://127.0.0.1/api/health)" = "200" ] || { log "nginx /api/health failed"; ok=1; }
+  [ "$(http_code http://127.0.0.1/)" = "200" ] || { log "nginx / failed"; ok=1; }
+  for p in /.env /.git/config /server/db.js /package.json; do
+    local c; c=$(http_code "http://127.0.0.1$p")
+    case "$c" in 403|404) ;; *) log "sensitive path $p returned $c"; ok=1 ;; esac
+  done
+  return $ok
+}
+
+STAGE=""
+cleanup() { if [ -n "$STAGE" ]; then rm -rf "$STAGE"; fi; }
+trap cleanup EXIT
+
+deploy() {
+  [ -f "$RELEASE_TGZ" ] || fail "release package not found: $RELEASE_TGZ"
+  local ts stage
+  ts=$(date +%Y%m%d-%H%M%S)
+  STAGE=$(mktemp -d /tmp/work-manager-release.XXXXXX)
+  stage="$STAGE"
+
+  tar -xzf "$RELEASE_TGZ" -C "$stage"
+  for f in server/index.js public/index.html public/app.js package.json package-lock.json; do
+    [ -f "$stage/$f" ] || fail "release package is missing $f"
+  done
+  log "release version: $(cat "$stage/VERSION" 2>/dev/null || echo unknown)"
+
+  backup_current "$ts"
+
+  clean_app_dir
+  cp -a "$stage/server" "$stage/public" "$stage/package.json" "$stage/package-lock.json" "$APP_DIR/"
+  if [ -f "$stage/VERSION" ]; then cp -a "$stage/VERSION" "$APP_DIR/"; fi
+  secure_permissions
+
+  if ! (cd "$APP_DIR" && npm install --omit=dev --no-audit --no-fund); then
+    restore_backup "$ts"; fail "npm install failed; previous version restored"
+  fi
+
+  restart_api
+
+  if ! install_nginx_conf "$stage/deploy/nginx/work-manager.conf"; then
+    restore_backup "$ts"; fail "nginx config test failed; previous version restored"
+  fi
+
+  if ! verify; then
+    restore_backup "$ts"; fail "post-deploy verification failed; previous version restored"
+  fi
+
+  retire_legacy_static_server
+  log "deploy ok: $(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
+}
+
+rollback() {
+  local latest
+  latest=$(ls -1t "$BACKUP_DIR"/app-*.tgz 2>/dev/null | head -n 1) || true
+  [ -n "$latest" ] || fail "no backups found in $BACKUP_DIR"
+  local ts; ts=$(basename "$latest" .tgz); ts=${ts#app-}
+  restore_backup "$ts"
+  log "rollback complete: $(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
+}
+
+case "${1:-deploy}" in
+  deploy) deploy ;;
+  rollback) rollback ;;
+  *) fail "unknown command: $1 (expected: deploy | rollback)" ;;
+esac
