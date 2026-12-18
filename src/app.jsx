@@ -401,7 +401,7 @@ function App() {
   const [planDrawer, setPlanDrawer] = useState({ open: false, taskId: null, day: null });
   const [collabDrawer, setCollabDrawer] = useState({ open: false, target: null });
   const [aiModal, setAiModal] = useState({ open: false, tab: "capture" });
-  const [reportTarget, setReportTarget] = useState({ scope: "personal", projectId: null });
+  const [reportTarget, setReportTarget] = useState({ scope: "personal", departmentId: null, projectId: null });
   const [showNotifications, setShowNotifications] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
   const [highlightedTaskId, setHighlightedTaskId] = useState(null);
@@ -1418,6 +1418,7 @@ function App() {
       departments={departments}
       projects={projects}
       initialScope={reportTarget.scope}
+      initialDepartmentId={reportTarget.departmentId}
       initialProjectId={reportTarget.projectId}
       onToast={pushToast}
     />
@@ -1432,8 +1433,8 @@ function App() {
       isSuperAdmin={isSuperAdmin}
       departments={departments}
       onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: "today" })}
-      onGoToDepartmentReport={() => {
-        setReportTarget({ scope: "department", projectId: null });
+      onGoToDepartmentReport={(deptId) => {
+        setReportTarget({ scope: "department", departmentId: deptId || null, projectId: null });
         setView("report");
       }}
       onToast={pushToast}

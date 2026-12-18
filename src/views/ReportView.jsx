@@ -13,11 +13,12 @@ export function ReportView({
   departments = [],
   projects = [],
   initialScope = "personal", // "personal" | "department" | "project"
+  initialDepartmentId = null,
   initialProjectId = null,
   onToast
 }) {
   const [scope, setScope] = useState(initialScope);
-  const [departmentId, setDepartmentId] = useState("");
+  const [departmentId, setDepartmentId] = useState(() => (initialDepartmentId ? String(initialDepartmentId) : ""));
   const [projectId, setProjectId] = useState(() => (initialProjectId ? String(initialProjectId) : (projects[0] ? String(projects[0].id) : "")));
   const [groupBy, setGroupBy] = useState("member"); // member | category
 
@@ -46,8 +47,9 @@ export function ReportView({
 
   useEffect(() => {
     if (initialScope) setScope(initialScope);
+    if (initialDepartmentId !== undefined) setDepartmentId(initialDepartmentId ? String(initialDepartmentId) : "");
     if (initialProjectId) setProjectId(String(initialProjectId));
-  }, [initialScope, initialProjectId]);
+  }, [initialScope, initialDepartmentId, initialProjectId]);
 
   useEffect(() => {
     listDingTalkWebhooks()

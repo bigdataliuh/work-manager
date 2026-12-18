@@ -4,6 +4,260 @@ import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { Avatar, EmptyState, PriorityBadge } from "../components/UI.jsx";
 
+const TEAM_VIEW_MODE_KEY = "wm_team_view_mode_v1";
+
+function loadSavedViewMode() {
+  try {
+    const val = window.localStorage.getItem(TEAM_VIEW_MODE_KEY);
+    if (val === "tree" || val === "list" || val === "cards") return val;
+  } catch {
+    // ignore storage failures
+  }
+  return "tree";
+}
+
+function summarizeMembers(list) {
+  let activeTasks = 0;
+  let highPriority = 0;
+  let todayTotal = 0;
+  let todayDone = 0;
+  let weekTotal = 0;
+  let weekDone = 0;
+  let overdue = 0;
+  let blocked = 0;
+  for (const m of list) {
+    activeTasks += m.activeTaskCount || 0;
+    highPriority += m.highPriorityCount || 0;
+    todayTotal += m.todayPlanTotal || 0;
+    todayDone += m.todayPlanDone || 0;
+    weekTotal += m.weekPlanTotal || 0;
+    weekDone += m.weekPlanDone || 0;
+    overdue += m.overdueCount || 0;
+    blocked += m.blockedCount || 0;
+  }
+  return {
+    memberCount: list.length,
+    activeTasks,
+    highPriority,
+    todayTotal,
+    todayDone,
+    todayRate: todayTotal > 0 ? Math.round((todayDone / todayTotal) * 100) : null,
+    todaySummary: `${todayDone}/${todayTotal}`,
+    weekTotal,
+    weekDone,
+    weekRate: weekTotal > 0 ? Math.round((weekDone / weekTotal) * 100) : null,
+    overdue,
+    blocked,
+    riskCount: blocked + overdue
+  };
+}
+
+function compareMembers(a, b, sortBy, { managersFirst = false } = {}) {
+  if (managersFirst) {
+    const aRank = a.user.isSuperAdmin ? 0 : (a.user.deptRole === "manager" ? 1 : 2);
+    const bRank = b.user.isSuperAdmin ? 0 : (b.user.deptRole === "manager" ? 1 : 2);
+    if (aRank !== bRank) return aRank - bRank;
+  }
+  if (sortBy === "blocked") {
+    return ((b.blockedCount || 0) - (a.blockedCount || 0)) || ((b.overdueCount || 0) - (a.overdueCount || 0)) || ((b.activeTaskCount || 0) - (a.activeTaskCount || 0));
+  }
+  if (sortBy === "overdue") {
+    return ((b.overdueCount || 0) - (a.overdueCount || 0)) || ((b.highPriorityCount || 0) - (a.highPriorityCount || 0)) || ((b.activeTaskCount || 0) - (a.activeTaskCount || 0));
+  }
+  if (sortBy === "name") {
+    return String(a.user.displayName || a.user.username).localeCompare(String(b.user.displayName || b.user.username), "zh-CN");
+  }
+  return ((b.todayPlanTotal || 0) - (a.todayPlanTotal || 0)) || ((b.activeTaskCount || 0) - (a.activeTaskCount || 0)) || String(a.user.displayName || a.user.username).localeCompare(String(b.user.displayName || b.user.username), "zh-CN");
+}
+
+function buildOrgForest(departments, members) {
+  const byId = new Map();
+  for (const dept of departments || []) {
+    byId.set(Number(dept.id), {
+      id: Number(dept.id),
+      name: dept.name,
+      parentId: dept.parentId ? Number(dept.parentId) : null,
+      description: dept.description || "",
+      sortOrder: Number(dept.sortOrder || 0),
+      children: [],
+      directMembers: [],
+      allMembers: [],
+      stats: summarizeMembers([])
+    });
+  }
+
+  const unassigned = [];
+  for (const item of members || []) {
+    const did = item.user?.departmentId ? Number(item.user.departmentId) : null;
+    if (did && byId.has(did)) {
+      byId.get(did).directMembers.push(item);
+    } else {
+      unassigned.push(item);
+    }
+  }
+
+  const roots = [];
+  for (const node of byId.values()) {
+    if (node.parentId && byId.has(node.parentId)) {
+      byId.get(node.parentId).children.push(node);
+    } else {
+      roots.push(node);
+    }
+  }
+
+  const sortNodes = (nodes) => {
+    nodes.sort((a, b) => (a.sortOrder - b.sortOrder) || (a.id - b.id));
+    for (const n of nodes) sortNodes(n.children);
+  };
+  sortNodes(roots);
+
+  const computeSubtree = (node, depth = 0, path = []) => {
+    node.depth = depth;
+    node.path = [...path, node.name];
+    const collected = [...node.directMembers];
+    for (const child of node.children) {
+      computeSubtree(child, depth + 1, node.path);
+      collected.push(...child.allMembers);
+    }
+    node.allMembers = collected;
+    node.stats = summarizeMembers(collected);
+  };
+  for (const r of roots) computeSubtree(r, 0, []);
+
+  // For non-super-admins (e.g. a department VP), prune branches with zero visible members
+  // and lift the highest non-empty nodes to roots so the tree focuses cleanly on their org.
+  const pruneEmpty = (nodes) => {
+    const kept = [];
+    for (const n of nodes) {
+      const prunedChildren = pruneEmpty(n.children);
+      if (n.directMembers.length > 0 || prunedChildren.length > 0) {
+        kept.push({ ...n, children: prunedChildren });
+      }
+    }
+    return kept;
+  };
+
+  return { roots, byId, unassigned, pruneEmpty };
+}
+
+function collectDepartmentSections(node, depth = 0, out = []) {
+  out.push({
+    key: `dept:${node.id}`,
+    deptId: node.id,
+    title: node.name,
+    path: node.path,
+    description: node.description,
+    depth,
+    members: node.directMembers,
+    subtreeStats: node.stats,
+    directStats: summarizeMembers(node.directMembers),
+    hasChildren: node.children.length > 0
+  });
+  for (const child of node.children) {
+    collectDepartmentSections(child, depth + 1, out);
+  }
+  return out;
+}
+
+function roleTagForMember(user) {
+  if (user.isSuperAdmin) return { label: "公司最高权限", cls: "badge-active" };
+  if (user.deptRole === "manager" && user.departmentId) return { label: "主管", cls: "badge-manager" };
+  return null;
+}
+
+function MemberRow({ item, currentUserId, showDept, onSelectWorkspace }) {
+  const isSelf = item.user.id === currentUserId;
+  const weekPct = item.weekPlanTotal ? Math.round((item.weekPlanDone / item.weekPlanTotal) * 100) : 0;
+  const roleTag = roleTagForMember(item.user);
+  const hasRisk = (item.blockedCount || 0) > 0 || (item.overdueCount || 0) > 0;
+
+  return (
+    <div
+      className={`org-member-row ${hasRisk ? "has-risk" : ""}`}
+      role="button"
+      tabIndex={0}
+      onClick={() => onSelectWorkspace(item.user)}
+      onKeyDown={(e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onSelectWorkspace(item.user);
+        }
+      }}
+    >
+      <div className="org-member-identity">
+        <Avatar name={item.user.displayName || item.user.username} seed={item.user.username} size={34} />
+        <div className="org-member-name-wrap">
+          <div className="org-member-name-line">
+            <span className="org-member-name">{item.user.displayName || item.user.username}</span>
+            {roleTag ? <span className={`badge ${roleTag.cls}`}>{roleTag.label}</span> : null}
+            {isSelf ? <span className="badge badge-active">本人</span> : null}
+            {showDept && item.user.departmentName ? <span className="badge badge-neutral">{item.user.departmentName}</span> : null}
+          </div>
+          <div className="org-member-sub">
+            @{item.user.username}
+            {item.updatedAt ? ` · 更新于 ${new Date(item.updatedAt).toLocaleDateString("zh-CN")}` : " · 尚未同步"}
+          </div>
+        </div>
+      </div>
+
+      <div className="org-member-tasks">
+        {!item.topTasks?.length ? (
+          <span className="org-member-empty">当前无进行中任务</span>
+        ) : (
+          <>
+            {item.topTasks.slice(0, 2).map((task) => (
+              <div key={task.id} className="org-member-task-chip" title={task.name}>
+                <PriorityBadge priority={task.priority} />
+                {task.blocked ? <span className="badge badge-blocked" style={{ padding: "0 4px", fontSize: 10 }}>阻塞</span> : null}
+                <span className="org-member-task-title">{task.name}</span>
+              </div>
+            ))}
+            {item.activeTaskCount > 2 ? (
+              <span className="org-member-more tabular">+{item.activeTaskCount - 2} 项</span>
+            ) : null}
+          </>
+        )}
+      </div>
+
+      <div className="org-member-stats tabular">
+        <div className="org-stat-cell" title="今日计划完成 / 总数">
+          <span className="org-stat-val">{item.todayPlanDone}/{item.todayPlanTotal}</span>
+          <span className="org-stat-lbl">今日</span>
+        </div>
+        <div className="org-stat-cell" title="活跃任务数（高优先级数）">
+          <span className="org-stat-val">
+            {item.activeTaskCount}
+            {item.highPriorityCount > 0 ? <small className="org-stat-high"> · 高{item.highPriorityCount}</small> : null}
+          </span>
+          <span className="org-stat-lbl">活跃任务</span>
+        </div>
+        <div className="org-stat-progress" title="本周计划完成率">
+          <div className="org-stat-progress-top">
+            <span>本周</span>
+            <span>{item.weekPlanTotal ? `${weekPct}%` : "—"}</span>
+          </div>
+          <div className="progress-bar" style={{ height: 5 }}>
+            <div className={`progress-bar-fill ${weekPct === 100 && item.weekPlanTotal > 0 ? "done" : ""}`} style={{ width: `${weekPct}%` }} />
+          </div>
+        </div>
+        <div className="org-stat-risk">
+          {item.blockedCount > 0 ? <span className="badge badge-blocked tabular">阻塞 {item.blockedCount}</span> : null}
+          {item.overdueCount > 0 ? <span className="badge badge-high tabular">逾期 {item.overdueCount}</span> : null}
+          {!hasRisk ? (
+            <span className="org-stat-ok">{item.activeTaskCount > 0 ? "正常" : "空闲"}</span>
+          ) : null}
+        </div>
+      </div>
+
+      <div className="org-member-action">
+        <span className="btn btn-secondary btn-sm">
+          工作台 <Icon.ArrowRight size={12} />
+        </span>
+      </div>
+    </div>
+  );
+}
+
 export function TeamView({
   todayKey,
   weekStart,
@@ -17,19 +271,36 @@ export function TeamView({
 }) {
   const [members, setMembers] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [viewMode, setViewMode] = useState(loadSavedViewMode); // tree | list | cards
+  const [selectedNode, setSelectedNode] = useState("all"); // all | dept:<id> | unassigned
+  const [expandedIds, setExpandedIds] = useState(() => new Set());
+  const [collapsedSections, setCollapsedSections] = useState(() => new Set());
   const [query, setQuery] = useState("");
-  const [departmentId, setDepartmentId] = useState("");
+  const [activityFilter, setActivityFilter] = useState("all"); // all | active | risk
   const [sortBy, setSortBy] = useState("load"); // load | blocked | overdue | name
+
+  const changeViewMode = useCallback((mode) => {
+    setViewMode(mode);
+    try {
+      window.localStorage.setItem(TEAM_VIEW_MODE_KEY, mode);
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  // Expand all parent departments by default when departments load
+  useEffect(() => {
+    if (!departments.length) return;
+    setExpandedIds((prev) => {
+      if (prev.size > 0) return prev;
+      return new Set(departments.map((d) => Number(d.id)));
+    });
+  }, [departments]);
 
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
-      const list = await getTeamOverview({
-        today: todayKey,
-        weekStart,
-        weekEnd,
-        departmentId: departmentId ? Number(departmentId) : undefined
-      });
+      const list = await getTeamOverview({ today: todayKey, weekStart, weekEnd });
       setMembers(list);
     } catch (error) {
       console.error(error);
@@ -37,60 +308,223 @@ export function TeamView({
     } finally {
       setLoading(false);
     }
-  }, [todayKey, weekStart, weekEnd, departmentId, onToast]);
+  }, [todayKey, weekStart, weekEnd, onToast]);
 
   useEffect(() => {
     refresh();
   }, [refresh]);
 
-  const kpis = useMemo(() => {
-    let activeTasks = 0;
-    let todayTotal = 0;
-    let todayDone = 0;
-    let overdue = 0;
-    let blocked = 0;
-    for (const m of members) {
-      activeTasks += m.activeTaskCount;
-      todayTotal += m.todayPlanTotal;
-      todayDone += m.todayPlanDone;
-      overdue += m.overdueCount;
-      blocked += m.blockedCount || 0;
-    }
-    return {
-      memberCount: members.length,
-      activeTasks,
-      todayRate: todayTotal > 0 ? Math.round((todayDone / todayTotal) * 100) : null,
-      todaySummary: `${todayDone}/${todayTotal}`,
-      overdue,
-      blocked
-    };
-  }, [members]);
+  // Base search + activity filter applied before building tree rollups for display,
+  // while keeping full counts on the tree so managers always see the real org structure.
+  const fullOrg = useMemo(() => {
+    const forest = buildOrgForest(departments, members);
+    const visibleRoots = isSuperAdmin ? forest.roots : forest.pruneEmpty(forest.roots);
+    return { ...forest, visibleRoots };
+  }, [departments, members, isSuperAdmin]);
 
-  const filtered = useMemo(() => {
+  const matchesFilters = useCallback((item) => {
+    if (activityFilter === "active" && !item.activeTaskCount && !item.todayPlanTotal) return false;
+    if (activityFilter === "risk" && !(item.blockedCount > 0 || item.overdueCount > 0)) return false;
     const q = query.trim().toLowerCase();
-    const list = members.filter((m) => {
-      if (!q) return true;
-      return (
-        String(m.user.displayName || "").toLowerCase().includes(q) ||
-        String(m.user.username || "").toLowerCase().includes(q) ||
-        String(m.user.departmentName || "").toLowerCase().includes(q) ||
-        m.topTasks.some((t) => String(t.name || "").toLowerCase().includes(q))
-      );
+    if (!q) return true;
+    return (
+      String(item.user.displayName || "").toLowerCase().includes(q) ||
+      String(item.user.username || "").toLowerCase().includes(q) ||
+      String(item.user.departmentName || "").toLowerCase().includes(q) ||
+      (item.topTasks || []).some((t) => String(t.name || "").toLowerCase().includes(q))
+    );
+  }, [activityFilter, query]);
+
+  const selectedDeptId = selectedNode.startsWith("dept:") ? Number(selectedNode.slice(5)) : null;
+
+  // Members within the currently selected org branch (before search/activity filter -> for branch KPIs)
+  const scopedMembers = useMemo(() => {
+    if (selectedNode === "unassigned") return fullOrg.unassigned;
+    if (selectedDeptId && fullOrg.byId.has(selectedDeptId)) {
+      return fullOrg.byId.get(selectedDeptId).allMembers;
+    }
+    return members;
+  }, [selectedNode, selectedDeptId, fullOrg, members]);
+
+  const kpis = useMemo(() => summarizeMembers(scopedMembers), [scopedMembers]);
+
+  // Filtered + sorted flat member list (used in list & cards modes)
+  const filteredFlat = useMemo(() => {
+    return scopedMembers
+      .filter(matchesFilters)
+      .sort((a, b) => compareMembers(a, b, sortBy));
+  }, [scopedMembers, matchesFilters, sortBy]);
+
+  // Grouped hierarchical sections for "架构树" right-hand pane
+  const treeSections = useMemo(() => {
+    const rawSections = [];
+    if (selectedNode === "unassigned") {
+      rawSections.push({
+        key: "unassigned",
+        deptId: null,
+        title: "公司管理层 / 未分配部门",
+        path: ["公司管理层 / 未分配部门"],
+        description: "公司级负责人与独立直属成员",
+        depth: 0,
+        members: fullOrg.unassigned,
+        hasChildren: false
+      });
+    } else if (selectedDeptId && fullOrg.byId.has(selectedDeptId)) {
+      collectDepartmentSections(fullOrg.byId.get(selectedDeptId), 0, rawSections);
+    } else {
+      if (fullOrg.unassigned.length) {
+        rawSections.push({
+          key: "unassigned",
+          deptId: null,
+          title: "公司管理层 / 直属成员",
+          path: ["公司管理层 / 直属成员"],
+          description: "公司层最高权限与独立直属账号",
+          depth: 0,
+          members: fullOrg.unassigned,
+          hasChildren: false
+        });
+      }
+      for (const root of fullOrg.visibleRoots) {
+        collectDepartmentSections(root, 0, rawSections);
+      }
+    }
+
+    const hasFilter = Boolean(query.trim()) || activityFilter !== "all";
+    return rawSections
+      .map((sec) => {
+        const matched = sec.members
+          .filter(matchesFilters)
+          .sort((a, b) => compareMembers(a, b, sortBy, { managersFirst: true }));
+        return {
+          ...sec,
+          matchedMembers: matched,
+          stats: summarizeMembers(matched)
+        };
+      })
+      .filter((sec) => {
+        if (hasFilter) return sec.matchedMembers.length > 0;
+        // Without filter, skip pure container headings that have 0 direct members only if they have no children
+        return sec.members.length > 0 || sec.hasChildren;
+      });
+  }, [selectedNode, selectedDeptId, fullOrg, query, activityFilter, matchesFilters, sortBy]);
+
+  const totalTreeMatched = useMemo(
+    () => treeSections.reduce((sum, s) => sum + s.matchedMembers.length, 0),
+    [treeSections]
+  );
+
+  // Show the left tree sidebar whenever there is a real department tree (>1 department or children)
+  const hasOrgTree = fullOrg.visibleRoots.length > 1 || fullOrg.visibleRoots.some((r) => r.children.length > 0);
+  const selectedLabel = useMemo(() => {
+    if (selectedNode === "unassigned") return "公司管理层 / 直属成员";
+    if (selectedDeptId && fullOrg.byId.has(selectedDeptId)) {
+      return fullOrg.byId.get(selectedDeptId).path.join(" / ");
+    }
+    return isSuperAdmin ? "全公司架构" : (currentUser?.departmentName || "本部门架构");
+  }, [selectedNode, selectedDeptId, fullOrg, isSuperAdmin, currentUser]);
+
+  const toggleExpand = (deptId) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(deptId)) next.delete(deptId);
+      else next.add(deptId);
+      return next;
     });
-    return [...list].sort((a, b) => {
-      if (sortBy === "blocked") return ((b.blockedCount || 0) - (a.blockedCount || 0)) || (b.overdueCount - a.overdueCount);
-      if (sortBy === "overdue") return (b.overdueCount - a.overdueCount) || (b.highPriorityCount - a.highPriorityCount);
-      if (sortBy === "name") return (a.user.displayName || a.user.username).localeCompare(b.user.displayName || b.user.username, "zh-CN");
-      return (b.todayPlanTotal - a.todayPlanTotal) || (b.activeTaskCount - a.activeTaskCount);
+  };
+
+  const toggleSection = (key) => {
+    setCollapsedSections((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
     });
-  }, [members, query, sortBy]);
+  };
+
+  const renderTreeNodes = (nodes, depth = 0) => nodes.map((node) => {
+    const key = `dept:${node.id}`;
+    const isSelected = selectedNode === key;
+    const hasChildren = node.children.length > 0;
+    const isExpanded = expandedIds.has(node.id);
+    const risk = node.stats.riskCount;
+
+    return (
+      <div key={node.id} className="org-tree-branch">
+        <div
+          className={`org-tree-node ${isSelected ? "active" : ""}`}
+          style={{ paddingLeft: 10 + depth * 16 }}
+          onClick={() => setSelectedNode(key)}
+          role="button"
+          tabIndex={0}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setSelectedNode(key);
+            }
+          }}
+        >
+          {hasChildren ? (
+            <button
+              type="button"
+              className="org-tree-caret"
+              aria-label={isExpanded ? "收起子部门" : "展开子部门"}
+              onClick={(e) => {
+                e.stopPropagation();
+                toggleExpand(node.id);
+              }}
+            >
+              {isExpanded ? <Icon.ChevronDown size={13} /> : <Icon.ChevronRight size={13} />}
+            </button>
+          ) : (
+            <span className="org-tree-caret-spacer" />
+          )}
+
+          <span className="org-tree-name" title={node.name}>{node.name}</span>
+
+          <span className="org-tree-meta tabular">
+            {risk > 0 ? <span className="org-tree-risk-dot" title={`阻塞/逾期 ${risk} 项`}>{risk}</span> : null}
+            {node.stats.activeTasks > 0 ? (
+              <span className="org-tree-task-pill" title={`活跃任务 ${node.stats.activeTasks} 项`}>
+                {node.stats.activeTasks}项
+              </span>
+            ) : null}
+            <span className="org-tree-count">{node.stats.memberCount}</span>
+          </span>
+        </div>
+
+        {hasChildren && isExpanded ? (
+          <div className="org-tree-children">
+            {renderTreeNodes(node.children, depth + 1)}
+          </div>
+        ) : null}
+      </div>
+    );
+  });
+
+  // Flat indented options for the department dropdown (used in list/cards mode)
+  const deptSelectOptions = useMemo(() => {
+    const opts = [{ value: "all", label: isSuperAdmin ? "全公司部门" : `${currentUser?.departmentName || "全部可见"}（含子部门）` }];
+    const walk = (nodes, depth = 0) => {
+      for (const n of nodes) {
+        const prefix = depth > 0 ? `${"　".repeat(depth)}└ ` : "";
+        opts.push({ value: `dept:${n.id}`, label: `${prefix}${n.name} (${n.stats.memberCount}人)` });
+        walk(n.children, depth + 1);
+      }
+    };
+    walk(fullOrg.visibleRoots, 0);
+    if (fullOrg.unassigned.length) {
+      opts.push({ value: "unassigned", label: `公司管理层 / 直属 (${fullOrg.unassigned.length}人)` });
+    }
+    return opts;
+  }, [fullOrg, isSuperAdmin, currentUser]);
 
   return (
     <div className="stage-scroll">
       <div className="stage-container">
+        {/* KPI Strip (dynamically reflects selected org branch) */}
         <div className="kpi-grid">
           <div className="card kpi-card">
-            <span className="kpi-label"><Icon.Users size={14} /> {isSuperAdmin ? "可见成员" : `${currentUser?.departmentName || "本部门"}成员`}</span>
+            <span className="kpi-label"><Icon.Users size={14} /> {selectedNode === "all" ? (isSuperAdmin ? "可见成员" : `${currentUser?.departmentName || "本部门"}成员`) : "当前部门成员"}</span>
             <span className="kpi-value tabular">{kpis.memberCount}</span>
           </div>
           <div className="card kpi-card">
@@ -112,8 +546,39 @@ export function TeamView({
           </div>
         </div>
 
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
-          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        {/* Unified Toolbar: View Switcher + Search + Quick Filter + Sort + Report */}
+        <div className="team-toolbar">
+          <div className="team-toolbar-left">
+            <div className="segmented" role="tablist" aria-label="团队展示视图">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "tree"}
+                className={`segmented-item ${viewMode === "tree" ? "active" : ""}`}
+                onClick={() => changeViewMode("tree")}
+              >
+                <Icon.OrgTree size={13} /> 架构树
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "list"}
+                className={`segmented-item ${viewMode === "list" ? "active" : ""}`}
+                onClick={() => changeViewMode("list")}
+              >
+                <Icon.List size={13} /> 列表视图
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "cards"}
+                className={`segmented-item ${viewMode === "cards" ? "active" : ""}`}
+                onClick={() => changeViewMode("cards")}
+              >
+                <Icon.LayoutGrid size={13} /> 卡片视图
+              </button>
+            </div>
+
             <div className="search-box">
               <Icon.Search size={14} className="search-box-icon" />
               <input
@@ -122,28 +587,48 @@ export function TeamView({
                 placeholder="搜索成员、部门或任务…"
                 aria-label="搜索团队成员"
               />
+              {query ? (
+                <button type="button" className="search-box-clear" aria-label="清空搜索" onClick={() => setQuery("")}>
+                  <Icon.X size={13} />
+                </button>
+              ) : null}
             </div>
-            {isSuperAdmin && departments.length > 0 ? (
+
+            {viewMode !== "tree" && hasOrgTree ? (
               <CustomSelect
                 variant="compact"
-                value={departmentId}
-                onChange={setDepartmentId}
-                options={[
-                  { value: "", label: "全公司部门" },
-                  ...departments.map((d) => ({ value: String(d.id), label: d.name }))
-                ]}
-                ariaLabel="按部门隔离筛选"
+                value={selectedNode}
+                onChange={setSelectedNode}
+                options={deptSelectOptions}
+                ariaLabel="按部门筛选"
               />
-            ) : currentUser?.departmentName ? (
-              <span className="badge badge-active">
-                <Icon.Building size={12} /> 部门隔离视角：{currentUser.departmentName}
-              </span>
             ) : null}
+
+            <div className="team-filter-pills">
+              {[
+                { key: "all", label: "全部" },
+                { key: "active", label: "仅看有任务" },
+                { key: "risk", label: "阻塞/逾期" }
+              ].map((pill) => (
+                <button
+                  key={pill.key}
+                  type="button"
+                  className={`pill-btn ${activityFilter === pill.key ? "active" : ""}`}
+                  onClick={() => setActivityFilter(pill.key)}
+                >
+                  {pill.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button type="button" className="btn btn-primary" onClick={onGoToDepartmentReport}>
-              <Icon.FileText size={14} /> 一键生成汇总周报
+          <div className="team-toolbar-right">
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => onGoToDepartmentReport?.(selectedDeptId)}
+            >
+              <Icon.FileText size={14} /> {selectedDeptId ? "生成本部门周报" : "一键生成汇总周报"}
             </button>
             <CustomSelect
               variant="compact"
@@ -167,17 +652,216 @@ export function TeamView({
           <div className="card" style={{ padding: 40, textAlign: "center", color: "var(--ink-muted)" }}>
             正在汇总团队进度…
           </div>
-        ) : !filtered.length ? (
+        ) : viewMode === "tree" ? (
+          /* ===================== Mode 1: Interactive Org Tree + Grouped List ===================== */
+          <div className={`org-split-layout ${hasOrgTree ? "" : "single-col"}`}>
+            {hasOrgTree ? (
+              <aside className="card org-tree-sidebar" aria-label="公司组织架构树">
+                <div className="org-tree-header">
+                  <div className="org-tree-header-title">
+                    <Icon.Building size={14} />
+                    <span>组织架构</span>
+                  </div>
+                  <div className="org-tree-header-actions">
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setExpandedIds(new Set(departments.map((d) => Number(d.id))))}
+                      title="展开全部部门"
+                    >
+                      展开
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      onClick={() => setExpandedIds(new Set())}
+                      title="仅显示一级部门"
+                    >
+                      收起
+                    </button>
+                  </div>
+                </div>
+
+                <div className="org-tree-body">
+                  {/* Root node: Whole company or manager's full scope */}
+                  <div
+                    className={`org-tree-node org-tree-root ${selectedNode === "all" ? "active" : ""}`}
+                    onClick={() => setSelectedNode("all")}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedNode("all");
+                      }
+                    }}
+                  >
+                    <Icon.OrgTree size={14} style={{ flexShrink: 0, color: "var(--accent)" }} />
+                    <span className="org-tree-name">{isSuperAdmin ? "江苏文创 · 全公司" : `${currentUser?.departmentName || "全部部门"}`}</span>
+                    <span className="org-tree-meta tabular">
+                      <span className="org-tree-count">{members.length}</span>
+                    </span>
+                  </div>
+
+                  {renderTreeNodes(fullOrg.visibleRoots, 0)}
+
+                  {fullOrg.unassigned.length > 0 ? (
+                    <div
+                      className={`org-tree-node ${selectedNode === "unassigned" ? "active" : ""}`}
+                      style={{ paddingLeft: 10, marginTop: 4, borderTop: "1px dashed var(--border-subtle)", paddingTop: 8 }}
+                      onClick={() => setSelectedNode("unassigned")}
+                      role="button"
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setSelectedNode("unassigned");
+                        }
+                      }}
+                    >
+                      <span className="org-tree-caret-spacer" />
+                      <span className="org-tree-name">公司管理层 / 直属</span>
+                      <span className="org-tree-meta tabular">
+                        <span className="org-tree-count">{fullOrg.unassigned.length}</span>
+                      </span>
+                    </div>
+                  ) : null}
+                </div>
+              </aside>
+            ) : null}
+
+            <div className="org-main-pane">
+              <div className="org-pane-banner">
+                <div className="org-pane-breadcrumb">
+                  <Icon.Building size={14} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                  <strong>{selectedLabel}</strong>
+                  <span className="badge badge-neutral tabular">{totalTreeMatched} 人</span>
+                  {selectedNode !== "all" ? (
+                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setSelectedNode("all")}>
+                      返回全公司
+                    </button>
+                  ) : null}
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setCollapsedSections(new Set())}
+                  >
+                    全部展开
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    onClick={() => setCollapsedSections(new Set(treeSections.map((s) => s.key)))}
+                  >
+                    全部折叠
+                  </button>
+                </div>
+              </div>
+
+              {!totalTreeMatched ? (
+                <EmptyState
+                  icon={<Icon.Users size={22} />}
+                  title="当前筛选下没有匹配的成员"
+                  description={activityFilter !== "all" || query ? "试试切换回「全部」筛选或清空搜索关键词。" : "该部门下暂未分配成员。"}
+                />
+              ) : (
+                <div className="org-section-list">
+                  {treeSections.map((section) => {
+                    if (!section.matchedMembers.length) return null;
+                    const collapsed = collapsedSections.has(section.key);
+                    const secStats = section.stats;
+                    return (
+                      <section
+                        key={section.key}
+                        className={`card org-dept-section depth-${Math.min(section.depth, 2)}`}
+                      >
+                        <button
+                          type="button"
+                          className="org-dept-section-head"
+                          onClick={() => toggleSection(section.key)}
+                        >
+                          <div className="org-dept-section-left">
+                            {collapsed ? <Icon.ChevronRight size={15} /> : <Icon.ChevronDown size={15} />}
+                            {section.depth > 0 && section.path?.length > 1 ? (
+                              <span className="org-dept-path-parent">{section.path.slice(0, -1).join(" / ")} /</span>
+                            ) : null}
+                            <span className="org-dept-section-title">{section.title}</span>
+                            <span className="badge badge-neutral tabular">{section.matchedMembers.length} 人</span>
+                            {secStats.activeTasks > 0 ? (
+                              <span className="badge badge-active tabular">活跃 {secStats.activeTasks}</span>
+                            ) : null}
+                            {secStats.blocked > 0 ? (
+                              <span className="badge badge-blocked tabular">阻塞 {secStats.blocked}</span>
+                            ) : null}
+                            {secStats.overdue > 0 ? (
+                              <span className="badge badge-high tabular">逾期 {secStats.overdue}</span>
+                            ) : null}
+                          </div>
+                          <div className="org-dept-section-right tabular">
+                            {secStats.todayTotal > 0 ? (
+                              <span>今日 {secStats.todayDone}/{secStats.todayTotal}</span>
+                            ) : (
+                              <span style={{ color: "var(--ink-faint)" }}>今日无排期</span>
+                            )}
+                          </div>
+                        </button>
+
+                        {!collapsed ? (
+                          <div className="org-member-list">
+                            {section.matchedMembers.map((item) => (
+                              <MemberRow
+                                key={item.user.id}
+                                item={item}
+                                currentUserId={currentUser?.id}
+                                showDept={false}
+                                onSelectWorkspace={onSelectWorkspace}
+                              />
+                            ))}
+                          </div>
+                        ) : null}
+                      </section>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        ) : !filteredFlat.length ? (
           <EmptyState
             icon={<Icon.Users size={22} />}
             title="没有匹配的团队成员"
-            description="试试清空搜索词，或在设置中心配置部门与成员账号。"
+            description="试试清空搜索词、切换筛选条件或选择其他部门。"
           />
+        ) : viewMode === "list" ? (
+          /* ===================== Mode 2: Compact Global Table / List View ===================== */
+          <div className="card org-flat-list-card">
+            <div className="org-flat-list-head">
+              <span>成员与部门 ({filteredFlat.length})</span>
+              <span>当前重点任务</span>
+              <span>今日 / 活跃 / 本周进度 / 状态</span>
+              <span style={{ textAlign: "right" }}>操作</span>
+            </div>
+            <div className="org-member-list">
+              {filteredFlat.map((item) => (
+                <MemberRow
+                  key={item.user.id}
+                  item={item}
+                  currentUserId={currentUser?.id}
+                  showDept
+                  onSelectWorkspace={onSelectWorkspace}
+                />
+              ))}
+            </div>
+          </div>
         ) : (
+          /* ===================== Mode 3: Rich Card Grid View ===================== */
           <div className="member-grid">
-            {filtered.map((item) => {
+            {filteredFlat.map((item) => {
               const weekPct = item.weekPlanTotal ? Math.round((item.weekPlanDone / item.weekPlanTotal) * 100) : 0;
               const isSelf = item.user.id === currentUser?.id;
+              const roleTag = roleTagForMember(item.user);
               return (
                 <div key={item.user.id} className="card member-card">
                   <div className="member-head">
@@ -187,6 +871,7 @@ export function TeamView({
                         <span style={{ fontWeight: 700, fontSize: 14.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {item.user.displayName || item.user.username}
                         </span>
+                        {roleTag ? <span className={`badge ${roleTag.cls}`}>{roleTag.label}</span> : null}
                         {isSelf ? <span className="badge badge-active">本人</span> : null}
                         {item.user.departmentName ? <span className="badge badge-neutral">{item.user.departmentName}</span> : null}
                         {item.blockedCount > 0 ? <span className="badge badge-blocked tabular">阻塞 {item.blockedCount}</span> : null}
