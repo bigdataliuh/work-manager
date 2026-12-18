@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { buildWorkReport, dateKey, getMonday, shiftDayKey } from "../data.js";
 import { aiPolishReport, getTeamReport, listDingTalkWebhooks, pushReportToDingTalk } from "../sync.js";
+import { CustomDatePicker, CustomSelect, Switch } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 
 export function ReportView({
@@ -209,19 +210,29 @@ export function ReportView({
               {scope === "department" && isSuperAdmin && departments.length > 0 ? (
                 <div className="field">
                   <label className="field-label" htmlFor="report-dept">选择部门</label>
-                  <select id="report-dept" className="field-select" value={departmentId} onChange={(e) => setDepartmentId(e.target.value)}>
-                    <option value="">全公司汇总</option>
-                    {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
-                  </select>
+                  <CustomSelect
+                    id="report-dept"
+                    value={departmentId}
+                    onChange={setDepartmentId}
+                    options={[
+                      { value: "", label: "全公司汇总" },
+                      ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                    ]}
+                    ariaLabel="选择部门"
+                  />
                 </div>
               ) : null}
 
               {scope === "project" ? (
                 <div className="field">
                   <label className="field-label" htmlFor="report-proj">选择项目组</label>
-                  <select id="report-proj" className="field-select" value={effectiveProjectId} onChange={(e) => setProjectId(e.target.value)}>
-                    {projects.map((p) => <option key={p.id} value={String(p.id)}>{p.name}</option>)}
-                  </select>
+                  <CustomSelect
+                    id="report-proj"
+                    value={effectiveProjectId}
+                    onChange={setProjectId}
+                    options={projects.map((p) => ({ value: String(p.id), label: p.name, color: p.color }))}
+                    ariaLabel="选择项目组"
+                  />
                 </div>
               ) : null}
 
@@ -251,7 +262,13 @@ export function ReportView({
                 <div className="field">
                   <label className="field-label" htmlFor="report-date">统计日期</label>
                   <div style={{ display: "flex", gap: 6 }}>
-                    <input id="report-date" type="date" className="field-input" value={dayKey} onChange={(event) => setDayKey(event.target.value)} />
+                    <CustomDatePicker
+                      id="report-date"
+                      style={{ flex: 1 }}
+                      value={dayKey}
+                      onChange={setDayKey}
+                      ariaLabel="统计日期"
+                    />
                     <button type="button" className="btn btn-secondary" onClick={() => setDayKey(todayKey)}>今日</button>
                   </div>
                 </div>
@@ -287,14 +304,14 @@ export function ReportView({
                 </div>
               </div>
 
-              <label className="toggle-row">
+              <div className="toggle-row" onClick={() => setIncludeUpcoming((v) => !v)}>
                 <span>包含{mode === "weekly" ? "下周计划" : "明日计划"}</span>
-                <input type="checkbox" checked={includeUpcoming} onChange={(e) => setIncludeUpcoming(e.target.checked)} />
-              </label>
-              <label className="toggle-row">
+                <Switch checked={includeUpcoming} onChange={setIncludeUpcoming} ariaLabel="包含下阶段计划" />
+              </div>
+              <div className="toggle-row" onClick={() => setIncludeRisks((v) => !v)}>
                 <span>包含阻塞与临期预警</span>
-                <input type="checkbox" checked={includeRisks} onChange={(e) => setIncludeRisks(e.target.checked)} />
-              </label>
+                <Switch checked={includeRisks} onChange={setIncludeRisks} ariaLabel="包含阻塞与临期预警" />
+              </div>
 
               <div style={{ marginTop: 14, display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
                 <div className="stat-pill">
@@ -351,15 +368,15 @@ export function ReportView({
                     </button>
                   ) : null}
                   {webhooks.length > 0 ? (
-                    <div style={{ display: "flex", gap: 4, alignItems: "center" }}>
-                      <select
-                        className="workspace-switcher"
-                        aria-label="选择钉钉群机器人"
+                    <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                      <CustomSelect
+                        variant="compact"
+                        style={{ maxWidth: 188 }}
                         value={selectedWebhookId}
-                        onChange={(e) => setSelectedWebhookId(e.target.value)}
-                      >
-                        {webhooks.map((w) => <option key={w.id} value={String(w.id)}>{w.name}</option>)}
-                      </select>
+                        onChange={setSelectedWebhookId}
+                        options={webhooks.map((w) => ({ value: String(w.id), label: w.name }))}
+                        ariaLabel="选择钉钉群机器人"
+                      />
                       <button type="button" className="btn btn-secondary btn-sm" disabled={pushBusy || !draft.trim()} onClick={handlePushDingTalk}>
                         <Icon.Send size={13} /> {pushBusy ? "推送中…" : "推钉钉群"}
                       </button>

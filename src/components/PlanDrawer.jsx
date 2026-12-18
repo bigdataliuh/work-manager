@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from "react";
 import { createEmptyPlanItem, genId, isValidDayKey, normalizePlanItems, shiftDayKey } from "../data.js";
+import { CustomDatePicker } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { Drawer, MentionPicker } from "./UI.jsx";
@@ -222,12 +223,13 @@ export function PlanDrawer({
 
           {rescheduleIndex === index ? (
             <div className="date-popover">
-              <input
-                type="date"
-                className="field-input"
-                style={{ height: 30, padding: "0 8px", flex: 1 }}
+              <CustomDatePicker
+                variant="sm"
+                style={{ flex: 1 }}
                 value={rescheduleDate}
-                onChange={(event) => setRescheduleDate(event.target.value)}
+                onChange={setRescheduleDate}
+                placeholder="选择改期日期"
+                ariaLabel="改期目标日期"
               />
               <button
                 type="button"

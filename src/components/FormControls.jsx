@@ -1,0 +1,604 @@
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { dateKey, dayLabel, shiftDayKey } from "../data.js";
+import { Icon } from "./Icons.jsx";
+
+// Shared fixed-position portal popover with smart viewport collision & upward flip.
+function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 140, matchTriggerWidth = true, maxHeight = 280 } = {}) {
+  const [style, setStyle] = useState({ position: "fixed", top: -9999, left: -9999, visibility: "hidden" });
+
+  const reposition = useCallback(() => {
+    const trigger = triggerRef.current;
+    if (!trigger) return;
+    const rect = trigger.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const popHeight = Math.min(popoverRef.current?.offsetHeight || maxHeight, maxHeight);
+    const width = matchTriggerWidth ? Math.max(rect.width, minWidth) : minWidth;
+
+    const spaceBelow = vh - rect.bottom - 10;
+    const spaceAbove = rect.top - 10;
+    const openUp = spaceBelow < Math.min(popHeight, 220) && spaceAbove > spaceBelow;
+
+    let top = openUp ? Math.max(8, rect.top - popHeight - 6) : rect.bottom + 6;
+    if (!openUp && top + popHeight > vh - 8) {
+      top = Math.max(8, vh - popHeight - 8);
+    }
+
+    let left = rect.left;
+    if (left + width > vw - 8) {
+      left = Math.max(8, rect.right - width);
+    }
+
+    setStyle({
+      position: "fixed",
+      top,
+      left,
+      minWidth: matchTriggerWidth ? rect.width : minWidth,
+      width: matchTriggerWidth ? undefined : width,
+      maxWidth: Math.min(360, vw - 16),
+      zIndex: 1100,
+      visibility: "visible"
+    });
+  }, [triggerRef, popoverRef, minWidth, matchTriggerWidth, maxHeight]);
+
+  useLayoutEffect(() => {
+    if (!open) return undefined;
+    reposition();
+    const raf = window.requestAnimationFrame(reposition);
+    return () => window.cancelAnimationFrame(raf);
+  }, [open, reposition]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onResizeOrScroll = () => reposition();
+    window.addEventListener("resize", onResizeOrScroll);
+    window.addEventListener("scroll", onResizeOrScroll, true);
+    return () => {
+      window.removeEventListener("resize", onResizeOrScroll);
+      window.removeEventListener("scroll", onResizeOrScroll, true);
+    };
+  }, [open, reposition]);
+
+  return style;
+}
+
+function useDismissOnOutsideAndEsc(open, refs, onClose) {
+  useEffect(() => {
+    if (!open) return undefined;
+    function onPointerDown(event) {
+      if (refs.some((ref) => ref.current && ref.current.contains(event.target))) return;
+      onClose();
+    }
+    function onKeyDown(event) {
+      if (event.key === "Escape") {
+        event.stopPropagation();
+        onClose();
+      }
+    }
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, refs, onClose]);
+}
+
+/**
+ * Custom Linear/Feishu-style Select dropdown replacing native OS <select>.
+ * options: Array<{ value: string|number, label: string, sub?: string, color?: string, disabled?: boolean }>
+ */
+export function CustomSelect({
+  id,
+  value,
+  onChange,
+  options = [],
+  placeholder = "请选择…",
+  variant = "field", // "field" | "compact" | "sm"
+  disabled = false,
+  searchable,
+  className = "",
+  style,
+  ariaLabel
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState("");
+  const [activeIdx, setActiveIdx] = useState(-1);
+  const triggerRef = useRef(null);
+  const popoverRef = useRef(null);
+  const searchRef = useRef(null);
+
+  const normalizedOptions = useMemo(
+    () =>
+      options.map((opt) =>
+        typeof opt === "string" || typeof opt === "number"
+          ? { value: String(opt), label: String(opt) }
+          : { ...opt, value: opt.value === null || opt.value === undefined ? "" : String(opt.value) }
+      ),
+    [options]
+  );
+
+  const currentValue = value === null || value === undefined ? "" : String(value);
+  const selectedOption = normalizedOptions.find((opt) => opt.value === currentValue) || null;
+  const showSearch = searchable ?? normalizedOptions.length >= 9;
+
+  const filtered = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return normalizedOptions;
+    return normalizedOptions.filter(
+      (opt) => opt.label.toLowerCase().includes(q) || String(opt.sub || "").toLowerCase().includes(q)
+    );
+  }, [normalizedOptions, query]);
+
+  const close = useCallback(() => {
+    setOpen(false);
+    setQuery("");
+  }, []);
+
+  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+    minWidth: variant === "sm" ? 116 : 156,
+    matchTriggerWidth: true,
+    maxHeight: 290
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    const idx = filtered.findIndex((opt) => opt.value === currentValue);
+    setActiveIdx(idx >= 0 ? idx : 0);
+    if (showSearch) {
+      window.setTimeout(() => searchRef.current?.focus(), 10);
+    }
+  }, [open, showSearch, filtered, currentValue]);
+
+  function selectOption(opt) {
+    if (!opt || opt.disabled) return;
+    onChange?.(opt.value);
+    close();
+    window.setTimeout(() => triggerRef.current?.focus(), 0);
+  }
+
+  function handleKeyDown(event) {
+    if (disabled) return;
+    if (!open) {
+      if (["Enter", " ", "ArrowDown", "ArrowUp"].includes(event.key)) {
+        event.preventDefault();
+        setOpen(true);
+      }
+      return;
+    }
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      setActiveIdx((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      setActiveIdx((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      selectOption(filtered[activeIdx] || filtered[0]);
+    }
+  }
+
+  const triggerCls = `cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim();
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        id={id}
+        type="button"
+        role="combobox"
+        aria-expanded={open}
+        aria-haspopup="listbox"
+        aria-label={ariaLabel}
+        disabled={disabled}
+        className={triggerCls}
+        style={style}
+        onClick={() => !disabled && setOpen((prev) => !prev)}
+        onKeyDown={handleKeyDown}
+      >
+        <span className={`cselect-value ${selectedOption ? "" : "placeholder"}`}>
+          {selectedOption?.color ? <span className="pill-dot" style={{ background: selectedOption.color }} /> : null}
+          <span className="cselect-value-text">{selectedOption ? selectedOption.label : placeholder}</span>
+        </span>
+        <Icon.ChevronDown size={14} className={`cselect-chevron ${open ? "open" : ""}`} />
+      </button>
+
+      {open && typeof document !== "undefined"
+        ? createPortal(
+            <div ref={popoverRef} className="cselect-menu" style={popoverStyle} role="listbox" aria-label={ariaLabel || placeholder} onClick={(e) => e.stopPropagation()}>
+              {showSearch ? (
+                <div className="cselect-search">
+                  <Icon.Search size={13} className="cselect-search-icon" />
+                  <input
+                    ref={searchRef}
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={handleKeyDown}
+                    placeholder="搜索选项…"
+                    aria-label="搜索选项"
+                  />
+                </div>
+              ) : null}
+              <div className="cselect-list">
+                {!filtered.length ? (
+                  <div className="cselect-empty">无匹配选项</div>
+                ) : (
+                  filtered.map((opt, idx) => {
+                    const isSelected = opt.value === currentValue;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        disabled={opt.disabled}
+                        className={`cselect-option ${isSelected ? "selected" : ""} ${idx === activeIdx ? "active" : ""}`}
+                        onMouseEnter={() => setActiveIdx(idx)}
+                        onClick={() => selectOption(opt)}
+                      >
+                        <span className="cselect-option-main">
+                          {opt.color ? <span className="pill-dot" style={{ background: opt.color }} /> : null}
+                          <span className="cselect-option-label">{opt.label}</span>
+                          {opt.sub ? <span className="cselect-option-sub">{opt.sub}</span> : null}
+                        </span>
+                        {isSelected ? <Icon.Check size={14} className="cselect-check" /> : null}
+                      </button>
+                    );
+                  })
+                )}
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
+    </>
+  );
+}
+
+/**
+ * Custom Date Picker replacing native OS <input type="date">.
+ */
+export function CustomDatePicker({
+  id,
+  value = "",
+  onChange,
+  placeholder = "选择日期",
+  variant = "field", // "field" | "sm"
+  disabled = false,
+  clearable = false,
+  className = "",
+  style,
+  ariaLabel
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef(null);
+  const popoverRef = useRef(null);
+
+  const today = useMemo(() => new Date(), []);
+  const todayStr = useMemo(() => dateKey(today), [today]);
+
+  const initialCursor = useMemo(() => {
+    if (value && /^\d{4}-\d{2}-\d{2}$/.test(value)) {
+      const parsed = new Date(`${value}T00:00:00`);
+      if (!Number.isNaN(parsed.getTime())) return { year: parsed.getFullYear(), month: parsed.getMonth() };
+    }
+    return { year: today.getFullYear(), month: today.getMonth() };
+  }, [value, today]);
+
+  const [cursor, setCursor] = useState(initialCursor);
+
+  useEffect(() => {
+    if (open) setCursor(initialCursor);
+  }, [open, initialCursor]);
+
+  const close = useCallback(() => setOpen(false), []);
+  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+    minWidth: 272,
+    matchTriggerWidth: false,
+    maxHeight: 350
+  });
+
+  const gridDays = useMemo(() => {
+    const firstOfMonth = new Date(cursor.year, cursor.month, 1);
+    const startDow = (firstOfMonth.getDay() + 6) % 7; // 0=Mon..6=Sun
+    const gridStart = new Date(cursor.year, cursor.month, 1 - startDow);
+    return Array.from({ length: 42 }, (_, idx) => {
+      const dt = new Date(gridStart);
+      dt.setDate(gridStart.getDate() + idx);
+      return {
+        date: dt,
+        key: dateKey(dt),
+        inMonth: dt.getMonth() === cursor.month
+      };
+    });
+  }, [cursor]);
+
+  const formattedDisplay = useMemo(() => {
+    if (!value || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return "";
+    const dt = new Date(`${value}T00:00:00`);
+    if (Number.isNaN(dt.getTime())) return value;
+    return `${value}（${dayLabel(dt)}）`;
+  }, [value]);
+
+  function stepMonth(delta) {
+    setCursor((prev) => {
+      const dt = new Date(prev.year, prev.month + delta, 1);
+      return { year: dt.getFullYear(), month: dt.getMonth() };
+    });
+  }
+
+  function pickDay(key) {
+    onChange?.(key);
+    close();
+  }
+
+  const nextMonday = useMemo(() => {
+    const dow = today.getDay() === 0 ? 7 : today.getDay();
+    return shiftDayKey(todayStr, 8 - dow);
+  }, [today, todayStr]);
+
+  const thisFriday = useMemo(() => {
+    const dow = today.getDay() === 0 ? 7 : today.getDay();
+    const diff = 5 - dow;
+    return shiftDayKey(todayStr, diff >= 0 ? diff : diff + 7);
+  }, [today, todayStr]);
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        id={id}
+        type="button"
+        disabled={disabled}
+        aria-label={ariaLabel || placeholder}
+        aria-expanded={open}
+        className={`cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
+        style={style}
+        onClick={() => !disabled && setOpen((prev) => !prev)}
+      >
+        <span className={`cselect-value tabular ${formattedDisplay ? "" : "placeholder"}`}>
+          <Icon.Calendar size={14} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+          <span className="cselect-value-text">{formattedDisplay || placeholder}</span>
+        </span>
+        {clearable && value ? (
+          <span
+            role="button"
+            tabIndex={-1}
+            className="cdate-clear"
+            aria-label="清除日期"
+            onClick={(e) => {
+              e.stopPropagation();
+              onChange?.("");
+            }}
+          >
+            <Icon.X size={12} />
+          </span>
+        ) : (
+          <Icon.ChevronDown size={14} className={`cselect-chevron ${open ? "open" : ""}`} />
+        )}
+      </button>
+
+      {open && typeof document !== "undefined"
+        ? createPortal(
+            <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择日期" onClick={(e) => e.stopPropagation()}>
+              <div className="cdate-presets">
+                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(todayStr)}>今天</button>
+                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(shiftDayKey(todayStr, 1))}>明天</button>
+                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(thisFriday)}>本周五</button>
+                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(nextMonday)}>下周一</button>
+              </div>
+              <div className="cdate-head">
+                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" onClick={() => stepMonth(-1)}>
+                  <Icon.ChevronLeft size={15} />
+                </button>
+                <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
+                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" onClick={() => stepMonth(1)}>
+                  <Icon.ChevronRight size={15} />
+                </button>
+              </div>
+              <div className="cdate-weekdays">
+                {["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}
+              </div>
+              <div className="cdate-grid">
+                {gridDays.map(({ date, key, inMonth }) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className={`cdate-day tabular ${inMonth ? "" : "outside"} ${key === todayStr ? "today" : ""} ${key === value ? "selected" : ""}`}
+                    onClick={() => pickDay(key)}
+                  >
+                    {date.getDate()}
+                  </button>
+                ))}
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
+    </>
+  );
+}
+
+/**
+ * Custom Time Picker replacing native OS <input type="time">.
+ */
+const HOURS = Array.from({ length: 24 }, (_, i) => String(i).padStart(2, "0"));
+const MINUTES = Array.from({ length: 12 }, (_, i) => String(i * 5).padStart(2, "0"));
+const TIME_PRESETS = ["08:30", "09:00", "09:30", "16:30", "17:30", "18:00"];
+
+export function CustomTimePicker({
+  id,
+  value = "09:00",
+  onChange,
+  variant = "sm",
+  disabled = false,
+  className = "",
+  style,
+  ariaLabel
+}) {
+  const [open, setOpen] = useState(false);
+  const triggerRef = useRef(null);
+  const popoverRef = useRef(null);
+
+  const [curHour, curMin] = useMemo(() => {
+    const match = String(value || "09:00").match(/^(\d{2}):(\d{2})$/);
+    return match ? [match[1], match[2]] : ["09", "00"];
+  }, [value]);
+
+  const close = useCallback(() => setOpen(false), []);
+  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+    minWidth: 210,
+    matchTriggerWidth: false,
+    maxHeight: 280
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    window.setTimeout(() => {
+      popoverRef.current?.querySelectorAll(".ctime-cell.selected").forEach((el) => {
+        el.scrollIntoView({ block: "center" });
+      });
+    }, 0);
+  }, [open]);
+
+  function setHour(h) {
+    onChange?.(`${h}:${curMin}`);
+  }
+
+  function setMinute(m) {
+    onChange?.(`${curHour}:${m}`);
+    close();
+  }
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        id={id}
+        type="button"
+        disabled={disabled}
+        aria-label={ariaLabel || "选择时间"}
+        aria-expanded={open}
+        className={`cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
+        style={style}
+        onClick={() => !disabled && setOpen((prev) => !prev)}
+      >
+        <span className="cselect-value tabular">
+          <Icon.Clock size={13} style={{ color: "var(--ink-muted)", flexShrink: 0 }} />
+          <span className="cselect-value-text">{curHour}:{curMin}</span>
+        </span>
+        <Icon.ChevronDown size={13} className={`cselect-chevron ${open ? "open" : ""}`} />
+      </button>
+
+      {open && typeof document !== "undefined"
+        ? createPortal(
+            <div ref={popoverRef} className="ctime-popover" style={popoverStyle} role="dialog" aria-label="选择时间" onClick={(e) => e.stopPropagation()}>
+              <div className="cdate-presets" style={{ marginBottom: 8 }}>
+                {TIME_PRESETS.map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    className={`cdate-preset-btn tabular ${value === preset ? "active" : ""}`}
+                    onClick={() => {
+                      onChange?.(preset);
+                      close();
+                    }}
+                  >
+                    {preset}
+                  </button>
+                ))}
+              </div>
+              <div className="ctime-cols">
+                <div className="ctime-col">
+                  <div className="ctime-col-head">时</div>
+                  <div className="ctime-col-list">
+                    {HOURS.map((h) => (
+                      <button
+                        key={h}
+                        type="button"
+                        className={`ctime-cell tabular ${h === curHour ? "selected" : ""}`}
+                        onClick={() => setHour(h)}
+                      >
+                        {h}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <div className="ctime-col">
+                  <div className="ctime-col-head">分</div>
+                  <div className="ctime-col-list">
+                    {MINUTES.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`ctime-cell tabular ${m === curMin ? "selected" : ""}`}
+                        onClick={() => setMinute(m)}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>,
+            document.body
+          )
+        : null}
+    </>
+  );
+}
+
+/**
+ * Custom Smooth Toggle Switch replacing native checkboxes on settings/flags.
+ */
+export function Switch({ checked = false, onChange, disabled = false, ariaLabel }) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={Boolean(checked)}
+      aria-label={ariaLabel}
+      disabled={disabled}
+      className={`cswitch ${checked ? "checked" : ""}`}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!disabled) onChange?.(!checked);
+      }}
+    >
+      <span className="cswitch-thumb" />
+    </button>
+  );
+}
+
+/**
+ * Custom Rounded Checkbox replacing native OS checkboxes in selectable cards/lists.
+ */
+export function Checkbox({ checked = false, onChange, readOnly = false, ariaLabel }) {
+  return (
+    <span
+      role="checkbox"
+      aria-checked={Boolean(checked)}
+      aria-label={ariaLabel}
+      tabIndex={readOnly ? -1 : 0}
+      className={`ccheckbox ${checked ? "checked" : ""}`}
+      onClick={(e) => {
+        if (readOnly) return;
+        e.stopPropagation();
+        onChange?.(!checked);
+      }}
+      onKeyDown={(e) => {
+        if (readOnly) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          onChange?.(!checked);
+        }
+      }}
+    >
+      {checked ? <Icon.Check size={11} strokeWidth={3} /> : null}
+    </span>
+  );
+}

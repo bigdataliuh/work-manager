@@ -3009,3 +3009,446 @@ textarea:focus-visible,
 .mobile-content .stage-scroll {
   padding-bottom: calc(88px + env(safe-area-inset-bottom));
 }
+
+
+/* ==========================================================================
+   Custom Form Controls (Zero Native OS Select / Date / Time / Checkbox)
+   ========================================================================== */
+
+.cselect-trigger {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-primary);
+  font-family: inherit;
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+  text-align: left;
+  min-width: 0;
+  line-height: 1.25;
+}
+
+.cselect-trigger:hover:not(:disabled) {
+  border-color: var(--border-strong);
+  background: var(--surface-hover);
+}
+
+.cselect-trigger:focus-visible,
+.cselect-trigger.open {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.cselect-trigger.disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.cselect-field {
+  width: 100%;
+  height: 36px;
+  padding: 0 10px 0 12px;
+  border-radius: var(--radius-sm);
+  font-size: 13.5px;
+}
+
+.cselect-compact {
+  height: 32px;
+  padding: 0 9px 0 11px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+  max-width: 220px;
+}
+
+.cselect-sm {
+  height: 30px;
+  padding: 0 8px 0 10px;
+  border-radius: var(--radius-sm);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.cselect-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cselect-value.placeholder {
+  color: var(--ink-faint);
+}
+
+.cselect-value-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cselect-chevron {
+  color: var(--ink-muted);
+  flex-shrink: 0;
+  transition: transform 0.15s ease;
+}
+
+.cselect-chevron.open {
+  transform: rotate(180deg);
+  color: var(--accent);
+}
+
+.cselect-menu,
+.cdate-popover,
+.ctime-popover {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-lg);
+  animation: cpopIn 0.12s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@keyframes cpopIn {
+  from { opacity: 0; transform: translateY(-4px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.cselect-menu {
+  padding: 5px;
+  display: flex;
+  flex-direction: column;
+}
+
+.cselect-search {
+  position: relative;
+  padding: 2px 2px 6px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+}
+
+.cselect-search-icon {
+  position: absolute;
+  left: 10px;
+  top: 50%;
+  transform: translateY(-65%);
+  color: var(--ink-muted);
+  pointer-events: none;
+}
+
+.cselect-search input {
+  width: 100%;
+  height: 30px;
+  padding: 0 10px 0 28px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  outline: none;
+}
+
+.cselect-search input:focus {
+  border-color: var(--accent);
+  background: var(--surface);
+}
+
+.cselect-list {
+  max-height: 240px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.cselect-option {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--ink-primary);
+  font-family: inherit;
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+  transition: background 0.1s ease;
+}
+
+.cselect-option:hover,
+.cselect-option.active {
+  background: var(--surface-hover);
+}
+
+.cselect-option.selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.cselect-option:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.cselect-option-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cselect-option-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cselect-option-sub {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+.cselect-check {
+  color: var(--accent);
+  flex-shrink: 0;
+}
+
+.cselect-empty {
+  padding: 16px 10px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--ink-muted);
+}
+
+/* Custom Date Picker */
+.cdate-popover {
+  padding: 10px;
+}
+
+.cdate-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  color: var(--ink-muted);
+}
+
+.cdate-clear:hover {
+  background: var(--surface-subtle);
+  color: var(--ink-primary);
+}
+
+.cdate-presets {
+  display: flex;
+  gap: 4px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.cdate-preset-btn {
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  border-radius: 6px;
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-family: inherit;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.cdate-preset-btn:hover,
+.cdate-preset-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.cdate-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.cdate-month-label {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-primary);
+}
+
+.cdate-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  text-align: center;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  margin-bottom: 4px;
+}
+
+.cdate-grid {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+
+.cdate-day {
+  height: 32px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.1s ease, color 0.1s ease;
+}
+
+.cdate-day:hover {
+  background: var(--surface-hover);
+}
+
+.cdate-day.outside {
+  color: var(--ink-faint);
+}
+
+.cdate-day.today {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 700;
+}
+
+.cdate-day.selected {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}
+
+/* Custom Time Picker */
+.ctime-popover {
+  padding: 10px;
+}
+
+.ctime-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.ctime-col {
+  display: flex;
+  flex-direction: column;
+}
+
+.ctime-col-head {
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--ink-muted);
+  text-align: center;
+  padding-bottom: 4px;
+  border-bottom: 1px solid var(--border-subtle);
+  margin-bottom: 4px;
+}
+
+.ctime-col-list {
+  max-height: 170px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ctime-cell {
+  height: 28px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-primary);
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.ctime-cell:hover {
+  background: var(--surface-hover);
+}
+
+.ctime-cell.selected {
+  background: var(--accent);
+  color: #fff;
+  font-weight: 700;
+}
+
+/* Custom Switch Toggle */
+.cswitch {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  border: none;
+  background: var(--border-strong);
+  padding: 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.16s ease;
+}
+
+.cswitch.checked {
+  background: var(--accent);
+}
+
+.cswitch:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.cswitch-thumb {
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.2);
+  transition: transform 0.16s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.cswitch.checked .cswitch-thumb {
+  transform: translateX(16px);
+}
+
+/* Custom Rounded Checkbox */
+.ccheckbox {
+  width: 17px;
+  height: 17px;
+  border-radius: 5px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.ccheckbox.checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}

@@ -6,6 +6,7 @@ import {
   setProjectMembers,
   updateProject
 } from "../sync.js";
+import { Checkbox, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { Avatar, DeadlineChip, EmptyState, Modal, PriorityBadge, StatusBadge } from "../components/UI.jsx";
 
@@ -341,19 +342,20 @@ export function ProjectsView({
                         ))}
                       </div>
 
-                      <select
-                        className="workspace-switcher"
-                        aria-label="按成员筛选"
+                      <CustomSelect
+                        variant="compact"
                         value={memberFilter}
-                        onChange={(e) => setMemberFilter(e.target.value)}
-                      >
-                        <option value="all">全部项目成员</option>
-                        {(activeProject.members || []).map((m) => (
-                          <option key={m.userId} value={String(m.userId)}>
-                            {m.displayName || m.username}{m.departmentName ? ` (${m.departmentName})` : ""}
-                          </option>
-                        ))}
-                      </select>
+                        onChange={setMemberFilter}
+                        options={[
+                          { value: "all", label: "全部项目成员" },
+                          ...(activeProject.members || []).map((m) => ({
+                            value: String(m.userId),
+                            label: m.displayName || m.username,
+                            sub: m.departmentName || undefined
+                          }))
+                        ]}
+                        ariaLabel="按成员筛选"
+                      />
                     </div>
 
                     {loading && !board ? (
@@ -509,7 +511,7 @@ export function ProjectsView({
                   });
                 }}
               >
-                <input type="checkbox" checked={checked} readOnly />
+                <Checkbox checked={checked} readOnly />
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {u.displayName || u.username}

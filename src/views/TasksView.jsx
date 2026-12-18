@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, getCellItems } from "../data.js";
+import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
 
@@ -79,35 +80,32 @@ export function TasksView({
           })}
         </div>
 
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <select
-            className="workspace-switcher"
-            aria-label="按状态筛选"
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+          <CustomSelect
+            variant="compact"
             value={statusFilter}
-            onChange={(event) => setStatusFilter(event.target.value)}
-          >
-            <option value="全部">全部状态</option>
-            {STATUS_OPTIONS.map((status) => <option key={status} value={status}>{status}</option>)}
-          </select>
-          <select
-            className="workspace-switcher"
-            aria-label="按优先级筛选"
+            onChange={setStatusFilter}
+            options={[{ value: "全部", label: "全部状态" }, ...STATUS_OPTIONS.map((s) => ({ value: s, label: s }))]}
+            ariaLabel="按状态筛选"
+          />
+          <CustomSelect
+            variant="compact"
             value={priorityFilter}
-            onChange={(event) => setPriorityFilter(event.target.value)}
-          >
-            <option value="全部">全部优先级</option>
-            {PRIORITY_OPTIONS.map((priority) => <option key={priority} value={priority}>优先级：{priority}</option>)}
-          </select>
-          <select
-            className="workspace-switcher"
-            aria-label="按项目或阻塞筛选"
+            onChange={setPriorityFilter}
+            options={[{ value: "全部", label: "全部优先级" }, ...PRIORITY_OPTIONS.map((p) => ({ value: p, label: `优先级：${p}` }))]}
+            ariaLabel="按优先级筛选"
+          />
+          <CustomSelect
+            variant="compact"
             value={projectFilter}
-            onChange={(event) => setProjectFilter(event.target.value)}
-          >
-            <option value="全部">全部项目/范围</option>
-            <option value="blocked">仅看阻塞任务</option>
-            {projects.map((p) => <option key={p.id} value={String(p.id)}>项目：{p.name}</option>)}
-          </select>
+            onChange={setProjectFilter}
+            options={[
+              { value: "全部", label: "全部项目/范围" },
+              { value: "blocked", label: "仅看阻塞任务" },
+              ...projects.map((p) => ({ value: String(p.id), label: `项目：${p.name}`, color: p.color }))
+            ]}
+            ariaLabel="按项目或阻塞筛选"
+          />
         </div>
       </div>
 

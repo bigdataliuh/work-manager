@@ -1,5 +1,6 @@
 import React, { useRef, useState } from "react";
 import { CATEGORY_PALETTE, catColor } from "../data.js";
+import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { SettingsAiPanel } from "../components/SettingsAiPanel.jsx";
 import { SettingsDingTalkPanel } from "../components/SettingsDingTalkPanel.jsx";
@@ -452,15 +453,28 @@ export function SettingsView({
                       <div className="field">
                         <label className="field-label" htmlFor="new-u-dept">所属部门</label>
                         <div style={{ display: "flex", gap: 6 }}>
-                          <select id="new-u-dept" className="field-select" value={createForm.departmentId} onChange={(e) => setCreateForm((c) => ({ ...c, departmentId: e.target.value }))}>
-                            <option value="">未分配部门</option>
-                            {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
-                          </select>
+                          <CustomSelect
+                            id="new-u-dept"
+                            style={{ flex: 1 }}
+                            value={createForm.departmentId}
+                            onChange={(val) => setCreateForm((c) => ({ ...c, departmentId: val }))}
+                            options={[
+                              { value: "", label: "未分配部门" },
+                              ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                            ]}
+                            ariaLabel="所属部门"
+                          />
                           {isSuperAdmin && createForm.departmentId ? (
-                            <select className="field-select" aria-label="部门角色" style={{ width: 120 }} value={createForm.deptRole} onChange={(e) => setCreateForm((c) => ({ ...c, deptRole: e.target.value }))}>
-                              <option value="member">部门成员</option>
-                              <option value="manager">部门主管</option>
-                            </select>
+                            <CustomSelect
+                              style={{ width: 120 }}
+                              value={createForm.deptRole}
+                              onChange={(val) => setCreateForm((c) => ({ ...c, deptRole: val }))}
+                              options={[
+                                { value: "member", label: "部门成员" },
+                                { value: "manager", label: "部门主管" }
+                              ]}
+                              ariaLabel="部门角色"
+                            />
                           ) : null}
                         </div>
                       </div>
@@ -469,16 +483,29 @@ export function SettingsView({
                       <div className="field" style={{ maxWidth: 320 }}>
                         <label className="field-label" htmlFor="new-u-role">系统权限</label>
                         <div style={{ display: "flex", gap: 8 }}>
-                          <select id="new-u-role" className="field-select" value={createForm.role} onChange={(e) => setCreateForm((c) => ({ ...c, role: e.target.value }))}>
-                            <option value="user">普通账号</option>
-                            <option value="admin">系统管理员</option>
-                          </select>
+                          <CustomSelect
+                            id="new-u-role"
+                            style={{ flex: 1 }}
+                            value={createForm.role}
+                            onChange={(val) => setCreateForm((c) => ({ ...c, role: val }))}
+                            options={[
+                              { value: "user", label: "普通账号" },
+                              { value: "admin", label: "系统管理员" }
+                            ]}
+                            ariaLabel="系统权限"
+                          />
                           {createForm.role === "admin" ? (
-                            <select className="field-select" aria-label="管理员级别" value={createForm.adminLevel} onChange={(e) => setCreateForm((c) => ({ ...c, adminLevel: Number(e.target.value) }))}>
-                              <option value={1}>一级</option>
-                              <option value={2}>二级</option>
-                              <option value={3}>三级</option>
-                            </select>
+                            <CustomSelect
+                              style={{ width: 110 }}
+                              value={String(createForm.adminLevel)}
+                              onChange={(val) => setCreateForm((c) => ({ ...c, adminLevel: Number(val) }))}
+                              options={[
+                                { value: "1", label: "一级" },
+                                { value: "2", label: "二级" },
+                                { value: "3", label: "三级" }
+                              ]}
+                              ariaLabel="管理员级别"
+                            />
                           ) : null}
                         </div>
                       </div>
@@ -494,11 +521,17 @@ export function SettingsView({
                     <div className="card-title"><Icon.Users size={15} /> 账号列表 ({filteredAdminUsers.length})</div>
                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                       {departments.length > 0 ? (
-                        <select className="workspace-switcher" value={userDeptFilter} onChange={(e) => setUserDeptFilter(e.target.value)} aria-label="按部门筛选">
-                          <option value="">全部部门</option>
-                          <option value="__none__">未分配部门</option>
-                          {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
-                        </select>
+                        <CustomSelect
+                          variant="compact"
+                          value={userDeptFilter}
+                          onChange={setUserDeptFilter}
+                          options={[
+                            { value: "", label: "全部部门" },
+                            { value: "__none__", label: "未分配部门" },
+                            ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                          ]}
+                          ariaLabel="按部门筛选"
+                        />
                       ) : null}
                       <div className="search-box">
                         <Icon.Search size={14} className="search-box-icon" />
@@ -653,9 +686,13 @@ export function SettingsView({
       >
         <div className="field">
           <label className="field-label" htmlFor="migrate-target-select">将已有任务迁移到</label>
-          <select id="migrate-target-select" className="field-select" value={migrateTarget} onChange={(e) => setMigrateTarget(e.target.value)}>
-            {categories.filter((c) => c !== deletingCat).map((c) => <option key={c} value={c}>{c}</option>)}
-          </select>
+          <CustomSelect
+            id="migrate-target-select"
+            value={migrateTarget}
+            onChange={setMigrateTarget}
+            options={categories.filter((c) => c !== deletingCat).map((c) => ({ value: c, label: c, color: catColor(c, categoryColors) }))}
+            ariaLabel="迁移目标分类"
+          />
         </div>
       </Modal>
 
@@ -679,18 +716,30 @@ export function SettingsView({
         <form onSubmit={submitEditUserOrg}>
           <div className="field">
             <label className="field-label" htmlFor="edit-org-dept">所属部门</label>
-            <select id="edit-org-dept" className="field-select" value={editOrgForm.departmentId} onChange={(e) => setEditOrgForm((f) => ({ ...f, departmentId: e.target.value }))}>
-              <option value="">未分配部门</option>
-              {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
-            </select>
+            <CustomSelect
+              id="edit-org-dept"
+              value={editOrgForm.departmentId}
+              onChange={(val) => setEditOrgForm((f) => ({ ...f, departmentId: val }))}
+              options={[
+                { value: "", label: "未分配部门" },
+                ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+              ]}
+              ariaLabel="所属部门"
+            />
           </div>
           {editOrgForm.departmentId ? (
             <div className="field">
               <label className="field-label" htmlFor="edit-org-role">部门角色</label>
-              <select id="edit-org-role" className="field-select" value={editOrgForm.deptRole} onChange={(e) => setEditOrgForm((f) => ({ ...f, deptRole: e.target.value }))}>
-                <option value="member">普通成员（严格隐私隔离）</option>
-                <option value="manager">部门主管（可看本部门全员 & 部门汇总周报）</option>
-              </select>
+              <CustomSelect
+                id="edit-org-role"
+                value={editOrgForm.deptRole}
+                onChange={(val) => setEditOrgForm((f) => ({ ...f, deptRole: val }))}
+                options={[
+                  { value: "member", label: "普通成员（严格隐私隔离）" },
+                  { value: "manager", label: "部门主管（可看本部门全员 & 部门汇总周报）" }
+                ]}
+                ariaLabel="部门角色"
+              />
             </div>
           ) : null}
         </form>

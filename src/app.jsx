@@ -45,6 +45,7 @@ import { usePreferences } from "./useTheme.js";
 import { useWorkspaceSync } from "./useWorkspaceSync.js";
 import { AiAssistantModal } from "./components/AiAssistantModal.jsx";
 import { CollabDetailDrawer } from "./components/CollabDetailDrawer.jsx";
+import { CustomSelect } from "./components/FormControls.jsx";
 import { Icon } from "./components/Icons.jsx";
 import { NotificationsDrawer } from "./components/NotificationsDrawer.jsx";
 import { PlanDrawer } from "./components/PlanDrawer.jsx";
@@ -1732,18 +1733,17 @@ function App() {
                 ) : null}
 
                 {canAccessTeam && adminUsers.length > 0 && view !== "team" && view !== "projects" ? (
-                  <select
-                    className="workspace-switcher"
-                    aria-label="切换成员工作台"
-                    value={workspaceUser?.id || ""}
-                    onChange={(e) => switchWorkspaceUser(adminUsers.find((u) => u.id === Number(e.target.value)), { targetView: null })}
-                  >
-                    {adminUsers.map((user) => (
-                      <option key={user.id} value={user.id}>
-                        {user.id === currentUser.id ? `我的工作台 (${user.displayName || user.username})` : `${user.displayName || user.username} 的工作台`}
-                      </option>
-                    ))}
-                  </select>
+                  <CustomSelect
+                    variant="compact"
+                    value={workspaceUser?.id ? String(workspaceUser.id) : ""}
+                    onChange={(val) => switchWorkspaceUser(adminUsers.find((u) => u.id === Number(val)), { targetView: null })}
+                    options={adminUsers.map((user) => ({
+                      value: String(user.id),
+                      label: user.id === currentUser.id ? `我的工作台 (${user.displayName || user.username})` : `${user.displayName || user.username} 的工作台`,
+                      sub: user.departmentName || undefined
+                    }))}
+                    ariaLabel="切换成员工作台"
+                  />
                 ) : null}
 
                 <button

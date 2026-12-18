@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import { diffDays, formatDeadline, getAvatarColor, getUserInitials } from "../data.js";
+import { CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 
 let lockCount = 0;
@@ -170,11 +171,13 @@ export function Field({ label, value, onChange, placeholder, options, rows, type
     <div className="field">
       {label ? <label className="field-label" htmlFor={inputId}>{label}</label> : null}
       {options ? (
-        <select id={inputId} className="field-select" value={value} onChange={(event) => onChange(event.target.value)}>
-          {options.map((option) => (
-            <option key={option} value={option}>{option}</option>
-          ))}
-        </select>
+        <CustomSelect
+          id={inputId}
+          value={value}
+          onChange={onChange}
+          options={options}
+          ariaLabel={label}
+        />
       ) : rows ? (
         <textarea
           id={inputId}

@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { collectUnfinishedPastPlans } from "../data.js";
 import { aiExtractMeeting, aiParseInput, aiPlanToday } from "../sync.js";
+import { Checkbox } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { Modal, PriorityBadge } from "./UI.jsx";
 
@@ -270,7 +271,7 @@ export function AiAssistantModal({
                     style={{ cursor: "pointer" }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 6 }}>
-                      <input type="checkbox" checked={checked} readOnly />
+                      <Checkbox checked={checked} readOnly />
                       <strong style={{ fontSize: 13.5 }}>{t.name}</strong>
                       <PriorityBadge priority={t.priority} />
                       <span className="badge badge-neutral">{t.category}</span>
@@ -363,7 +364,7 @@ export function AiAssistantModal({
                     style={{ cursor: "pointer" }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                      <input type="checkbox" checked={checked} readOnly />
+                      <Checkbox checked={checked} readOnly />
                       <strong style={{ fontSize: 13.5 }}>{item.name}</strong>
                       <PriorityBadge priority={item.priority} />
                       {item.deadlineDate ? <span className="badge badge-mid tabular">截止 {item.deadlineDate}</span> : null}
@@ -421,7 +422,7 @@ export function AiAssistantModal({
                     style={{ cursor: "pointer" }}
                   >
                     <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 4 }}>
-                      <input type="checkbox" checked={checked} readOnly />
+                      <Checkbox checked={checked} readOnly />
                       <span className="badge badge-active">{rec.priorityTag}</span>
                       <strong style={{ fontSize: 13.5 }}>{rec.planTitle}</strong>
                     </div>

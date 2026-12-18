@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { catColor, formatDateInput, formatDeadline, getCellItems } from "../data.js";
+import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { Drawer, EmptyState } from "../components/UI.jsx";
 
@@ -45,15 +46,24 @@ export function ArchiveView({ archivedTasks, categories, onRestore, onDuplicate,
             <Icon.Search size={14} className="search-box-icon" />
             <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="搜索已完结任务…" aria-label="搜索已完结任务" />
           </div>
-          <select className="workspace-switcher" value={category} onChange={(e) => setCategory(e.target.value)} aria-label="按分类筛选">
-            <option value="全部">全部分类</option>
-            {categories.map((c) => <option key={c} value={c}>{c}</option>)}
-          </select>
-          <select className="workspace-switcher" value={sort} onChange={(e) => setSort(e.target.value)} aria-label="排序方式">
-            <option value="latest">最近归档</option>
-            <option value="earliest">最早归档</option>
-            <option value="category">按分类</option>
-          </select>
+          <CustomSelect
+            variant="compact"
+            value={category}
+            onChange={setCategory}
+            options={[{ value: "全部", label: "全部分类" }, ...categories.map((c) => ({ value: c, label: c, color: catColor(c) }))]}
+            ariaLabel="按分类筛选"
+          />
+          <CustomSelect
+            variant="compact"
+            value={sort}
+            onChange={setSort}
+            options={[
+              { value: "latest", label: "最近归档" },
+              { value: "earliest", label: "最早归档" },
+              { value: "category", label: "按分类" }
+            ]}
+            ariaLabel="排序方式"
+          />
         </div>
         <span style={{ fontSize: 12.5, color: "var(--ink-muted)" }} className="tabular">共 {filtered.length} 条归档记录</span>
       </div>

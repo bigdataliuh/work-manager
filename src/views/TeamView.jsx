@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { getTeamOverview } from "../sync.js";
+import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { Avatar, EmptyState, PriorityBadge } from "../components/UI.jsx";
 
@@ -123,15 +124,16 @@ export function TeamView({
               />
             </div>
             {isSuperAdmin && departments.length > 0 ? (
-              <select
-                className="workspace-switcher"
-                aria-label="按部门隔离筛选"
+              <CustomSelect
+                variant="compact"
                 value={departmentId}
-                onChange={(e) => setDepartmentId(e.target.value)}
-              >
-                <option value="">全公司部门</option>
-                {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
-              </select>
+                onChange={setDepartmentId}
+                options={[
+                  { value: "", label: "全公司部门" },
+                  ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                ]}
+                ariaLabel="按部门隔离筛选"
+              />
             ) : currentUser?.departmentName ? (
               <span className="badge badge-active">
                 <Icon.Building size={12} /> 部门隔离视角：{currentUser.departmentName}
@@ -143,12 +145,18 @@ export function TeamView({
             <button type="button" className="btn btn-primary" onClick={onGoToDepartmentReport}>
               <Icon.FileText size={14} /> 一键生成汇总周报
             </button>
-            <select className="workspace-switcher" value={sortBy} onChange={(e) => setSortBy(e.target.value)} aria-label="排序方式">
-              <option value="load">按今日负荷排序</option>
-              <option value="blocked">按阻塞告警排序</option>
-              <option value="overdue">按逾期风险排序</option>
-              <option value="name">按姓名排序</option>
-            </select>
+            <CustomSelect
+              variant="compact"
+              value={sortBy}
+              onChange={setSortBy}
+              options={[
+                { value: "load", label: "按今日负荷排序" },
+                { value: "blocked", label: "按阻塞告警排序" },
+                { value: "overdue", label: "按逾期风险排序" },
+                { value: "name", label: "按姓名排序" }
+              ]}
+              ariaLabel="排序方式"
+            />
             <button type="button" className="btn btn-secondary" onClick={refresh} disabled={loading}>
               <Icon.Refresh size={14} /> 刷新
             </button>

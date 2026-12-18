@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import { createDepartment, deleteDepartment, updateDepartment } from "../sync.js";
+import { CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 
 export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRefreshUsers, onAskConfirm, onToast }) {
@@ -94,10 +95,16 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
             </div>
             <div className="field">
               <label className="field-label" htmlFor="dept-new-parent">上级部门（可选）</label>
-              <select id="dept-new-parent" className="field-select" value={parentId} onChange={(e) => setParentId(e.target.value)}>
-                <option value="">一级部门（无上级）</option>
-                {departments.map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
-              </select>
+              <CustomSelect
+                id="dept-new-parent"
+                value={parentId}
+                onChange={setParentId}
+                options={[
+                  { value: "", label: "一级部门（无上级）" },
+                  ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                ]}
+                ariaLabel="上级部门"
+              />
             </div>
           </div>
           <div className="field">
@@ -132,12 +139,19 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
             {departments.map((dept) => (
               <div key={dept.id} className="admin-table-row">
                 {editingId === dept.id ? (
-                  <form style={{ display: "flex", gap: 6, flex: 1, flexWrap: "wrap" }} onSubmit={(e) => handleSaveEdit(e, dept.id)}>
+                  <form style={{ display: "flex", gap: 6, flex: 1, flexWrap: "wrap", alignItems: "center" }} onSubmit={(e) => handleSaveEdit(e, dept.id)}>
                     <input className="field-input" style={{ height: 30, flex: 1, minWidth: 140 }} value={editName} autoFocus onChange={(e) => setEditName(e.target.value)} />
-                    <select className="field-select" style={{ height: 30, width: 160 }} value={editParentId} onChange={(e) => setEditParentId(e.target.value)}>
-                      <option value="">一级部门</option>
-                      {departments.filter((d) => d.id !== dept.id).map((d) => <option key={d.id} value={String(d.id)}>{d.name}</option>)}
-                    </select>
+                    <CustomSelect
+                      variant="sm"
+                      style={{ width: 160 }}
+                      value={editParentId}
+                      onChange={setEditParentId}
+                      options={[
+                        { value: "", label: "一级部门" },
+                        ...departments.filter((d) => d.id !== dept.id).map((d) => ({ value: String(d.id), label: d.name }))
+                      ]}
+                      ariaLabel="上级部门"
+                    />
                     <button type="submit" className="btn btn-primary btn-sm" disabled={busy}>保存</button>
                     <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingId(null)}>取消</button>
                   </form>

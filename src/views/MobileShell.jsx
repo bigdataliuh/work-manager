@@ -1,5 +1,6 @@
 import React, { useMemo, useState } from "react";
 import { catColor, collectUnfinishedPastPlans, dateKey, dayLabel, getCellItems, getMonday } from "../data.js";
+import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing, StatusBadge } from "../components/UI.jsx";
 
@@ -235,14 +236,12 @@ export function MobileShell({
 
             {data.tasks.length > 0 ? (
               <form className="card" style={{ padding: 10, marginBottom: 12, display: "flex", flexDirection: "column", gap: 8 }} onSubmit={handleQuickSubmit}>
-                <select
-                  className="field-select"
+                <CustomSelect
                   value={effectiveTaskId}
-                  onChange={(e) => setQuickTaskId(e.target.value)}
-                  aria-label="选择任务"
-                >
-                  {data.tasks.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
-                </select>
+                  onChange={setQuickTaskId}
+                  options={data.tasks.map((t) => ({ value: t.id, label: t.name, color: catColor(t.category, data.categoryColors) }))}
+                  ariaLabel="选择任务"
+                />
                 <div style={{ display: "flex", gap: 6 }}>
                   <input
                     className="field-input"
@@ -362,13 +361,13 @@ export function MobileShell({
             {isAdmin && adminUsers.length > 0 ? (
               <div className="card" style={{ padding: "12px 14px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
                 <span style={{ fontSize: 13, fontWeight: 600 }}>切换工作台</span>
-                <select
-                  className="workspace-switcher"
-                  value={workspaceUser?.id || ""}
-                  onChange={(e) => onSwitchWorkspace(adminUsers.find((u) => u.id === Number(e.target.value)))}
-                >
-                  {adminUsers.map((u) => <option key={u.id} value={u.id}>{u.displayName || u.username}</option>)}
-                </select>
+                <CustomSelect
+                  variant="compact"
+                  value={workspaceUser?.id ? String(workspaceUser.id) : ""}
+                  onChange={(val) => onSwitchWorkspace(adminUsers.find((u) => u.id === Number(val)))}
+                  options={adminUsers.map((u) => ({ value: String(u.id), label: u.displayName || u.username, sub: u.departmentName || undefined }))}
+                  ariaLabel="切换工作台"
+                />
               </div>
             ) : null}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>

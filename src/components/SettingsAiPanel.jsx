@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { getAdminAiConfig, saveAdminAiConfig, testAdminAiConfig } from "../sync.js";
+import { CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 
 export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
@@ -113,19 +114,21 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
             由超级管理员统一配置一份 <strong>阿里云百炼（通义千问）API Key</strong>，全公司 50 名成员即可免配置直接使用「一句话/语音建任务」「任务智能拆解」「会议纪要提取」「AI 润色周报」「AI 帮我排今天」五大功能。API Key 在数据库使用 AES-256-GCM 加密存储，绝不下发给前端浏览器。
           </div>
 
-          <label className="toggle-row" style={{ marginBottom: 12 }}>
+          <div className="toggle-row" style={{ marginBottom: 12 }} onClick={() => setForm((f) => ({ ...f, enabled: !f.enabled }))}>
             <span style={{ fontWeight: 600 }}>开启全员 AI 助手服务</span>
-            <input type="checkbox" checked={form.enabled} onChange={(e) => setForm((f) => ({ ...f, enabled: e.target.checked }))} />
-          </label>
+            <Switch checked={form.enabled} onChange={(val) => setForm((f) => ({ ...f, enabled: val }))} ariaLabel="开启全员 AI 助手服务" />
+          </div>
 
           <div className="field-row">
             <div className="field">
               <label className="field-label" htmlFor="ai-provider">模型服务商</label>
-              <select id="ai-provider" className="field-select" value={form.provider} onChange={(e) => handleProviderChange(e.target.value)}>
-                {Object.entries(config?.presets || {}).map(([key, info]) => (
-                  <option key={key} value={key}>{info.label}</option>
-                ))}
-              </select>
+              <CustomSelect
+                id="ai-provider"
+                value={form.provider}
+                onChange={handleProviderChange}
+                options={Object.entries(config?.presets || {}).map(([key, info]) => ({ value: key, label: info.label }))}
+                ariaLabel="模型服务商"
+              />
             </div>
             <div className="field">
               <label className="field-label" htmlFor="ai-model">默认模型（推荐 qwen-plus 性价比最高）</label>

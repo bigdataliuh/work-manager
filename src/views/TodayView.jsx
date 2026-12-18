@@ -8,6 +8,7 @@ import {
   getGreeting,
   shiftDayKey
 } from "../data.js";
+import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { MentionInput } from "../components/MentionInput.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing } from "../components/UI.jsx";
@@ -237,17 +238,22 @@ export function TodayView({
             {/* Today's Plan Stream + Quick Add (Inbox or Task + @ autocomplete + AI capture) */}
             <div className="card">
               <form className="quick-add-bar" onSubmit={handleQuickAdd}>
-                <select
+                <CustomSelect
+                  variant="compact"
                   className="quick-add-select"
-                  aria-label="选择归属位置"
+                  style={{ height: 36, maxWidth: 210, minWidth: 168 }}
                   value={effectiveTargetId}
-                  onChange={(event) => setSelectedTaskId(event.target.value)}
-                >
-                  <option value="__inbox__">⚡ 随手记（免建任务）</option>
-                  {tasks.map((task) => (
-                    <option key={task.id} value={task.id}>{task.name}</option>
-                  ))}
-                </select>
+                  onChange={setSelectedTaskId}
+                  options={[
+                    { value: "__inbox__", label: "⚡ 随手记（免建任务）" },
+                    ...tasks.map((task) => ({
+                      value: task.id,
+                      label: task.name,
+                      color: catColor(task.category, categoryColors)
+                    }))
+                  ]}
+                  ariaLabel="选择归属位置"
+                />
                 <MentionInput
                   className="quick-add-input"
                   users={mentionUsers}

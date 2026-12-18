@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyTask, formatDateInput, genId, getCellItems } from "../data.js";
 import { addTaskComment, aiBreakdownTask, listTaskComments } from "../sync.js";
+import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { Avatar, Drawer, Field, MentionPicker } from "./UI.jsx";
@@ -349,19 +350,21 @@ export function TaskDrawer({
         {activeProjects.length > 0 ? (
           <div className="field">
             <label className="field-label" htmlFor="task-project-select">所属项目组（跨部门隔离空间，可选）</label>
-            <select
+            <CustomSelect
               id="task-project-select"
-              className="field-select"
-              value={draft.projectId || ""}
-              onChange={(e) => update("projectId", e.target.value ? Number(e.target.value) : null)}
-            >
-              <option value="">仅个人 / 部门内部（不公开到项目组）</option>
-              {activeProjects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}{p.code ? ` (${p.code})` : ""}
-                </option>
-              ))}
-            </select>
+              value={draft.projectId ? String(draft.projectId) : ""}
+              onChange={(val) => update("projectId", val ? Number(val) : null)}
+              options={[
+                { value: "", label: "仅个人 / 部门内部（不公开到项目组）" },
+                ...activeProjects.map((p) => ({
+                  value: String(p.id),
+                  label: p.name,
+                  sub: p.code || undefined,
+                  color: p.color
+                }))
+              ]}
+              ariaLabel="所属项目组"
+            />
           </div>
         ) : null}
 
@@ -384,26 +387,23 @@ export function TaskDrawer({
 
           <div className="field">
             <span className="field-label">状态</span>
-            <select className="field-select" value={draft.status} onChange={(event) => update("status", event.target.value)}>
-              {STATUS_OPTIONS.map((option) => (
-                <option key={option} value={option}>{option}</option>
-              ))}
-            </select>
+            <CustomSelect
+              value={draft.status}
+              onChange={(val) => update("status", val)}
+              options={STATUS_OPTIONS}
+              ariaLabel="任务状态"
+            />
           </div>
         </div>
 
         {/* Blocker Flag */}
         <div className="field">
-          <label className="toggle-row" style={{ padding: "6px 0", borderBottom: "none" }}>
+          <div className="toggle-row" style={{ padding: "6px 0", borderBottom: "none" }} onClick={() => update("blocked", !draft.blocked)}>
             <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: draft.blocked ? "var(--danger-text)" : "var(--ink-secondary)", fontWeight: 600 }}>
               <Icon.AlertOctagon size={14} /> 标记为阻塞（需要他人或上级协助疏通）
             </span>
-            <input
-              type="checkbox"
-              checked={Boolean(draft.blocked)}
-              onChange={(e) => update("blocked", e.target.checked)}
-            />
-          </label>
+            <Switch checked={Boolean(draft.blocked)} onChange={(val) => update("blocked", val)} ariaLabel="标记为阻塞" />
+          </div>
           {draft.blocked ? (
             <input
               className="field-input"
@@ -434,11 +434,12 @@ export function TaskDrawer({
             ))}
           </div>
           {draft.deadlineMode === "date" ? (
-            <input
-              type="date"
-              className="field-input"
+            <CustomDatePicker
               value={draft.deadlineDate}
-              onChange={(event) => updateDeadline("date", event.target.value)}
+              onChange={(val) => updateDeadline("date", val)}
+              placeholder="选择截止日期"
+              clearable
+              ariaLabel="截止日期"
             />
           ) : null}
           {draft.deadlineMode === "text" ? (

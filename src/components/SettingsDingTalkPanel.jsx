@@ -6,6 +6,7 @@ import {
   testDingTalkWebhook,
   updateDingTalkWebhook
 } from "../sync.js";
+import { CustomSelect, CustomTimePicker, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 
 const WEEKDAY_LABELS = [
@@ -148,16 +149,13 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
           <div className="field-row">
             <div className="field">
               <label className="field-label" htmlFor="dt-scope">绑定范围（遵循部门与项目组隔离）</label>
-              <select
+              <CustomSelect
                 id="dt-scope"
-                className="field-select"
                 value={form.scopeKey}
-                onChange={(e) => setForm((f) => ({ ...f, scopeKey: e.target.value }))}
-              >
-                {scopes.map((s) => (
-                  <option key={`${s.scopeType}:${s.scopeId}`} value={`${s.scopeType}:${s.scopeId}`}>{s.label}</option>
-                ))}
-              </select>
+                onChange={(val) => setForm((f) => ({ ...f, scopeKey: val }))}
+                options={scopes.map((s) => ({ value: `${s.scopeType}:${s.scopeId}`, label: s.label }))}
+                ariaLabel="绑定范围"
+              />
             </div>
             <div className="field">
               <label className="field-label" htmlFor="dt-name">机器人显示名称</label>
@@ -207,57 +205,57 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
           </div>
 
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 8, marginBottom: 12 }}>
-            <label className="toggle-row" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }}>
+            <div className="toggle-row" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }} onClick={() => setForm((f) => ({ ...f, notifyMentions: !f.notifyMentions }))}>
               <span>实时推送 @ 提及与评论</span>
-              <input type="checkbox" checked={form.notifyMentions} onChange={(e) => setForm((f) => ({ ...f, notifyMentions: e.target.checked }))} />
-            </label>
-            <label className="toggle-row" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }}>
+              <Switch checked={form.notifyMentions} onChange={(val) => setForm((f) => ({ ...f, notifyMentions: val }))} ariaLabel="实时推送 @ 提及与评论" />
+            </div>
+            <div className="toggle-row" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px" }} onClick={() => setForm((f) => ({ ...f, notifyBlockers: !f.notifyBlockers }))}>
               <span>实时推送任务阻塞告警</span>
-              <input type="checkbox" checked={form.notifyBlockers} onChange={(e) => setForm((f) => ({ ...f, notifyBlockers: e.target.checked }))} />
-            </label>
+              <Switch checked={form.notifyBlockers} onChange={(val) => setForm((f) => ({ ...f, notifyBlockers: val }))} ariaLabel="实时推送任务阻塞告警" />
+            </div>
           </div>
 
           <div className="field-row">
             <div className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
-              <label className="toggle-row" style={{ padding: 0, border: "none", marginBottom: 8 }}>
+              <div className="toggle-row" style={{ padding: 0, border: "none", marginBottom: 8 }} onClick={() => setForm((f) => ({ ...f, morningEnabled: !f.morningEnabled }))}>
                 <span style={{ fontWeight: 600 }}>工作日定时推送晨报</span>
-                <input type="checkbox" checked={form.morningEnabled} onChange={(e) => setForm((f) => ({ ...f, morningEnabled: e.target.checked }))} />
-              </label>
+                <Switch checked={form.morningEnabled} onChange={(val) => setForm((f) => ({ ...f, morningEnabled: val }))} ariaLabel="工作日定时推送晨报" />
+              </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                 <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>推送时间</span>
-                <input
-                  type="time"
-                  className="field-input"
-                  style={{ height: 30, width: 120 }}
+                <CustomTimePicker
+                  variant="sm"
+                  style={{ width: 112 }}
                   value={form.morningTime}
                   disabled={!form.morningEnabled}
-                  onChange={(e) => setForm((f) => ({ ...f, morningTime: e.target.value }))}
+                  onChange={(val) => setForm((f) => ({ ...f, morningTime: val }))}
+                  ariaLabel="晨报推送时间"
                 />
               </div>
             </div>
 
             <div className="field" style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "10px 12px" }}>
-              <label className="toggle-row" style={{ padding: 0, border: "none", marginBottom: 8 }}>
+              <div className="toggle-row" style={{ padding: 0, border: "none", marginBottom: 8 }} onClick={() => setForm((f) => ({ ...f, weeklyEnabled: !f.weeklyEnabled }))}>
                 <span style={{ fontWeight: 600 }}>每周定时推送周报汇总</span>
-                <input type="checkbox" checked={form.weeklyEnabled} onChange={(e) => setForm((f) => ({ ...f, weeklyEnabled: e.target.checked }))} />
-              </label>
+                <Switch checked={form.weeklyEnabled} onChange={(val) => setForm((f) => ({ ...f, weeklyEnabled: val }))} ariaLabel="每周定时推送周报汇总" />
+              </div>
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                <select
-                  className="field-select"
-                  style={{ height: 30, width: 86 }}
-                  value={form.weeklyDay}
+                <CustomSelect
+                  variant="sm"
+                  style={{ width: 94 }}
+                  value={String(form.weeklyDay)}
                   disabled={!form.weeklyEnabled}
-                  onChange={(e) => setForm((f) => ({ ...f, weeklyDay: Number(e.target.value) }))}
-                >
-                  {WEEKDAY_LABELS.map((d) => <option key={d.val} value={d.val}>{d.label}</option>)}
-                </select>
-                <input
-                  type="time"
-                  className="field-input"
-                  style={{ height: 30, width: 110 }}
+                  onChange={(val) => setForm((f) => ({ ...f, weeklyDay: Number(val) }))}
+                  options={WEEKDAY_LABELS.map((d) => ({ value: String(d.val), label: d.label }))}
+                  ariaLabel="周报推送星期"
+                />
+                <CustomTimePicker
+                  variant="sm"
+                  style={{ width: 112 }}
                   value={form.weeklyTime}
                   disabled={!form.weeklyEnabled}
-                  onChange={(e) => setForm((f) => ({ ...f, weeklyTime: e.target.value }))}
+                  onChange={(val) => setForm((f) => ({ ...f, weeklyTime: val }))}
+                  ariaLabel="周报推送时间"
                 />
               </div>
             </div>
