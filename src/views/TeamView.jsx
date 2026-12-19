@@ -5,16 +5,16 @@ import { AnalyticsPanel } from "../components/AnalyticsPanel.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { Avatar, EmptyState, PriorityBadge } from "../components/UI.jsx";
 
-const TEAM_VIEW_MODE_KEY = "wm_team_view_mode_v1";
+const TEAM_VIEW_MODE_KEY = "wm_team_view_mode_v2";
 
 function loadSavedViewMode() {
   try {
     const val = window.localStorage.getItem(TEAM_VIEW_MODE_KEY);
-    if (val === "analytics" || val === "tree") return val;
+    if (val === "tree" || val === "analytics") return val;
   } catch {
     // ignore storage failures
   }
-  return "analytics";
+  return "tree";
 }
 
 function summarizeMembers(list) {
@@ -668,20 +668,20 @@ export function TeamView({
               <button
                 type="button"
                 role="tab"
-                aria-selected={viewMode === "analytics"}
-                className={`segmented-item ${viewMode === "analytics" ? "active" : ""}`}
-                onClick={() => changeViewMode("analytics")}
-              >
-                <Icon.BarChart size={13} /> 领导看板
-              </button>
-              <button
-                type="button"
-                role="tab"
                 aria-selected={viewMode === "tree"}
                 className={`segmented-item ${viewMode === "tree" ? "active" : ""}`}
                 onClick={() => changeViewMode("tree")}
               >
-                <Icon.OrgTree size={13} /> 架构成员树
+                <Icon.Users size={13} /> 团队成员
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "analytics"}
+                className={`segmented-item ${viewMode === "analytics" ? "active" : ""}`}
+                onClick={() => changeViewMode("analytics")}
+              >
+                <Icon.BarChart size={13} /> 驾驶舱
               </button>
             </div>
 

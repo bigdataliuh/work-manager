@@ -53,7 +53,7 @@ export function AnalyticsPanel({
       setSubTeamFilter("all");
     } catch (err) {
       if (err?.code === "ABORTED" || err?.name === "AbortError" || reqId !== reqIdRef.current) return;
-      const msg = err?.message || "领导看板加载失败";
+      const msg = err?.message || "驾驶舱加载失败";
       setError(msg);
       onToast?.(msg, "error");
     } finally {
@@ -91,7 +91,7 @@ export function AnalyticsPanel({
   if (loading && !data) {
     return (
       <div className="card" style={{ padding: 48, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
-        正在汇总领导看板数据…
+        正在汇总驾驶舱数据…
       </div>
     );
   }
