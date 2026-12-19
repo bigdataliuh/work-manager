@@ -1,0 +1,1808 @@
+import crypto from "node:crypto";
+
+import {
+  buildWorkReport,
+  collectUnfinishedPastPlans,
+  genId,
+  getCellItems,
+  normalizePlanItems,
+  normalizeTask
+} from "../src/data.js";
+import {
+  loadAiRuntimeConfig,
+  normalizeAiText,
+  normalizeMentionTextToChinese,
+  recordAiUsage,
+  validateSafeAiBaseUrl
+} from "./ai-service.js";
+import {
+  canAccessTeamOverview,
+  isSuperAdmin,
+  listUsers,
+  listVisibleUsers,
+  presentUserForActor
+} from "./auth-repository.js";
+import { getProjectBoard } from "./collab-repository.js";
+import {
+  beijingTodayKey,
+  diffIsoDays,
+  getBeijingClock,
+  getMonthBoundsFromDay,
+  getWeekBoundsFromDay,
+  isValidIsoDay,
+  shiftIsoDay
+} from "./date-utils.js";
+import { getDbPool } from "./db.js";
+import {
+  dispatchBlockerDingTalk,
+  dispatchMentionDingTalk,
+  listManageableWebhooks,
+  pushReportToWebhook
+} from "./dingtalk-service.js";
+import { listNotifications } from "./notification-repository.js";
+import {
+  canViewProject,
+  getDepartmentSubtreeIds,
+  getProjectById,
+  listDepartments,
+  listVisibleProjects
+} from "./org-repository.js";
+import {
+  buildTeamReport,
+  getStateRecord,
+  getTeamOverview,
+  saveStateRecord
+} from "./state-repository.js";
+
+const MAX_TOOL_ROUNDS = 5;
+const AGENT_ROUND_TIMEOUT_MS = 45000;
+const MAX_HISTORY_MESSAGES = 14;
+const MAX_CONCURRENT_AGENT_STREAMS = 2;
+const activeAgentStreamsByUser = new Map();
+const VALID_PRIORITIES = new Set(["高", "中", "低"]);
+const VALID_STATUSES = new Set(["待启动", "进行中", "已搁置", "已完成"]);
+
+const TOOL_LABELS = {
+  get_my_schedule: "查询日程与临时待办",
+  search_tasks: "检索我的任务",
+  get_my_notifications: "查询同事 @ 协作提醒",
+  get_projects_overview: "查看项目空间进度",
+  get_team_overview: "查看团队执行与风险",
+  draft_work_report: "汇总工作汇报数据",
+  list_dingtalk_webhooks: "查询可用钉钉群机器人",
+  propose_create_items: "生成创建确认卡片",
+  propose_update_workspace: "生成任务变更确认卡片",
+  propose_push_dingtalk: "生成钉钉推送确认卡片"
+};
+
+function genAgentId(prefix = "ag") {
+  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+}
+
+function safeParseJson(raw, fallback) {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+
+function resolveDayOrDefault(raw, fallback) {
+  const clean = typeof raw === "string" ? raw.trim() : "";
+  return isValidIsoDay(clean) ? clean : fallback;
+}
+
+export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
+  const tools = [
+    {
+      type: "function",
+      function: {
+        name: "get_my_schedule",
+        description: "查询用户本人在指定日期或日期区间内的每日计划、临时待办（inbox）以及近 14 天未完成顺延事项。",
+        parameters: {
+          type: "object",
+          properties: {
+            startDay: { type: "string", description: "起始日期 YYYY-MM-DD，默认今天" },
+            endDay: { type: "string", description: "结束日期 YYYY-MM-DD，默认与 startDay 相同（最多跨 14 天）" },
+            includeInbox: { type: "boolean", description: "是否包含临时待办，默认 true" },
+            includePastUnfinished: { type: "boolean", description: "是否包含近 14 天未完成顺延项，默认 true" }
+          }
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "search_tasks",
+        description: "按关键词、状态、优先级、分类、项目或是否逾期/阻塞检索用户本人的正式任务。",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "任务名称、说明、负责人或协作者关键词" },
+            status: { type: "string", enum: ["待启动", "进行中", "已搁置", "已完成"] },
+            priority: { type: "string", enum: ["高", "中", "低"] },
+            category: { type: "string", description: "分类名称" },
+            projectId: { type: "number", description: "所属项目 ID" },
+            onlyOverdue: { type: "boolean", description: "仅看已逾期任务" },
+            onlyBlocked: { type: "boolean", description: "仅看阻塞中任务" },
+            includeArchived: { type: "boolean", description: "是否包含已完结归档任务，默认 false" }
+          }
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "get_my_notifications",
+        description: "查询同事 @ 我但尚未处理（或全部近期）的协作提醒通知。",
+        parameters: {
+          type: "object",
+          properties: {
+            onlyOpen: { type: "boolean", description: "是否只看待处理的 @ 提醒，默认 true" }
+          }
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "get_projects_overview",
+        description: "查看我可见的项目空间列表；传入 projectId 时查看该项目的实时看板任务、阻塞卡点、逾期情况和成员。",
+        parameters: {
+          type: "object",
+          properties: {
+            projectId: { type: "number", description: "可选，查看单个项目看板详情时传入项目数字 ID" }
+          }
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "draft_work_report",
+        description: "从真实系统记录汇总生成日报、周报或月报原始素材与统计数据（支持个人，或有权限时的部门/项目汇总）。",
+        parameters: {
+          type: "object",
+          properties: {
+            scope: { type: "string", enum: ["personal", "department", "project"], description: "汇总范围，默认 personal" },
+            mode: { type: "string", enum: ["daily", "weekly", "monthly"], description: "日报/周报/月报，默认 daily" },
+            dayKey: { type: "string", description: "日报日期 YYYY-MM-DD，默认今天" },
+            weekStart: { type: "string", description: "周报起始周一 YYYY-MM-DD" },
+            weekEnd: { type: "string", description: "周报结束周日 YYYY-MM-DD" },
+            departmentId: { type: "number", description: "scope=department 时可选指定部门 ID" },
+            projectId: { type: "number", description: "scope=project 时必填项目 ID" }
+          }
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "list_dingtalk_webhooks",
+        description: "查询当前用户有权使用的钉钉群机器人列表，用于确认推送目标。",
+        parameters: {
+          type: "object",
+          properties: {}
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "propose_create_items",
+        description: "当用户要求新建正式任务、从自然语言/会议纪要批量提取任务、或添加临时待办时调用。本工具会生成一张确认卡片等待用户一键确认执行，绝不擅自写库。",
+        parameters: {
+          type: "object",
+          properties: {
+            mode: { type: "string", enum: ["tasks", "inbox"], description: "tasks=建正式任务（支持排期/截止日/优先级/项目/@同事），inbox=记简单临时待办" },
+            summary: { type: "string", description: "一句话说明要创建什么" },
+            items: {
+              type: "array",
+              description: "要创建的条目列表（最多 12 条）",
+              items: {
+                type: "object",
+                properties: {
+                  name: { type: "string", description: "任务名称或临时待办内容" },
+                  category: { type: "string", description: "分类名（mode=tasks 时填写）" },
+                  priority: { type: "string", enum: ["高", "中", "低"] },
+                  projectId: { type: ["number", "null"], description: "匹配到的项目数字 ID，无则 null" },
+                  deadlineDate: { type: "string", description: "截止日期 YYYY-MM-DD，无则空字符串" },
+                  participants: { type: "string", description: "协作者，用 @中文姓名 空格分隔" },
+                  description: { type: "string", description: "可选补充说明" },
+                  day: { type: "string", description: "mode=inbox 时归属日期 YYYY-MM-DD，默认今天" },
+                  dailyPlans: {
+                    type: "array",
+                    description: "mode=tasks 时的每日排期列表",
+                    items: {
+                      type: "object",
+                      properties: {
+                        day: { type: "string", description: "YYYY-MM-DD" },
+                        title: { type: "string", description: "当天推进动作" },
+                        content: { type: "string", description: "可选备注" }
+                      },
+                      required: ["day", "title"]
+                    }
+                  }
+                },
+                required: ["name"]
+              }
+            }
+          },
+          required: ["mode", "items"]
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "propose_update_workspace",
+        description: "当用户要求修改已有任务/排期（如勾选完成、顺延改期、排入今日聚焦、改优先级/截止日、标记阻塞、完结归档、勾选临时待办）时调用。调用前必须先用查询工具拿到真实 taskId 或 inboxId。本工具仅生成确认卡片，等待用户点击确认后执行。",
+        parameters: {
+          type: "object",
+          properties: {
+            summary: { type: "string", description: "一句话概括这批修改动作" },
+            operations: {
+              type: "array",
+              description: "变更操作列表（最多 15 条）",
+              items: {
+                type: "object",
+                properties: {
+                  op: {
+                    type: "string",
+                    enum: ["add_daily_plan", "reschedule_plan", "toggle_plan_done", "update_task", "archive_task", "toggle_inbox_done"]
+                  },
+                  taskId: { type: "string", description: "真实任务 ID（除 toggle_inbox_done 外必填）" },
+                  day: { type: "string", description: "日期 YYYY-MM-DD（用于 add_daily_plan / toggle_plan_done）" },
+                  fromDay: { type: "string", description: "原日期 YYYY-MM-DD（用于 reschedule_plan）" },
+                  toDay: { type: "string", description: "目标日期 YYYY-MM-DD（用于 reschedule_plan）" },
+                  title: { type: "string", description: "计划标题（新增计划或匹配某天里的具体计划）" },
+                  content: { type: "string", description: "可选计划备注" },
+                  done: { type: "boolean", description: "完成状态（toggle_plan_done / toggle_inbox_done）" },
+                  status: { type: "string", enum: ["待启动", "进行中", "已搁置", "已完成"] },
+                  priority: { type: "string", enum: ["高", "中", "低"] },
+                  deadlineDate: { type: "string", description: "新截止日期 YYYY-MM-DD，空字符串表示清除截止日期" },
+                  blocked: { type: "boolean" },
+                  blockerReason: { type: "string" },
+                  inboxId: { type: "string", description: "临时待办 ID（toggle_inbox_done）" },
+                  reason: { type: "string", description: "简短推荐/变更理由（15字以内）" }
+                },
+                required: ["op"]
+              }
+            }
+          },
+          required: ["summary", "operations"]
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
+        name: "propose_push_dingtalk",
+        description: "当用户明确要求把工作汇报推送到钉钉群时调用（必须先用 list_dingtalk_webhooks 获取真实 webhookId）。本工具生成推送确认卡片，等待用户点击确认后才真正发群。",
+        parameters: {
+          type: "object",
+          properties: {
+            webhookId: { type: "number", description: "目标钉钉机器人数字 ID" },
+            title: { type: "string", description: "消息标题" },
+            text: { type: "string", description: "完整纯中文汇报正文（不要包含 ### 或 ** 等 Markdown 源码符号）" }
+          },
+          required: ["webhookId", "title", "text"]
+        }
+      }
+    }
+  ];
+
+  if (canAccessTeam) {
+    tools.splice(4, 0, {
+      type: "function",
+      function: {
+        name: "get_team_overview",
+        description: "（仅部门负责人/管理员可用）查询管辖范围内的团队成员负荷、今日/本周计划完成情况、逾期与阻塞风险。",
+        parameters: {
+          type: "object",
+          properties: {
+            departmentId: { type: "number", description: "可选，按部门 ID 筛选（含下属子部门）" },
+            onlyRisks: { type: "boolean", description: "是否只看存在逾期或阻塞风险的成员" },
+            query: { type: "string", description: "按成员姓名或任务关键词筛选" }
+          }
+        }
+      }
+    });
+  }
+
+  return tools;
+}
+
+export function buildAgentSystemPrompt({ actor, todayKey, weekdayName, hhmm, weekStart, weekEnd, currentView, isImpersonating, workspaceUserName, categories, activeProjects, canAccessTeam }) {
+  const roleDesc = isSuperAdmin(actor)
+    ? "公司管理层/管理员（可查看团队与全部项目）"
+    : canAccessTeam
+      ? `部门负责人（${actor.departmentName || "本部门"}，可查看本部门及下属团队）`
+      : `成员（${actor.departmentName || "工作台"}）`;
+
+  const viewLabels = {
+    today: "今日聚焦",
+    week: "周历排期",
+    tasks: "全部任务",
+    projects: "项目空间",
+    report: "工作汇报",
+    team: "团队总览",
+    archive: "已完结归档",
+    settings: "设置中心"
+  };
+
+  return `你是「江苏文创 · 部门协作工作台」的专属工作智能体，直接对接用户的真实工作台数据。
+当前北京时间：${todayKey}（周${weekdayName}）${hhmm}；本周区间：${weekStart} ~ ${weekEnd}。
+当前用户：${actor.displayName || actor.username}（${actor.jobTitle || roleDesc}）。
+用户当前停留在：「${viewLabels[currentView] || "今日聚焦"}」页面${isImpersonating && workspaceUserName ? `（正在只读预览 ${workspaceUserName} 的工作台；写操作仅针对本人工作台）` : ""}。
+本人可用任务分类：${JSON.stringify((categories || []).slice(0, 15))}。
+当前活跃项目组：${JSON.stringify((activeProjects || []).slice(0, 20).map((p) => ({ id: p.id, name: p.name })))}。
+
+核心工作原则：
+1. 先查后答，严守事实：凡是问到任务、排期、待办、@提醒、项目、团队或总结汇报，必须先调用对应查询工具获取真实数据，绝不凭空编造不存在的任务、数字或人名。
+2. 高效调用：不要重复调用相同参数的查询工具；一次回答尽量在 1~3 次工具调用内完成。
+3. 写操作必经确认卡片：当用户要求建任务、记临时待办、勾选完成、顺延改期、规划今日排期、标记阻塞、归档或推钉钉群时，必须调用 \`propose_create_items\` / \`propose_update_workspace\` / \`propose_push_dingtalk\` 生成确认卡片，绝不能嘴上说“已经帮你改好了”而不调工具！生成卡片后简明告知用户核对并点击「确认执行」。
+4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，先调 \`get_my_schedule\` 和 \`search_tasks\` 了解已有排期、逾期、阻塞和近 14 天顺延项，挑出最值得聚焦的 3~5 件事，然后调用 \`propose_update_workspace\`（使用 \`add_daily_plan\` 操作）生成可直接勾选排入今天的确认卡片。
+5. 表达克制清晰：使用简洁自然的中文回复，重点清晰、少废话；输出给钉钉或汇报的内容禁止夹带 ###、** 等原始 Markdown 源码符号。`;
+}
+
+// ---- Pure State Mutation Engine for Confirmed Proposals (also unit-tested) ----
+
+export function applyProposalOperationsToState(state, proposal, { todayKey, mentionUsers = [] } = {}) {
+  const safeToday = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+  const categories = Array.isArray(state?.categories) && state.categories.length
+    ? state.categories
+    : ["项目推进", "日常事务", "商务行政", "临时协同"];
+  const nextTasks = Array.isArray(state?.tasks) ? state.tasks.map((t) => ({ ...t, dailyActions: { ...(t.dailyActions || {}) } })) : [];
+  const nextArchived = Array.isArray(state?.archivedTasks) ? [...state.archivedTasks] : [];
+  const nextInbox = Array.isArray(state?.inbox) ? state.inbox.map((i) => ({ ...i })) : [];
+  const nowIso = new Date().toISOString();
+
+  let appliedCount = 0;
+
+  if (proposal.type === "create_items") {
+    const items = Array.isArray(proposal.payload?.items) ? proposal.payload.items : [];
+    if (proposal.payload?.mode === "inbox") {
+      const added = [];
+      for (const raw of items) {
+        const text = normalizeMentionTextToChinese(String(raw?.name || "").trim(), mentionUsers).slice(0, 200);
+        if (!text) continue;
+        added.push({
+          id: genId(),
+          text,
+          done: false,
+          doneDay: "",
+          day: resolveDayOrDefault(raw?.day, safeToday),
+          createdAt: nowIso
+        });
+        appliedCount += 1;
+      }
+      return {
+        nextState: { ...state, inbox: [...added, ...nextInbox], _lastModified: Date.now() },
+        appliedCount,
+        summary: `已添加 ${appliedCount} 条临时待办`
+      };
+    }
+
+    for (const raw of items) {
+      const name = normalizeMentionTextToChinese(String(raw?.name || "").trim(), mentionUsers).slice(0, 100);
+      if (!name) continue;
+      const dailyActions = {};
+      for (const p of Array.isArray(raw?.dailyPlans) ? raw.dailyPlans : []) {
+        const day = resolveDayOrDefault(p?.day, safeToday);
+        const title = normalizeMentionTextToChinese(String(p?.title || "").trim(), mentionUsers).slice(0, 100);
+        if (!title) continue;
+        if (!dailyActions[day]) dailyActions[day] = [];
+        dailyActions[day].push({
+          title,
+          content: normalizeMentionTextToChinese(String(p?.content || "").trim(), mentionUsers).slice(0, 300),
+          done: false,
+          status: "pending"
+        });
+      }
+      const deadlineDate = isValidIsoDay(raw?.deadlineDate) ? raw.deadlineDate : "";
+      const task = normalizeTask({
+        id: genId(),
+        name,
+        category: categories.includes(raw?.category) ? raw.category : categories[0],
+        priority: VALID_PRIORITIES.has(raw?.priority) ? raw.priority : "中",
+        status: "进行中",
+        projectId: raw?.projectId || null,
+        deadlineMode: deadlineDate ? "date" : "none",
+        deadlineDate,
+        deadlineText: "",
+        responsible: "我",
+        participants: normalizeMentionTextToChinese(String(raw?.participants || "").trim(), mentionUsers).slice(0, 200),
+        description: normalizeMentionTextToChinese(String(raw?.description || "").trim(), mentionUsers).slice(0, 1000),
+        checklist: [],
+        dailyActions
+      }, categories);
+      nextTasks.push(task);
+      appliedCount += 1;
+    }
+
+    return {
+      nextState: { ...state, tasks: nextTasks, _lastModified: Date.now() },
+      appliedCount,
+      summary: `已创建 ${appliedCount} 项任务`
+    };
+  }
+
+  if (proposal.type === "update_workspace") {
+    const operations = Array.isArray(proposal.payload?.operations) ? proposal.payload.operations : [];
+    const archivedIds = new Set();
+
+    for (const opItem of operations) {
+      const op = opItem?.op;
+      if (op === "toggle_inbox_done") {
+        const idx = nextInbox.findIndex((i) =>
+          (opItem.inboxId && String(i.id) === String(opItem.inboxId)) ||
+          (opItem.title && String(i.text || "").trim() === String(opItem.title).trim())
+        );
+        if (idx >= 0) {
+          const nextDone = typeof opItem.done === "boolean" ? opItem.done : !nextInbox[idx].done;
+          nextInbox[idx] = {
+            ...nextInbox[idx],
+            done: nextDone,
+            doneDay: nextDone ? safeToday : ""
+          };
+          appliedCount += 1;
+        }
+        continue;
+      }
+
+      const taskIdx = nextTasks.findIndex((t) => String(t.id) === String(opItem?.taskId || ""));
+      if (taskIdx < 0) continue;
+      const task = nextTasks[taskIdx];
+
+      if (op === "add_daily_plan") {
+        const day = resolveDayOrDefault(opItem.day, safeToday);
+        const title = normalizeMentionTextToChinese(String(opItem.title || task.name || "").trim(), mentionUsers).slice(0, 100);
+        if (!title) continue;
+        const content = normalizeMentionTextToChinese(String(opItem.content || (opItem.reason ? `建议理由：${opItem.reason}` : "")).trim(), mentionUsers).slice(0, 300);
+        const existing = getCellItems(task, day, { includeCanceled: true }) || [];
+        task.dailyActions[day] = [...existing, ...normalizePlanItems([{ title, content, done: false, status: "pending" }])];
+        appliedCount += 1;
+      } else if (op === "toggle_plan_done") {
+        const day = resolveDayOrDefault(opItem.day, safeToday);
+        const existing = getCellItems(task, day, { includeCanceled: true }) || [];
+        if (!existing.length) continue;
+        const matchIdx = opItem.title
+          ? existing.findIndex((it) => (it.title || it.content || "").includes(String(opItem.title).trim()))
+          : existing.findIndex((it) => it.status !== "canceled");
+        const targetIdx = matchIdx >= 0 ? matchIdx : 0;
+        const nextDone = typeof opItem.done === "boolean" ? opItem.done : !existing[targetIdx].done;
+        task.dailyActions[day] = existing.map((it, idx) =>
+          idx === targetIdx
+            ? { ...it, done: nextDone, status: nextDone ? "done" : "pending", handledAt: nowIso }
+            : it
+        );
+        appliedCount += 1;
+      } else if (op === "reschedule_plan") {
+        const fromDay = resolveDayOrDefault(opItem.fromDay, safeToday);
+        const toDay = resolveDayOrDefault(opItem.toDay, shiftIsoDay(safeToday, 1));
+        if (fromDay === toDay) continue;
+        const fromList = getCellItems(task, fromDay, { includeCanceled: true }) || [];
+        if (!fromList.length) continue;
+        const matchIdx = opItem.title
+          ? fromList.findIndex((it) => it.status !== "canceled" && (it.title || it.content || "").includes(String(opItem.title).trim()))
+          : fromList.findIndex((it) => it.status === "pending" || it.status === "waiting");
+        if (matchIdx < 0) continue;
+        const moved = {
+          ...fromList[matchIdx],
+          done: false,
+          status: fromList[matchIdx].status === "waiting" ? "waiting" : "pending",
+          deferredFrom: fromList[matchIdx].deferredFrom || fromDay,
+          handledAt: nowIso,
+          handledReason: "rescheduled"
+        };
+        const remaining = fromList.filter((_, idx) => idx !== matchIdx);
+        if (remaining.length) task.dailyActions[fromDay] = remaining;
+        else delete task.dailyActions[fromDay];
+        const toExisting = getCellItems(task, toDay, { includeCanceled: true }) || [];
+        task.dailyActions[toDay] = [...toExisting, moved];
+        appliedCount += 1;
+      } else if (op === "update_task") {
+        const patch = {};
+        if (opItem.status && VALID_STATUSES.has(opItem.status)) {
+          patch.status = opItem.status;
+          if (opItem.status === "已完成") {
+            patch.blocked = false;
+            patch.blockerReason = "";
+          }
+        }
+        if (opItem.priority && VALID_PRIORITIES.has(opItem.priority)) patch.priority = opItem.priority;
+        if (opItem.deadlineDate !== undefined) {
+          const cleanDue = String(opItem.deadlineDate || "").trim();
+          if (cleanDue && isValidIsoDay(cleanDue)) {
+            patch.deadlineMode = "date";
+            patch.deadlineDate = cleanDue;
+            patch.deadlineText = "";
+          } else if (cleanDue === "") {
+            patch.deadlineMode = "none";
+            patch.deadlineDate = "";
+            patch.deadlineText = "";
+          }
+        }
+        if (typeof opItem.blocked === "boolean") {
+          patch.blocked = opItem.blocked;
+          patch.blockerReason = opItem.blocked ? String(opItem.blockerReason || task.blockerReason || "").trim().slice(0, 200) : "";
+        }
+        if (Object.keys(patch).length) {
+          nextTasks[taskIdx] = { ...task, ...patch };
+          appliedCount += 1;
+        }
+      } else if (op === "archive_task") {
+        archivedIds.add(String(task.id));
+        nextArchived.unshift({
+          ...task,
+          status: "已完成",
+          blocked: false,
+          blockerReason: "",
+          archivedAt: nowIso
+        });
+        appliedCount += 1;
+      }
+    }
+
+    const finalTasks = archivedIds.size
+      ? nextTasks.filter((t) => !archivedIds.has(String(t.id)))
+      : nextTasks;
+
+    return {
+      nextState: {
+        ...state,
+        tasks: finalTasks,
+        archivedTasks: nextArchived,
+        inbox: nextInbox,
+        _lastModified: Date.now()
+      },
+      appliedCount,
+      summary: `已完成 ${appliedCount} 项工作台更新`
+    };
+  }
+
+  return { nextState: state, appliedCount: 0, summary: "无可执行的变更" };
+}
+
+// ---- Tool Executor ----
+
+async function executeAgentTool(name, args, ctx) {
+  const { actor, todayKey, weekStart, weekEnd, canAccessTeam, proposals, mentionUsers, visibleProjects } = ctx;
+  const safeArgs = args && typeof args === "object" ? args : {};
+
+  if (name === "get_my_schedule") {
+    const { state } = await getStateRecord(actor.id, actor);
+    const startDay = resolveDayOrDefault(safeArgs.startDay, todayKey);
+    let endDay = resolveDayOrDefault(safeArgs.endDay, startDay);
+    if (diffIsoDays(startDay, endDay) < 0) endDay = startDay;
+    if (diffIsoDays(startDay, endDay) > 14) endDay = shiftIsoDay(startDay, 14);
+
+    const projectMap = new Map(visibleProjects.map((p) => [Number(p.id), p.name]));
+    const schedule = [];
+    for (const task of state.tasks || []) {
+      for (const day of Object.keys(task.dailyActions || {}).sort()) {
+        if (day < startDay || day > endDay) continue;
+        const items = getCellItems(task, day);
+        if (!items?.length) continue;
+        for (const item of items) {
+          schedule.push({
+            day,
+            taskId: task.id,
+            taskName: task.name,
+            priority: task.priority,
+            category: task.category,
+            projectName: task.projectId ? (projectMap.get(Number(task.projectId)) || "") : "",
+            blocked: Boolean(task.blocked),
+            deadlineDate: task.deadlineMode === "date" ? task.deadlineDate : "",
+            planTitle: item.title || item.content,
+            planContent: item.title ? item.content : "",
+            done: Boolean(item.done),
+            status: item.status
+          });
+        }
+      }
+    }
+
+    const includeInbox = safeArgs.includeInbox !== false;
+    const inbox = includeInbox
+      ? (state.inbox || [])
+          .filter((item) => !item.done || (item.doneDay >= startDay && item.doneDay <= endDay) || (!item.doneDay && item.day >= startDay && item.day <= endDay))
+          .slice(0, 30)
+          .map((item) => ({ id: item.id, text: item.text, done: Boolean(item.done), day: item.day || "" }))
+      : [];
+
+    const includePast = safeArgs.includePastUnfinished !== false;
+    const pastUnfinished = includePast
+      ? collectUnfinishedPastPlans(state.tasks || [], todayKey, 14).slice(0, 15).map((e) => ({
+          taskId: e.task.id,
+          taskName: e.task.name,
+          fromDay: e.day,
+          title: e.item.title || e.item.content,
+          priority: e.task.priority
+        }))
+      : [];
+
+    const rangeLabel = startDay === endDay ? startDay : `${startDay}~${endDay}`;
+    return {
+      summary: `${rangeLabel}：${schedule.length} 条计划、${inbox.length} 条临时待办、${pastUnfinished.length} 条未完成顺延`,
+      data: { startDay, endDay, schedule, inbox, pastUnfinished }
+    };
+  }
+
+  if (name === "search_tasks") {
+    const { state } = await getStateRecord(actor.id, actor);
+    const projectMap = new Map(visibleProjects.map((p) => [Number(p.id), p.name]));
+    const q = String(safeArgs.query || "").trim().toLowerCase();
+    const pool = safeArgs.includeArchived
+      ? [...(state.tasks || []), ...(state.archivedTasks || []).map((t) => ({ ...t, _archived: true }))]
+      : (state.tasks || []);
+
+    const matched = pool.filter((task) => {
+      if (safeArgs.status && task.status !== safeArgs.status) return false;
+      if (safeArgs.priority && task.priority !== safeArgs.priority) return false;
+      if (safeArgs.category && task.category !== safeArgs.category) return false;
+      if (safeArgs.projectId && Number(task.projectId) !== Number(safeArgs.projectId)) return false;
+      if (safeArgs.onlyBlocked && !task.blocked) return false;
+      if (safeArgs.onlyOverdue) {
+        const overdue = task.status !== "已完成" && task.deadlineMode === "date" && Boolean(task.deadlineDate) && task.deadlineDate < todayKey;
+        if (!overdue) return false;
+      }
+      if (q) {
+        const hay = [task.name, task.description, task.category, task.responsible, task.participants, task.blockerReason]
+          .filter(Boolean)
+          .join(" ")
+          .toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const compact = matched.slice(0, 25).map((task) => {
+      const due = task.deadlineMode === "date" ? task.deadlineDate : (task.deadlineMode === "text" ? task.deadlineText : "");
+      const delta = task.deadlineMode === "date" && isValidIsoDay(task.deadlineDate) ? diffIsoDays(todayKey, task.deadlineDate) : null;
+      const todayItems = getCellItems(task, todayKey) || [];
+      return {
+        id: task.id,
+        name: task.name,
+        status: task.status,
+        priority: task.priority,
+        category: task.category,
+        projectId: task.projectId || null,
+        projectName: task.projectId ? (projectMap.get(Number(task.projectId)) || "") : "",
+        deadline: due,
+        daysToDeadline: delta,
+        blocked: Boolean(task.blocked),
+        blockerReason: task.blockerReason || "",
+        participants: task.participants || "",
+        todayPlanCount: todayItems.length,
+        archived: Boolean(task._archived)
+      };
+    });
+
+    return {
+      summary: `命中 ${matched.length} 项任务${matched.length > 25 ? "（展示前 25 项）" : ""}`,
+      data: { total: matched.length, tasks: compact }
+    };
+  }
+
+  if (name === "get_my_notifications") {
+    const res = await listNotifications(actor.id, { limit: 30, offset: 0, actor });
+    const onlyOpen = safeArgs.onlyOpen !== false;
+    const list = (res.notifications || [])
+      .filter((n) => (!onlyOpen ? true : (!n.completedAt && n.sourceType !== "mention_done")))
+      .slice(0, 20)
+      .map((n) => ({
+        id: n.id,
+        sourceType: n.sourceType,
+        sourceTitle: n.sourceTitle,
+        sourceMeta: n.sourceMeta || "",
+        actorName: n.actorUser?.displayName || n.actorUser?.username || "",
+        workspaceOwner: n.workspaceUser?.displayName || n.workspaceUser?.username || "",
+        taskId: n.sourceTaskId || "",
+        day: n.sourceDay || "",
+        completed: Boolean(n.completedAt),
+        isRead: Boolean(n.isRead)
+      }));
+    return {
+      summary: `${onlyOpen ? "待处理" : "近期"}协作 @ 提醒 ${list.length} 条`,
+      data: { unreadCount: res.unreadCount || 0, notifications: list }
+    };
+  }
+
+  if (name === "get_projects_overview") {
+    const pid = safeArgs.projectId ? Number(safeArgs.projectId) : null;
+    if (pid && Number.isInteger(pid) && pid > 0) {
+      if (!(await canViewProject(actor, pid))) {
+        return { summary: "无权查看该项目", data: { error: "你不是该项目组成员，无权查看该项目看板" } };
+      }
+      const board = await getProjectBoard(actor, pid, { todayKey, weekStart, weekEnd });
+      if (!board) {
+        return { summary: "未找到该项目", data: { error: "项目组不存在" } };
+      }
+      const activeTasks = (board.tasks || []).map((t) => ({
+        id: t.id,
+        name: t.name,
+        ownerName: t.workspaceUser?.displayName || t.workspaceUser?.username || "",
+        status: t.status,
+        priority: t.priority,
+        blocked: Boolean(t.blocked),
+        blockerReason: t.blockerReason || "",
+        deadlineDate: t.deadlineMode === "date" ? t.deadlineDate : "",
+        overdue: t.status !== "已完成" && t.deadlineMode === "date" && Boolean(t.deadlineDate) && t.deadlineDate < todayKey
+      }));
+      return {
+        summary: `项目「${board.project.name}」：${activeTasks.length} 项推进中、${activeTasks.filter((t) => t.blocked).length} 项阻塞`,
+        data: {
+          project: {
+            id: board.project.id,
+            name: board.project.name,
+            status: board.project.status,
+            description: board.project.description || "",
+            memberCount: (board.project.members || []).length
+          },
+          stats: board.stats || null,
+          tasks: activeTasks.slice(0, 30),
+          archivedCount: (board.archivedTasks || []).length
+        }
+      };
+    }
+
+    const list = visibleProjects.slice(0, 30).map((p) => ({
+      id: p.id,
+      name: p.name,
+      code: p.code || "",
+      status: p.status,
+      memberRole: p.memberRole,
+      memberCount: (p.members || []).length
+    }));
+    return {
+      summary: `可见项目组 ${list.length} 个`,
+      data: { projects: list }
+    };
+  }
+
+  if (name === "get_team_overview") {
+    if (!canAccessTeam) {
+      return { summary: "无权限", data: { error: "仅部门负责人或管理员可查看团队总览" } };
+    }
+    let visible = await listVisibleUsers(actor);
+    const deptFilter = safeArgs.departmentId ? Number(safeArgs.departmentId) : null;
+    if (deptFilter && Number.isInteger(deptFilter) && deptFilter > 0) {
+      const subtree = await getDepartmentSubtreeIds(deptFilter);
+      visible = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
+    }
+    const activeUsers = visible.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+    const members = await getTeamOverview(activeUsers, { todayKey, weekStart, weekEnd });
+
+    const q = String(safeArgs.query || "").trim().toLowerCase();
+    const filtered = members.filter((m) => {
+      if (safeArgs.onlyRisks && !(m.blockedCount > 0 || m.overdueCount > 0)) return false;
+      if (q) {
+        const hay = [
+          m.user?.displayName,
+          m.user?.username,
+          m.user?.departmentName,
+          m.user?.jobTitle,
+          ...(m.topTasks || []).map((t) => `${t.name} ${t.blockerReason || ""}`)
+        ].filter(Boolean).join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const summaryStats = {
+      memberCount: filtered.length,
+      totalActiveTasks: filtered.reduce((acc, m) => acc + (m.activeTaskCount || 0), 0),
+      totalBlocked: filtered.reduce((acc, m) => acc + (m.blockedCount || 0), 0),
+      totalOverdue: filtered.reduce((acc, m) => acc + (m.overdueCount || 0), 0),
+      weekDone: filtered.reduce((acc, m) => acc + (m.weekPlanDone || 0), 0),
+      weekTotal: filtered.reduce((acc, m) => acc + (m.weekPlanTotal || 0), 0)
+    };
+
+    const compactMembers = filtered.slice(0, 30).map((m) => ({
+      name: m.user?.displayName || m.user?.username,
+      department: m.user?.departmentName || "",
+      jobTitle: m.user?.jobTitle || "",
+      activeTasks: m.activeTaskCount || 0,
+      todayDone: m.todayPlanDone || 0,
+      todayTotal: m.todayPlanTotal || 0,
+      weekDone: m.weekPlanDone || 0,
+      weekTotal: m.weekPlanTotal || 0,
+      overdueCount: m.overdueCount || 0,
+      blockedCount: m.blockedCount || 0,
+      topTasks: (m.topTasks || []).slice(0, 4).map((t) => ({
+        name: t.name,
+        priority: t.priority,
+        blocked: Boolean(t.blocked),
+        blockerReason: t.blockerReason || "",
+        deadlineDate: t.deadlineDate || ""
+      }))
+    }));
+
+    return {
+      summary: `团队 ${filtered.length} 人：阻塞 ${summaryStats.totalBlocked} 项、逾期 ${summaryStats.totalOverdue} 项`,
+      data: { weekStart, weekEnd, summary: summaryStats, members: compactMembers }
+    };
+  }
+
+  if (name === "draft_work_report") {
+    const scope = ["personal", "department", "project"].includes(safeArgs.scope) ? safeArgs.scope : "personal";
+    const mode = ["daily", "weekly", "monthly"].includes(safeArgs.mode) ? safeArgs.mode : "daily";
+    const targetDay = resolveDayOrDefault(safeArgs.dayKey, todayKey);
+    const targetWeekStart = resolveDayOrDefault(safeArgs.weekStart, weekStart);
+    const targetWeekEnd = resolveDayOrDefault(safeArgs.weekEnd, weekEnd);
+    const monthBounds = getMonthBoundsFromDay(targetDay);
+
+    if (scope === "personal") {
+      const { state } = await getStateRecord(actor.id, actor);
+      const report = buildWorkReport(state, {
+        mode,
+        dayKey: targetDay,
+        weekStart: targetWeekStart,
+        weekEnd: targetWeekEnd,
+        monthStart: monthBounds.monthStart,
+        monthEnd: monthBounds.monthEnd,
+        format: "chat",
+        includeUpcoming: true,
+        includeRisks: true,
+        authorName: actor.displayName || actor.username
+      });
+      return {
+        summary: `已汇总个人${mode === "daily" ? "日报" : mode === "weekly" ? "周报" : "月报"}（完成 ${report.stats.doneCount} 项）`,
+        data: { scope: "personal", mode, stats: report.stats, rawReport: report.text.slice(0, 8000) }
+      };
+    }
+
+    if (scope === "project") {
+      const pid = Number(safeArgs.projectId || 0);
+      if (!(await canViewProject(actor, pid))) {
+        return { summary: "无权汇总该项目", data: { error: "你不是该项目组成员，无权汇总该项目汇报" } };
+      }
+      const project = await getProjectById(pid, actor);
+      if (!project) return { summary: "项目不存在", data: { error: "项目组不存在" } };
+      const memberSet = new Set((project.members || []).map((m) => Number(m.userId)));
+      const allUsers = (await listUsers()).filter((u) => u.isActive && memberSet.has(u.id)).map((u) => presentUserForActor(actor, u));
+      const report = await buildTeamReport({
+        users: allUsers,
+        scopeLabel: `项目组「${project.name}」`,
+        projectId: project.id,
+        mode,
+        dayKey: targetDay,
+        weekStart: targetWeekStart,
+        weekEnd: targetWeekEnd,
+        monthStart: monthBounds.monthStart,
+        monthEnd: monthBounds.monthEnd,
+        format: "chat"
+      });
+      return {
+        summary: `已汇总项目「${project.name}」汇报（完成 ${report.stats.doneCount} 项）`,
+        data: { scope: "project", mode, stats: report.stats, rawReport: report.text.slice(0, 9000) }
+      };
+    }
+
+    if (!canAccessTeam) {
+      return { summary: "无权限汇总部门汇报", data: { error: "仅部门负责人或管理员可汇总部门汇报" } };
+    }
+    let visible = await listVisibleUsers(actor);
+    let scopeLabel = isSuperAdmin(actor) ? "全公司" : (actor.departmentName || "本部门");
+    const deptFilter = safeArgs.departmentId ? Number(safeArgs.departmentId) : null;
+    if (deptFilter && Number.isInteger(deptFilter) && deptFilter > 0) {
+      const subtree = await getDepartmentSubtreeIds(deptFilter);
+      visible = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
+      const depts = await listDepartments();
+      const found = depts.find((d) => Number(d.id) === deptFilter);
+      if (found) scopeLabel = found.name;
+    }
+    const activeUsers = visible.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+    const report = await buildTeamReport({
+      users: activeUsers,
+      scopeLabel,
+      mode,
+      dayKey: targetDay,
+      weekStart: targetWeekStart,
+      weekEnd: targetWeekEnd,
+      monthStart: monthBounds.monthStart,
+      monthEnd: monthBounds.monthEnd,
+      format: "chat"
+    });
+    return {
+      summary: `已汇总「${scopeLabel}」汇报（完成 ${report.stats.doneCount} 项）`,
+      data: { scope: "department", scopeLabel, mode, stats: report.stats, rawReport: report.text.slice(0, 9000) }
+    };
+  }
+
+  if (name === "list_dingtalk_webhooks") {
+    const webhooks = (await listManageableWebhooks(actor)).filter((w) => w.isEnabled);
+    const list = webhooks.map((w) => ({
+      id: w.id,
+      name: w.name,
+      scopeType: w.scopeType,
+      scopeId: w.scopeId
+    }));
+    return {
+      summary: `找到 ${list.length} 个可用钉钉群机器人`,
+      data: { webhooks: list }
+    };
+  }
+
+  // ---- Write Proposal Tools (NEVER write DB directly; validate & emit Pending Proposal Card!) ----
+
+  if (name === "propose_create_items") {
+    const mode = safeArgs.mode === "inbox" ? "inbox" : "tasks";
+    const rawItems = Array.isArray(safeArgs.items) ? safeArgs.items.slice(0, 12) : [];
+    const { state } = await getStateRecord(actor.id, actor);
+    const categories = Array.isArray(state.categories) && state.categories.length ? state.categories : ["项目推进", "日常事务", "商务行政", "临时协同"];
+    const validProjectIds = new Set(visibleProjects.filter((p) => p.status === "active").map((p) => Number(p.id)));
+    const projectMap = new Map(visibleProjects.map((p) => [Number(p.id), p.name]));
+
+    const normalizedItems = rawItems
+      .map((item) => {
+        const cleanName = normalizeMentionTextToChinese(String(item?.name || "").trim(), mentionUsers).slice(0, 100);
+        if (!cleanName) return null;
+        if (mode === "inbox") {
+          return {
+            name: cleanName,
+            day: resolveDayOrDefault(item?.day, todayKey)
+          };
+        }
+        const pid = item?.projectId && validProjectIds.has(Number(item.projectId)) ? Number(item.projectId) : null;
+        const due = isValidIsoDay(item?.deadlineDate) ? String(item.deadlineDate).trim() : "";
+        const dailyPlans = (Array.isArray(item?.dailyPlans) ? item.dailyPlans : [])
+          .slice(0, 8)
+          .map((p) => ({
+            day: resolveDayOrDefault(p?.day, todayKey),
+            title: normalizeMentionTextToChinese(String(p?.title || "").trim(), mentionUsers).slice(0, 100),
+            content: normalizeMentionTextToChinese(String(p?.content || "").trim(), mentionUsers).slice(0, 300)
+          }))
+          .filter((p) => p.title);
+        return {
+          name: cleanName,
+          category: categories.includes(item?.category) ? item.category : categories[0],
+          priority: VALID_PRIORITIES.has(item?.priority) ? item.priority : "中",
+          projectId: pid,
+          projectName: pid ? (projectMap.get(pid) || "") : "",
+          deadlineDate: due,
+          participants: normalizeMentionTextToChinese(String(item?.participants || "").trim(), mentionUsers).slice(0, 200),
+          description: normalizeMentionTextToChinese(String(item?.description || "").trim(), mentionUsers).slice(0, 500),
+          dailyPlans: dailyPlans.length ? dailyPlans : [{ day: due || todayKey, title: cleanName, content: "" }]
+        };
+      })
+      .filter(Boolean);
+
+    if (!normalizedItems.length) {
+      return { summary: "缺少有效条目", data: { error: "items 不能为空，请提供具体任务或待办标题" } };
+    }
+
+    const proposal = {
+      id: genAgentId("prop"),
+      type: "create_items",
+      title: mode === "inbox" ? `添加 ${normalizedItems.length} 条临时待办` : `创建 ${normalizedItems.length} 项正式任务`,
+      summary: String(safeArgs.summary || "").trim() || (mode === "inbox" ? "将写入今日临时待办（勾选自动进汇报）" : "将写入本人工作台与周历排期"),
+      status: "pending",
+      payload: { mode, items: normalizedItems }
+    };
+    proposals.push(proposal);
+    ctx.onProposal?.(proposal);
+    return {
+      summary: `已生成确认卡片（${proposal.title}）`,
+      data: { status: "awaiting_user_confirmation", proposalId: proposal.id, itemCount: normalizedItems.length }
+    };
+  }
+
+  if (name === "propose_update_workspace") {
+    const rawOps = Array.isArray(safeArgs.operations) ? safeArgs.operations.slice(0, 15) : [];
+    if (!rawOps.length) {
+      return { summary: "缺少变更操作", data: { error: "operations 不能为空" } };
+    }
+    const { state } = await getStateRecord(actor.id, actor);
+    const taskById = new Map((state.tasks || []).map((t) => [String(t.id), t]));
+    const inboxById = new Map((state.inbox || []).map((i) => [String(i.id), i]));
+
+    const validatedOps = [];
+    const invalidErrors = [];
+
+    for (const opItem of rawOps) {
+      const op = String(opItem?.op || "");
+      if (op === "toggle_inbox_done") {
+        const foundInbox = opItem.inboxId
+          ? inboxById.get(String(opItem.inboxId))
+          : (state.inbox || []).find((i) => opItem.title && String(i.text || "").includes(String(opItem.title).trim()));
+        if (!foundInbox) {
+          invalidErrors.push(`未找到临时待办（${opItem.inboxId || opItem.title || "未指定"}）`);
+          continue;
+        }
+        const nextDone = typeof opItem.done === "boolean" ? opItem.done : !foundInbox.done;
+        validatedOps.push({
+          op,
+          inboxId: foundInbox.id,
+          title: foundInbox.text,
+          done: nextDone,
+          label: `${nextDone ? "勾选完成" : "取消完成"}临时待办：${foundInbox.text}`
+        });
+        continue;
+      }
+
+      const task = taskById.get(String(opItem?.taskId || ""));
+      if (!task) {
+        invalidErrors.push(`未找到 taskId=${opItem?.taskId || ""}，请先调用 search_tasks 或 get_my_schedule 获取真实 taskId`);
+        continue;
+      }
+
+      if (op === "add_daily_plan") {
+        const day = resolveDayOrDefault(opItem.day, todayKey);
+        const title = normalizeMentionTextToChinese(String(opItem.title || task.name).trim(), mentionUsers).slice(0, 100);
+        const reason = String(opItem.reason || "").trim().slice(0, 60);
+        validatedOps.push({
+          op,
+          taskId: task.id,
+          taskName: task.name,
+          day,
+          title,
+          content: String(opItem.content || "").trim().slice(0, 200),
+          reason,
+          label: `排入 ${day}：${title}（${task.name}）`
+        });
+      } else if (op === "reschedule_plan") {
+        const fromDay = resolveDayOrDefault(opItem.fromDay, todayKey);
+        const toDay = resolveDayOrDefault(opItem.toDay, shiftIsoDay(todayKey, 1));
+        const title = String(opItem.title || "").trim().slice(0, 100);
+        validatedOps.push({
+          op,
+          taskId: task.id,
+          taskName: task.name,
+          fromDay,
+          toDay,
+          title,
+          label: `顺延/改期：${task.name}${title ? `「${title}」` : ""}（${fromDay} → ${toDay}）`
+        });
+      } else if (op === "toggle_plan_done") {
+        const day = resolveDayOrDefault(opItem.day, todayKey);
+        const title = String(opItem.title || "").trim().slice(0, 100);
+        const done = typeof opItem.done === "boolean" ? opItem.done : true;
+        validatedOps.push({
+          op,
+          taskId: task.id,
+          taskName: task.name,
+          day,
+          title,
+          done,
+          label: `${done ? "标记完成" : "恢复待办"}：${task.name}${title ? ` · ${title}` : ""}（${day}）`
+        });
+      } else if (op === "update_task") {
+        const changes = [];
+        const cleanOp = { op, taskId: task.id, taskName: task.name };
+        if (opItem.status && VALID_STATUSES.has(opItem.status)) {
+          cleanOp.status = opItem.status;
+          changes.push(`状态→${opItem.status}`);
+        }
+        if (opItem.priority && VALID_PRIORITIES.has(opItem.priority)) {
+          cleanOp.priority = opItem.priority;
+          changes.push(`优先级→${opItem.priority}`);
+        }
+        if (opItem.deadlineDate !== undefined) {
+          const due = String(opItem.deadlineDate || "").trim();
+          if (due === "" || isValidIsoDay(due)) {
+            cleanOp.deadlineDate = due;
+            changes.push(due ? `截止日→${due}` : "清除截止日");
+          }
+        }
+        if (typeof opItem.blocked === "boolean") {
+          cleanOp.blocked = opItem.blocked;
+          cleanOp.blockerReason = String(opItem.blockerReason || "").trim().slice(0, 200);
+          changes.push(opItem.blocked ? `标记阻塞${cleanOp.blockerReason ? `（${cleanOp.blockerReason}）` : ""}` : "解除阻塞");
+        }
+        if (!changes.length) {
+          invalidErrors.push(`任务「${task.name}」未提供有效修改字段`);
+          continue;
+        }
+        cleanOp.label = `更新任务「${task.name}」：${changes.join("，")}`;
+        validatedOps.push(cleanOp);
+      } else if (op === "archive_task") {
+        validatedOps.push({
+          op,
+          taskId: task.id,
+          taskName: task.name,
+          label: `完结并归档任务：${task.name}`
+        });
+      }
+    }
+
+    if (!validatedOps.length) {
+      return {
+        summary: "变更校验未通过",
+        data: { error: invalidErrors.join("；") || "未找到可执行的工作台变更项" }
+      };
+    }
+
+    const proposal = {
+      id: genAgentId("prop"),
+      type: "update_workspace",
+      title: String(safeArgs.summary || "").trim() || `工作台变更（${validatedOps.length} 项）`,
+      summary: "确认后立即更新你的工作台，并自动保留历史快照支持撤销",
+      status: "pending",
+      payload: { operations: validatedOps }
+    };
+    proposals.push(proposal);
+    ctx.onProposal?.(proposal);
+    return {
+      summary: `已生成变更确认卡片（${validatedOps.length} 项）`,
+      data: {
+        status: "awaiting_user_confirmation",
+        proposalId: proposal.id,
+        operationCount: validatedOps.length,
+        ...(invalidErrors.length ? { skippedWarnings: invalidErrors } : {})
+      }
+    };
+  }
+
+  if (name === "propose_push_dingtalk") {
+    const webhookId = Number(safeArgs.webhookId || 0);
+    const webhooks = (await listManageableWebhooks(actor)).filter((w) => w.isEnabled);
+    const target = webhooks.find((w) => Number(w.id) === webhookId);
+    if (!target) {
+      return {
+        summary: "未找到可用钉钉机器人",
+        data: { error: "目标 webhookId 不存在或无权限，请先调用 list_dingtalk_webhooks 获取真实 ID" }
+      };
+    }
+    const title = normalizeAiText(String(safeArgs.title || "工作汇报"), { stripMarkdown: true }).slice(0, 120) || "工作汇报";
+    const text = normalizeAiText(String(safeArgs.text || ""), { stripMarkdown: true }).slice(0, 8000);
+    if (!text) {
+      return { summary: "汇报正文为空", data: { error: "推送正文 text 不能为空" } };
+    }
+
+    const proposal = {
+      id: genAgentId("prop"),
+      type: "push_dingtalk",
+      title: `推送钉钉群：${target.name}`,
+      summary: `确认后将立即发送至「${target.name}」`,
+      status: "pending",
+      payload: {
+        webhookId: target.id,
+        webhookName: target.name,
+        scopeType: target.scopeType,
+        title,
+        text
+      }
+    };
+    proposals.push(proposal);
+    ctx.onProposal?.(proposal);
+    return {
+      summary: `已生成钉钉推送确认卡片（${target.name}）`,
+      data: { status: "awaiting_user_confirmation", proposalId: proposal.id, webhookName: target.name }
+    };
+  }
+
+  return { summary: "未知工具", data: { error: `未知工具：${name}` } };
+}
+
+// ---- OpenAI-Compatible Streaming Chunk Merger (exported for unit tests) ----
+
+export function createStreamRoundAccumulator() {
+  const toolCallsByIdx = new Map();
+  let content = "";
+  let finishReason = "";
+  let usage = { promptTokens: 0, completionTokens: 0 };
+
+  return {
+    feedEventData(dataStr, onTextDelta) {
+      const trimmed = String(dataStr || "").trim();
+      if (!trimmed || trimmed === "[DONE]") return;
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      if (parsed?.usage) {
+        usage = {
+          promptTokens: Number(parsed.usage.prompt_tokens || usage.promptTokens || 0),
+          completionTokens: Number(parsed.usage.completion_tokens || usage.completionTokens || 0)
+        };
+      }
+      const choice = parsed?.choices?.[0];
+      if (!choice) return;
+      if (choice.finish_reason) finishReason = choice.finish_reason;
+      const delta = choice.delta || {};
+      if (typeof delta.content === "string" && delta.content) {
+        content += delta.content;
+        onTextDelta?.(delta.content);
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const idx = Number.isInteger(tc?.index) ? tc.index : 0;
+          if (!toolCallsByIdx.has(idx)) {
+            toolCallsByIdx.set(idx, {
+              id: tc?.id || `call_${idx}_${crypto.randomBytes(3).toString("hex")}`,
+              type: "function",
+              function: { name: "", arguments: "" }
+            });
+          }
+          const entry = toolCallsByIdx.get(idx);
+          if (tc?.id) entry.id = tc.id;
+          if (tc?.function?.name) entry.function.name += tc.function.name;
+          if (tc?.function?.arguments) entry.function.arguments += tc.function.arguments;
+        }
+      }
+    },
+    result() {
+      const toolCalls = [...toolCallsByIdx.entries()]
+        .sort((a, b) => a[0] - b[0])
+        .map(([, tc]) => tc)
+        .filter((tc) => tc.function.name);
+      return { content, toolCalls, finishReason, usage };
+    }
+  };
+}
+
+async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, signal, onTextDelta }) {
+  async function doFetch(withStreamOptions) {
+    const body = {
+      model,
+      temperature: 0.25,
+      max_tokens: 2200,
+      stream: true,
+      messages,
+      ...(tools?.length ? { tools, tool_choice: "auto" } : {}),
+      ...(withStreamOptions ? { stream_options: { include_usage: true } } : {})
+    };
+    return fetch(`${baseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`
+      },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal
+    });
+  }
+
+  let response = await doFetch(true);
+  if (response.status === 400) {
+    // Some OpenAI-compatible gateways reject stream_options; retry cleanly without it
+    const errText = await response.text().catch(() => "");
+    if (/stream_options|unknown|unsupported/i.test(errText)) {
+      response = await doFetch(false);
+    } else {
+      throw Object.assign(new Error(`AI 接口请求参数异常（HTTP 400）`), { code: "AI_UPSTREAM_ERROR" });
+    }
+  }
+
+  if (!response.ok) {
+    const clientHint = response.status === 401 || response.status === 403
+      ? "模型 API Key 无效或权限不足，请在设置中心核对"
+      : response.status === 429
+        ? "上游模型调用频率受限，请稍后重试"
+        : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
+    throw Object.assign(new Error(clientHint), { code: "AI_UPSTREAM_ERROR" });
+  }
+
+  const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+  if (!contentType.includes("text/event-stream") || !response.body) {
+    // Fallback if gateway returned a regular JSON response despite stream:true
+    const json = await response.json().catch(() => ({}));
+    const msg = json?.choices?.[0]?.message || {};
+    const text = typeof msg.content === "string" ? msg.content : "";
+    if (text) onTextDelta?.(text);
+    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+    return {
+      content: text,
+      toolCalls,
+      finishReason: json?.choices?.[0]?.finish_reason || "",
+      usage: {
+        promptTokens: Number(json?.usage?.prompt_tokens || 0),
+        completionTokens: Number(json?.usage?.completion_tokens || 0)
+      }
+    };
+  }
+
+  const acc = createStreamRoundAccumulator();
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() || "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        acc.feedEventData(trimmed.slice(5), onTextDelta);
+      }
+    }
+    if (buffer.trim().startsWith("data:")) {
+      acc.feedEventData(buffer.trim().slice(5), onTextDelta);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+
+  return acc.result();
+}
+
+// ---- Conversation Persistence ----
+
+export async function listAgentConversations(actor, limit = 25) {
+  const pool = getDbPool();
+  const [rows] = await pool.query(
+    `SELECT id, title, created_at, updated_at
+       FROM ai_conversations
+      WHERE user_id = ?
+      ORDER BY updated_at DESC
+      LIMIT ?`,
+    [actor.id, Math.max(1, Math.min(50, Number(limit) || 25))]
+  );
+  return rows.map((r) => ({
+    id: r.id,
+    title: r.title || "新会话",
+    createdAt: r.created_at ? new Date(r.created_at).toISOString() : null,
+    updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : null
+  }));
+}
+
+export async function getAgentConversation(actor, conversationId) {
+  const cleanId = String(conversationId || "").trim();
+  if (!cleanId) return null;
+  const pool = getDbPool();
+  const [convRows] = await pool.query(
+    "SELECT id, title, created_at, updated_at FROM ai_conversations WHERE id = ? AND user_id = ? LIMIT 1",
+    [cleanId, actor.id]
+  );
+  if (!convRows.length) return null;
+  const [msgRows] = await pool.query(
+    `SELECT id, role, content, tool_steps_json, proposals_json, model, created_at
+       FROM ai_messages
+      WHERE conversation_id = ? AND user_id = ?
+      ORDER BY id ASC
+      LIMIT 80`,
+    [cleanId, actor.id]
+  );
+  return {
+    id: convRows[0].id,
+    title: convRows[0].title || "新会话",
+    createdAt: convRows[0].created_at ? new Date(convRows[0].created_at).toISOString() : null,
+    updatedAt: convRows[0].updated_at ? new Date(convRows[0].updated_at).toISOString() : null,
+    messages: msgRows.map((m) => ({
+      id: Number(m.id),
+      role: m.role,
+      content: m.content || "",
+      toolSteps: safeParseJson(m.tool_steps_json, []),
+      proposals: safeParseJson(m.proposals_json, []),
+      model: m.model || "",
+      createdAt: m.created_at ? new Date(m.created_at).toISOString() : null
+    }))
+  };
+}
+
+export async function deleteAgentConversation(actor, conversationId) {
+  const cleanId = String(conversationId || "").trim();
+  if (!cleanId) return false;
+  const pool = getDbPool();
+  const [result] = await pool.query(
+    "DELETE FROM ai_conversations WHERE id = ? AND user_id = ?",
+    [cleanId, actor.id]
+  );
+  return result.affectedRows > 0;
+}
+
+// ---- Main Streaming Agent Entrypoint ----
+
+export async function runAgentChatStream({
+  actor,
+  conversationId = "",
+  message = "",
+  context = {},
+  signal,
+  emit
+}) {
+  const cleanMsg = String(message || "").trim();
+  if (!cleanMsg || cleanMsg.length > 8000) {
+    throw Object.assign(new Error("请输入问题或需求（不超过 8000 字）"), { code: "INVALID_INPUT" });
+  }
+
+  const cfg = await loadAiRuntimeConfig();
+  if (!cfg.configured || !cfg.enabled) {
+    throw Object.assign(new Error("AI 服务尚未配置或已关闭，请联系超级管理员在「设置 → AI 助手配置」填入 API Key"), { code: "AI_NOT_CONFIGURED" });
+  }
+  const safeBaseUrl = await validateSafeAiBaseUrl(cfg.baseUrl, { resolveDns: cfg.provider === "custom" });
+
+  const inFlight = activeAgentStreamsByUser.get(actor.id) || 0;
+  if (inFlight >= MAX_CONCURRENT_AGENT_STREAMS) {
+    throw Object.assign(new Error("你当前有正在进行中的智能体对话，请等待当前回复完成或先停止生成"), { code: "AI_RATE_LIMITED" });
+  }
+  activeAgentStreamsByUser.set(actor.id, inFlight + 1);
+
+  try {
+  const pool = getDbPool();
+  let convId = String(conversationId || "").trim();
+  let convTitle = "";
+  let historyMessages = [];
+
+  if (convId) {
+    const existing = await getAgentConversation(actor, convId);
+    if (existing) {
+      convTitle = existing.title;
+      historyMessages = existing.messages.slice(-MAX_HISTORY_MESSAGES);
+    } else {
+      convId = "";
+    }
+  }
+
+  if (!convId) {
+    convId = genAgentId("conv");
+    convTitle = cleanMsg.replace(/\s+/g, " ").slice(0, 34) || "新会话";
+    await pool.query(
+      "INSERT INTO ai_conversations (id, user_id, title) VALUES (?, ?, ?)",
+      [convId, actor.id, convTitle]
+    );
+  }
+
+  // Persist user message right away
+  await pool.query(
+    "INSERT INTO ai_messages (conversation_id, user_id, role, content) VALUES (?, ?, 'user', ?)",
+    [convId, actor.id, cleanMsg]
+  );
+  await pool.query("UPDATE ai_conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [convId]);
+
+  emit("session", { conversationId: convId, title: convTitle, model: cfg.model });
+
+  const clock = getBeijingClock();
+  const todayKey = isValidIsoDay(context?.todayKey) ? context.todayKey : clock.dateStr;
+  const { weekStart, weekEnd } = getWeekBoundsFromDay(todayKey);
+  const weekdayName = ["日", "一", "二", "三", "四", "五", "六"][clock.dow % 7] || "";
+  const canAccessTeam = canAccessTeamOverview(actor);
+
+  const [stateRec, visibleProjects, allUsers] = await Promise.all([
+    getStateRecord(actor.id, actor),
+    listVisibleProjects(actor),
+    listUsers()
+  ]);
+  const mentionUsers = allUsers.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+
+  const systemPrompt = buildAgentSystemPrompt({
+    actor,
+    todayKey,
+    weekdayName,
+    hhmm: clock.hhmm,
+    weekStart,
+    weekEnd,
+    currentView: context?.currentView || "today",
+    isImpersonating: Boolean(context?.isImpersonating),
+    workspaceUserName: String(context?.workspaceUserName || "").slice(0, 40),
+    categories: stateRec.state?.categories || [],
+    activeProjects: visibleProjects.filter((p) => p.status === "active"),
+    canAccessTeam
+  });
+
+  const tools = buildAgentToolDefinitions({ canAccessTeam });
+  const llmMessages = [
+    { role: "system", content: systemPrompt },
+    ...historyMessages.map((m) => {
+      if (m.role === "assistant" && Array.isArray(m.proposals) && m.proposals.length) {
+        const propNotes = m.proposals.map((p) => `[卡片:${p.title} 状态:${p.status}]`).join(" ");
+        return { role: "assistant", content: `${m.content || ""}\n${propNotes}`.trim() };
+      }
+      return { role: m.role === "assistant" ? "assistant" : "user", content: m.content || "" };
+    }),
+    { role: "user", content: cleanMsg }
+  ];
+
+  const toolSteps = [];
+  const proposals = [];
+  const startedAt = Date.now();
+  let finalAssistantText = "";
+  let totalPromptTokens = 0;
+  let totalCompletionTokens = 0;
+
+  try {
+    for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
+      if (signal?.aborted) break;
+
+      const roundController = new AbortController();
+      const onParentAbort = () => roundController.abort();
+      signal?.addEventListener("abort", onParentAbort, { once: true });
+      const timeoutId = setTimeout(() => roundController.abort(), AGENT_ROUND_TIMEOUT_MS);
+
+      let roundRes;
+      try {
+        roundRes = await streamOneLlmRound({
+          baseUrl: safeBaseUrl,
+          apiKey: cfg.apiKey,
+          model: cfg.model,
+          messages: llmMessages,
+          tools: round === MAX_TOOL_ROUNDS - 1 ? [] : tools,
+          signal: roundController.signal,
+          onTextDelta: (chunk) => {
+            emit("delta", { text: chunk });
+          }
+        });
+      } finally {
+        clearTimeout(timeoutId);
+        signal?.removeEventListener("abort", onParentAbort);
+      }
+
+      totalPromptTokens += roundRes.usage?.promptTokens || 0;
+      totalCompletionTokens += roundRes.usage?.completionTokens || 0;
+
+      if (roundRes.content) {
+        finalAssistantText += roundRes.content;
+      }
+
+      if (!roundRes.toolCalls.length) {
+        break;
+      }
+
+      llmMessages.push({
+        role: "assistant",
+        content: roundRes.content || null,
+        tool_calls: roundRes.toolCalls
+      });
+
+      for (const tc of roundRes.toolCalls) {
+        if (signal?.aborted) break;
+        const toolName = tc.function?.name || "";
+        const label = TOOL_LABELS[toolName] || toolName;
+        const stepId = tc.id || genAgentId("step");
+        const stepStarted = Date.now();
+        emit("tool_start", { id: stepId, tool: toolName, label });
+
+        let parsedArgs = {};
+        try {
+          parsedArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+        } catch {
+          parsedArgs = {};
+        }
+
+        let toolOut;
+        let ok = true;
+        try {
+          toolOut = await executeAgentTool(toolName, parsedArgs, {
+            actor,
+            todayKey,
+            weekStart,
+            weekEnd,
+            canAccessTeam,
+            proposals,
+            mentionUsers,
+            visibleProjects,
+            onProposal: (prop) => emit("proposal", { proposal: prop })
+          });
+          if (toolOut?.data?.error) ok = false;
+        } catch (err) {
+          ok = false;
+          toolOut = { summary: "工具调用异常", data: { error: err?.message || "工具执行失败" } };
+        }
+
+        const stepRecord = {
+          id: stepId,
+          tool: toolName,
+          label,
+          summary: toolOut?.summary || (ok ? "完成" : "失败"),
+          ok,
+          durationMs: Date.now() - stepStarted
+        };
+        toolSteps.push(stepRecord);
+        emit("tool_end", stepRecord);
+
+        llmMessages.push({
+          role: "tool",
+          tool_call_id: tc.id,
+          content: JSON.stringify(toolOut?.data ?? {})
+        });
+      }
+
+      // If text was emitted before tool calls, add a neat paragraph break before next round text
+      if (finalAssistantText && !finalAssistantText.endsWith("\n")) {
+        finalAssistantText += "\n\n";
+        emit("delta", { text: "\n\n" });
+      }
+    }
+
+    if (signal?.aborted) return;
+
+    if (!finalAssistantText.trim() && proposals.length) {
+      finalAssistantText = "已为你整理好操作方案，请核对下方卡片并点击「确认执行」。";
+      emit("delta", { text: finalAssistantText });
+    }
+
+    const [insertRes] = await pool.query(
+      `INSERT INTO ai_messages (conversation_id, user_id, role, content, tool_steps_json, proposals_json, model)
+       VALUES (?, ?, 'assistant', ?, ?, ?, ?)`,
+      [
+        convId,
+        actor.id,
+        finalAssistantText.trim(),
+        toolSteps.length ? JSON.stringify(toolSteps) : null,
+        proposals.length ? JSON.stringify(proposals) : null,
+        cfg.model
+      ]
+    );
+    await pool.query("UPDATE ai_conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [convId]);
+
+    await recordAiUsage({
+      userId: actor.id,
+      feature: "agent_chat",
+      model: cfg.model,
+      promptTokens: totalPromptTokens,
+      completionTokens: totalCompletionTokens,
+      durationMs: Date.now() - startedAt,
+      status: "ok"
+    });
+
+    emit("done", {
+      conversationId: convId,
+      title: convTitle,
+      messageId: Number(insertRes.insertId),
+      model: cfg.model,
+      content: finalAssistantText.trim(),
+      toolSteps,
+      proposals
+    });
+  } catch (err) {
+    if (!signal?.aborted) {
+      await recordAiUsage({
+        userId: actor.id,
+        feature: "agent_chat",
+        model: cfg.model,
+        durationMs: Date.now() - startedAt,
+        status: "error"
+      });
+    }
+    throw err;
+  }
+  } finally {
+    const left = (activeAgentStreamsByUser.get(actor.id) || 1) - 1;
+    if (left <= 0) activeAgentStreamsByUser.delete(actor.id);
+    else activeAgentStreamsByUser.set(actor.id, left);
+  }
+}
+
+// ---- Execute or Reject a Confirmed Proposal Card ----
+
+export async function executeAgentProposal(actor, { messageId, proposalId, selectedIndices = null, todayKey = "" }) {
+  const msgId = Number(messageId);
+  const propId = String(proposalId || "").trim();
+  if (!Number.isInteger(msgId) || msgId <= 0 || !propId) {
+    throw Object.assign(new Error("无效的操作卡片参数"), { code: "INVALID_INPUT" });
+  }
+
+  const pool = getDbPool();
+  const [rows] = await pool.query(
+    "SELECT id, proposals_json FROM ai_messages WHERE id = ? AND user_id = ? LIMIT 1",
+    [msgId, actor.id]
+  );
+  if (!rows.length) {
+    throw Object.assign(new Error("未找到对应的助手消息"), { code: "NOT_FOUND" });
+  }
+
+  const proposals = safeParseJson(rows[0].proposals_json, []);
+  const targetIdx = proposals.findIndex((p) => p && p.id === propId);
+  if (targetIdx < 0) {
+    throw Object.assign(new Error("未找到对应的操作卡片"), { code: "NOT_FOUND" });
+  }
+
+  const target = proposals[targetIdx];
+  if (target.status === "applied") {
+    return { ok: true, alreadyApplied: true, proposal: target, workspaceMutated: false };
+  }
+  if (target.status === "rejected") {
+    throw Object.assign(new Error("该操作卡片已取消"), { code: "INVALID_INPUT" });
+  }
+
+  // Allow user to selectively uncheck items inside create/update cards before confirming
+  const effectiveProposal = structuredClone(target);
+  if (Array.isArray(selectedIndices)) {
+    const keep = new Set(selectedIndices.map(Number));
+    if (effectiveProposal.type === "create_items" && Array.isArray(effectiveProposal.payload?.items)) {
+      effectiveProposal.payload.items = effectiveProposal.payload.items.filter((_, idx) => keep.has(idx));
+    } else if (effectiveProposal.type === "update_workspace" && Array.isArray(effectiveProposal.payload?.operations)) {
+      effectiveProposal.payload.operations = effectiveProposal.payload.operations.filter((_, idx) => keep.has(idx));
+    }
+  }
+
+  if (effectiveProposal.type === "push_dingtalk") {
+    const { webhookId, title, text } = effectiveProposal.payload || {};
+    const pushed = await pushReportToWebhook(actor, webhookId, { title, text });
+    const updatedTarget = {
+      ...target,
+      status: "applied",
+      resultMessage: `已推送至「${pushed.webhookName || effectiveProposal.payload?.webhookName || "钉钉群"}」`
+    };
+    proposals[targetIdx] = updatedTarget;
+    await pool.query("UPDATE ai_messages SET proposals_json = ? WHERE id = ? AND user_id = ?", [
+      JSON.stringify(proposals),
+      msgId,
+      actor.id
+    ]);
+    return { ok: true, proposal: updatedTarget, workspaceMutated: false };
+  }
+
+  const safeToday = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+  const [currentRec, allUsers] = await Promise.all([
+    getStateRecord(actor.id, actor),
+    listUsers()
+  ]);
+  const mentionUsers = allUsers.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+
+  const { nextState, appliedCount, summary } = applyProposalOperationsToState(currentRec.state, effectiveProposal, {
+    todayKey: safeToday,
+    mentionUsers
+  });
+  if (!appliedCount) {
+    throw Object.assign(new Error("请至少保留 1 项有效条目再确认执行"), { code: "INVALID_INPUT" });
+  }
+
+  const saved = await saveStateRecord(actor.id, nextState, currentRec.revision, {
+    actorUserId: actor.id,
+    actor,
+    returnHydratedState: true
+  });
+
+  if (saved.events?.createdMentions?.length) {
+    dispatchMentionDingTalk({ actorUser: actor, mentions: saved.events.createdMentions }).catch(() => {});
+  }
+  if (saved.events?.newlyBlocked?.length) {
+    dispatchBlockerDingTalk({ actorUser: actor, workspaceUser: actor, tasks: saved.events.newlyBlocked }).catch(() => {});
+  }
+
+  const updatedTarget = {
+    ...target,
+    status: "applied",
+    resultMessage: summary,
+    previousRevision: currentRec.revision
+  };
+  proposals[targetIdx] = updatedTarget;
+  await pool.query("UPDATE ai_messages SET proposals_json = ? WHERE id = ? AND user_id = ?", [
+    JSON.stringify(proposals),
+    msgId,
+    actor.id
+  ]);
+
+  return {
+    ok: true,
+    proposal: updatedTarget,
+    workspaceMutated: true,
+    previousRevision: currentRec.revision,
+    snapshot: {
+      state: saved.state,
+      revision: saved.revision
+    }
+  };
+}
+
+export async function rejectAgentProposal(actor, { messageId, proposalId }) {
+  const msgId = Number(messageId);
+  const propId = String(proposalId || "").trim();
+  if (!Number.isInteger(msgId) || msgId <= 0 || !propId) {
+    throw Object.assign(new Error("无效的操作卡片参数"), { code: "INVALID_INPUT" });
+  }
+  const pool = getDbPool();
+  const [rows] = await pool.query(
+    "SELECT id, proposals_json FROM ai_messages WHERE id = ? AND user_id = ? LIMIT 1",
+    [msgId, actor.id]
+  );
+  if (!rows.length) {
+    throw Object.assign(new Error("未找到对应的助手消息"), { code: "NOT_FOUND" });
+  }
+  const proposals = safeParseJson(rows[0].proposals_json, []);
+  const targetIdx = proposals.findIndex((p) => p && p.id === propId);
+  if (targetIdx < 0) {
+    throw Object.assign(new Error("未找到对应的操作卡片"), { code: "NOT_FOUND" });
+  }
+  if (proposals[targetIdx].status === "pending") {
+    proposals[targetIdx] = { ...proposals[targetIdx], status: "rejected", resultMessage: "已取消" };
+    await pool.query("UPDATE ai_messages SET proposals_json = ? WHERE id = ? AND user_id = ?", [
+      JSON.stringify(proposals),
+      msgId,
+      actor.id
+    ]);
+  }
+  return { ok: true, proposal: proposals[targetIdx] };
+}

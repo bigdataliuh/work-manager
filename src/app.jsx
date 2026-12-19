@@ -41,12 +41,13 @@ import {
   logout,
   markNotificationsRead,
   resetAdminUserPassword,
+  restoreStateHistory,
   setUnauthorizedHandler,
   updateAdminUser
 } from "./sync.js";
 import { usePreferences } from "./useTheme.js";
 import { useWorkspaceSync } from "./useWorkspaceSync.js";
-import { AiAssistantModal } from "./components/AiAssistantModal.jsx";
+import { AiAgentPanel } from "./components/AiAgentPanel.jsx";
 import { CollabDetailDrawer } from "./components/CollabDetailDrawer.jsx";
 import { CustomSelect } from "./components/FormControls.jsx";
 import { Icon } from "./components/Icons.jsx";
@@ -630,7 +631,8 @@ function App() {
   const [planDrawer, setPlanDrawer] = useState({ open: false, taskId: null, day: null });
   const [collabDrawer, setCollabDrawer] = useState({ open: false, target: null });
   const [projectBoardRefreshKey, setProjectBoardRefreshKey] = useState(0);
-  const [aiModal, setAiModal] = useState({ open: false, tab: "capture" });
+  const [agentOpen, setAgentOpen] = useState(false);
+  const [agentLaunch, setAgentLaunch] = useState(null);
   const [reportTarget, setReportTarget] = useState({ scope: "personal", mode: "weekly", departmentId: null, projectId: null });
   const [showNotifications, setShowNotifications] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -781,7 +783,8 @@ function App() {
     setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
     setPlanDrawer({ open: false, taskId: null, day: null });
     setCollabDrawer({ open: false, target: null });
-    setAiModal({ open: false, tab: "capture" });
+    setAgentOpen(false);
+    setAgentLaunch(null);
     setConfirmState(null);
     setToasts([]);
     setBackupInfo(null);
@@ -1463,14 +1466,13 @@ function App() {
         return;
       }
       if (mod && event.key.toLowerCase() === "j") {
-        if (isReadOnlyWorkspace) return;
         event.preventDefault();
-        setAiModal((prev) => ({ open: !prev.open, tab: "capture" }));
+        setAgentOpen((prev) => !prev);
         return;
       }
       const tag = document.activeElement?.tagName;
       const editing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || document.activeElement?.isContentEditable;
-      const anyOverlay = hasOpenOverlay() || taskDrawer.open || planDrawer.open || collabDrawer.open || aiModal.open || showNotifications || showCommandPalette || Boolean(confirmState);
+      const anyOverlay = hasOpenOverlay() || taskDrawer.open || planDrawer.open || collabDrawer.open || showNotifications || showCommandPalette || Boolean(confirmState);
       if (anyOverlay) return;
 
       if (mod && event.key.toLowerCase() === "z" && !editing && !isReadOnlyWorkspace) {
@@ -1514,16 +1516,54 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentUser, mustChangePassword, view, todayKey, isReadOnlyWorkspace, taskDrawer.open, planDrawer.open, collabDrawer.open, aiModal.open, showNotifications, showCommandPalette, confirmState, handleUndo, handleRedo]);
+  }, [currentUser, mustChangePassword, view, todayKey, isReadOnlyWorkspace, taskDrawer.open, planDrawer.open, collabDrawer.open, showNotifications, showCommandPalette, confirmState, handleUndo, handleRedo]);
+
+  const openAgentWithPrompt = useCallback((prompt = "", { autoSend = false, newChat = false } = {}) => {
+    setAgentOpen(true);
+    if (prompt) {
+      setAgentLaunch({ id: Date.now(), prompt, autoSend, newChat });
+    }
+  }, []);
+
+  const handleAgentUndoProposal = useCallback(async (previousRevision) => {
+    const actorId = currentUserRef.current?.id;
+    if (!actorId || typeof previousRevision !== "number") return false;
+    try {
+      const restored = await restoreStateHistory(String(actorId), previousRevision);
+      if (restored?.state && Number(workspaceUser?.id) === Number(actorId)) {
+        sync.applyServerSnapshot(restored.state, restored.revision);
+      }
+      pushToast("已撤销智能体刚才的工作台修改", "success");
+      return true;
+    } catch (err) {
+      pushToast(err?.message || "撤销失败，可前往设置 → 历史版本手动恢复", "error");
+      return false;
+    }
+  }, [workspaceUser?.id, sync, pushToast]);
+
+  const handleAgentWorkspaceSnapshot = useCallback((snapshot, previousRevision, resultMessage) => {
+    const actorId = currentUserRef.current?.id;
+    if (snapshot?.state && actorId && Number(workspaceUser?.id) === Number(actorId)) {
+      sync.applyServerSnapshot(snapshot.state, snapshot.revision);
+    }
+    pushToast(
+      resultMessage || "已更新工作台",
+      "success",
+      typeof previousRevision === "number"
+        ? { onUndo: () => { handleAgentUndoProposal(previousRevision); } }
+        : {}
+    );
+  }, [workspaceUser?.id, sync, pushToast, handleAgentUndoProposal]);
 
   // ---- Command Palette Items (Full Search: Active Tasks, Daily Plans, Archived Tasks, Projects, AI) ----
   const commandItems = useMemo(() => {
     if (!currentUser) return [];
     const list = [
+      { id: "act-ai-agent", group: "AI 智能体", label: "打开工作台智能体（查任务 / 改排期 / 写汇报）", sub: "⌘J", icon: <Icon.Sparkles size={15} />, action: () => setAgentOpen(true) },
+      { id: "act-ai-today", group: "AI 智能体", label: "AI 规划今日聚焦安排", icon: <Icon.Target size={15} />, action: () => openAgentWithPrompt("结合我的未完成顺延、高优任务和临期风险，帮我规划今天最值得聚焦的 3~5 件事", { autoSend: true, newChat: true }) },
+      { id: "act-ai-meeting", group: "AI 智能体", label: "AI 从会议纪要提取任务并排期", icon: <Icon.ListTodo size={15} />, action: () => openAgentWithPrompt("请帮我把下面这段纪要拆解成正式任务并排期：\n", { autoSend: false, newChat: true }) },
+      { id: "act-ai-report", group: "AI 智能体", label: "AI 汇总今日工作并起草日报", icon: <Icon.FileText size={15} />, action: () => openAgentWithPrompt("帮我汇总一下今天的工作进展，起草一份简洁清晰的日报", { autoSend: true, newChat: true }) },
       ...(!isReadOnlyWorkspace ? [
-        { id: "act-ai-capture", group: "AI 助手", label: "AI 一句话 / 语音智能建任务", sub: "⌘J", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "capture" }) },
-        { id: "act-ai-meeting", group: "AI 助手", label: "AI 会议纪要 / 聊天提取行动项", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "meeting" }) },
-        { id: "act-ai-today", group: "AI 助手", label: "AI 帮我排今天（今日聚焦建议）", icon: <Icon.Sparkles size={15} />, action: () => setAiModal({ open: true, tab: "today" }) },
         { id: "act-new", group: "快捷操作", label: "新建任务", sub: "N", icon: <Icon.Plus size={15} />, action: () => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null }) }
       ] : []),
       { id: "act-report", group: "快捷操作", label: "生成个人 / 部门 / 项目汇报", icon: <Icon.FileText size={15} />, action: () => setView("report") },
@@ -1598,7 +1638,7 @@ function App() {
       });
     }
     return list;
-  }, [currentUser, isReadOnlyWorkspace, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser, navigateToView]);
+  }, [currentUser, isReadOnlyWorkspace, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser, navigateToView, openAgentWithPrompt]);
 
   // ---- Settings Handlers ----
 
@@ -2228,9 +2268,7 @@ function App() {
           sync={sync}
           unreadNotifications={unreadNotifications}
           onOpenNotifications={handleOpenNotifications}
-          onOpenAiAssistant={() => {
-            if (!isReadOnlyWorkspace) setAiModal({ open: true, tab: "capture" });
-          }}
+          onOpenAiAssistant={() => setAgentOpen((prev) => !prev)}
           onOpenCreateTask={() => {
             if (!isReadOnlyWorkspace) setTaskDrawer({ open: true, mode: "create", taskId: null, task: null });
           }}
@@ -2509,16 +2547,15 @@ function App() {
                   />
                 ) : null}
 
-                {!isReadOnlyWorkspace ? (
-                  <button
-                    type="button"
-                    className="btn btn-ai-subtle"
-                    title="长文 / 纪要提取与 AI 工具 (Ctrl/⌘ + J)"
-                    onClick={() => setAiModal({ open: true, tab: "capture" })}
-                  >
-                    <Icon.Sparkles size={14} /> AI 助手
-                  </button>
-                ) : null}
+                <button
+                  type="button"
+                  className={`btn btn-ai-subtle ${agentOpen ? "active" : ""}`}
+                  title="打开 / 收起工作台智能体 (Ctrl/⌘ + J)"
+                  aria-pressed={agentOpen}
+                  onClick={() => setAgentOpen((prev) => !prev)}
+                >
+                  <Icon.Sparkles size={14} /> AI 助手
+                </button>
 
                 <button type="button" className="btn btn-ghost btn-icon notif-btn" title="通知中心" aria-label="通知中心" onClick={handleOpenNotifications}>
                   <Icon.Bell size={17} />
@@ -2782,33 +2819,31 @@ function App() {
         onToast={pushToast}
       />
 
-      <AiAssistantModal
-        open={aiModal.open}
-        initialTab={aiModal.tab}
-        workspaceUserId={workspaceUser?.id}
-        aiStatus={aiStatus}
-        todayKey={todayKey}
-        categories={data.categories}
-        projects={projects.filter((p) => p.status === "active")}
-        tasks={data.tasks}
-        mentionUsers={mentionUsers}
+      <AiAgentPanel
+        open={agentOpen}
         currentUser={currentUser}
-        onClose={() => setAiModal({ open: false, tab: "capture" })}
-        onImportTasks={(parsedTasks) => {
-          if (isReadOnlyWorkspace) return;
-          dispatch({ type: "addTasksBatch", tasks: parsedTasks });
-          refreshAiStatus().catch(() => {});
-          pushToast(`已智能创建 ${parsedTasks.length} 项任务并写入排期`, "success", { onUndo: makeBoundUndo() });
+        workspaceUser={workspaceUser}
+        isImpersonating={isImpersonating}
+        canAccessTeam={canAccessTeam}
+        isSuperAdmin={isSuperAdmin}
+        currentView={view}
+        todayKey={todayKey}
+        aiStatus={aiStatus}
+        tasks={data.tasks}
+        launchRequest={agentLaunch}
+        onClose={() => setAgentOpen(false)}
+        onBeforeSend={async () => {
+          if (!mustChangePassword && !isImpersonating) {
+            await sync.flushNow();
+          }
         }}
-        onApplyTodayPlans={(recs, day) => {
-          if (isReadOnlyWorkspace) return;
-          dispatch({
-            type: "applyDailyPlansBatch",
-            entries: recs.map((r) => ({ taskId: r.taskId, day, title: r.planTitle, content: r.reason ? `AI 建议：${r.reason}` : "" }))
-          });
-          refreshAiStatus().catch(() => {});
-          setView("today");
-          pushToast(`已将 ${recs.length} 项聚焦行动排入今日计划`, "success", { onUndo: makeBoundUndo() });
+        onWorkspaceSnapshot={handleAgentWorkspaceSnapshot}
+        onUndoProposal={handleAgentUndoProposal}
+        onOpenTask={handleOpenTask}
+        onOpenAiSettings={() => {
+          setAgentOpen(false);
+          setSettingsTab("ai");
+          navigateToView("settings");
         }}
         onRefreshAiStatus={() => refreshAiStatus().catch(() => {})}
         onToast={pushToast}

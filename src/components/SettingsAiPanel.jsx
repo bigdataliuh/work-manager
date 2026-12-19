@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { getAdminAiConfig, saveAdminAiConfig, testAdminAiConfig } from "../sync.js";
+import { getAdminAiConfig, listAdminAiModels, saveAdminAiConfig, testAdminAiConfig } from "../sync.js";
 import { Checkbox, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 
 const FEATURE_LABELS = {
+  agent_chat: "工作台智能体",
   parse_input: "智能建任务",
   breakdown: "任务拆解",
   polish_report: "汇报润色",
@@ -16,16 +17,17 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [liveModels, setLiveModels] = useState([]);
   const [testResult, setTestResult] = useState(null);
 
   const [form, setForm] = useState({
     provider: "dashscope",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    model: "qwen-plus",
+    model: "qwen3.7-plus",
     apiKey: "",
     clearApiKey: false,
-    enabled: true,
-    hourlyLimit: "30"
+    enabled: true
   });
 
   const loadConfig = useCallback(async () => {
@@ -36,11 +38,10 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
       setForm({
         provider: res.provider || "dashscope",
         baseUrl: res.baseUrl || "https://dashscope.aliyuncs.com/compatible-mode/v1",
-        model: res.model || "qwen-plus",
+        model: res.model || "qwen3.7-plus",
         apiKey: "",
         clearApiKey: false,
-        enabled: res.enabled !== false,
-        hourlyLimit: String(res.hourlyLimit || 30)
+        enabled: res.enabled !== false
       });
     } catch (err) {
       onToast?.(err?.message || "加载 AI 配置失败", "error");
@@ -55,6 +56,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
 
   function handleProviderChange(provider) {
     const preset = config?.presets?.[provider];
+    setLiveModels([]);
     setForm((prev) => ({
       ...prev,
       provider,
@@ -69,7 +71,6 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
       (form.provider === "custom" && form.baseUrl.trim() !== (config.baseUrl || "")) ||
       form.model.trim() !== (config.model || "") ||
       form.enabled !== (config.enabled !== false) ||
-      String(form.hourlyLimit).trim() !== String(config.hourlyLimit || 30) ||
       Boolean(form.apiKey.trim()) ||
       form.clearApiKey
     )
@@ -77,11 +78,6 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
 
   async function handleSave(event) {
     event.preventDefault();
-    const limitNum = Number(form.hourlyLimit);
-    if (!Number.isFinite(limitNum) || limitNum < 1 || limitNum > 500) {
-      onToast?.("每人每小时调用上限需为 1–500 之间的整数", "warning");
-      return;
-    }
     setSaving(true);
     setTestResult(null);
     try {
@@ -91,8 +87,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         model: form.model.trim(),
         apiKey: form.clearApiKey ? undefined : (form.apiKey.trim() || undefined),
         clearApiKey: form.clearApiKey || undefined,
-        enabled: form.enabled,
-        hourlyLimit: Math.round(limitNum)
+        enabled: form.enabled
       });
       setConfig(updated);
       setForm({
@@ -101,15 +96,32 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         model: updated.model || form.model,
         apiKey: "",
         clearApiKey: false,
-        enabled: updated.enabled !== false,
-        hourlyLimit: String(updated.hourlyLimit || Math.round(limitNum))
+        enabled: updated.enabled !== false
       });
       await onRefreshAiStatus?.();
-      onToast?.("平台 AI 配置已保存（密钥已加密落库，全公司成员开箱即用）");
+      onToast?.("平台 AI 配置已保存（密钥已加密落库，全员不限次使用）");
     } catch (err) {
       onToast?.(err?.message || "保存 AI 配置失败", "error");
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleFetchLiveModels() {
+    if (isDirty) {
+      onToast?.("请先保存配置后再拉取当前服务商的实时模型列表", "warning");
+      return;
+    }
+    setFetchingModels(true);
+    try {
+      const res = await listAdminAiModels();
+      const models = Array.isArray(res?.models) ? res.models : [];
+      setLiveModels(models);
+      onToast?.(models.length ? `已从服务商拉取 ${models.length} 个可用对话模型` : "服务商未返回可用模型列表", models.length ? "success" : "warning");
+    } catch (err) {
+      onToast?.(err?.message || "拉取线上模型列表失败", "error");
+    } finally {
+      setFetchingModels(false);
     }
   }
 
@@ -137,6 +149,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   }
 
   const presetModels = config?.presets?.[form.provider]?.models || [];
+  const presetHints = config?.presets?.[form.provider]?.modelHints || {};
   const isCustomProvider = form.provider === "custom";
   const keySourceLabel = config?.keySource === "db"
     ? "数据库加密配置"
@@ -157,7 +170,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         </div>
         <form className="card-body" onSubmit={handleSave}>
           <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--surface-subtle)", border: "1px solid var(--border)", fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 14, lineHeight: 1.6 }}>
-            由超级管理员统一配置一份大模型 <strong>API Key</strong>（支持阿里云百炼通义千问、DeepSeek、智谱 GLM 或自定义 HTTPS OpenAI 兼容接口），全公司成员即可免配置直接使用「一句话/语音建任务」「任务智能拆解」「会议纪要提取」「AI 润色汇报」「AI 帮我排今天」五大功能。API Key 在服务端使用 AES-256-GCM 加密存储，绝不下发给前端浏览器。
+            由超级管理员统一配置一份大模型 <strong>API Key</strong>（推荐阿里云百炼 <strong>qwen3.7-plus</strong> 均衡主力、<strong>qwen4-max</strong> 深度推理或 <strong>qwen3.8-flash</strong> 极速响应，亦支持 DeepSeek、Kimi、智谱 GLM 及自定义 HTTPS 接口），全员不设个人使用限额，开箱即用工作台智能体、智能捕获、任务拆解与汇报润色。API Key 使用 AES-256-GCM 加密存储，绝不下发前端。
           </div>
 
           <div className="toggle-row" style={{ marginBottom: 12 }} onClick={() => setForm((f) => ({ ...f, enabled: !f.enabled }))}>
@@ -177,13 +190,26 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
               />
             </div>
             <div className="field">
-              <label className="field-label" htmlFor="ai-model">默认模型</label>
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+                <label className="field-label" htmlFor="ai-model" style={{ marginBottom: 0 }}>默认模型</label>
+                {config?.configured ? (
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-sm"
+                    style={{ height: 22, padding: "0 6px", fontSize: 11.5 }}
+                    disabled={fetchingModels || isDirty}
+                    onClick={handleFetchLiveModels}
+                  >
+                    <Icon.Refresh size={11} /> {fetchingModels ? "拉取中…" : "拉取线上模型"}
+                  </button>
+                ) : null}
+              </div>
               <input
                 id="ai-model"
                 className="field-input"
                 value={form.model}
                 onChange={(e) => setForm((f) => ({ ...f, model: e.target.value }))}
-                placeholder="如 qwen-plus / deepseek-chat"
+                placeholder="如 qwen3.7-plus / qwen4-max / qwen3.8-flash"
               />
               {presetModels.length > 0 ? (
                 <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
@@ -191,13 +217,34 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
                     <button
                       key={m}
                       type="button"
+                      title={presetHints[m] || m}
                       className={`mention-chip ${form.model === m ? "active" : ""}`}
                       style={form.model === m ? { borderColor: "var(--accent)", color: "var(--accent)" } : undefined}
                       onClick={() => setForm((f) => ({ ...f, model: m }))}
                     >
-                      {m}
+                      {m}{presetHints[m] ? ` · ${presetHints[m].split(" · ")[0]}` : ""}
                     </button>
                   ))}
+                </div>
+              ) : null}
+              {liveModels.length > 0 ? (
+                <div style={{ marginTop: 8 }}>
+                  <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginBottom: 4 }}>
+                    线上实时拉取到的可用模型（点选填入）：
+                  </div>
+                  <div style={{ display: "flex", gap: 5, flexWrap: "wrap", maxHeight: 110, overflowY: "auto" }}>
+                    {liveModels.map((m) => (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`mention-chip ${form.model === m ? "active" : ""}`}
+                        style={form.model === m ? { borderColor: "var(--accent)", color: "var(--accent)" } : undefined}
+                        onClick={() => setForm((f) => ({ ...f, model: m }))}
+                      >
+                        {m}
+                      </button>
+                    ))}
+                  </div>
                 </div>
               ) : null}
             </div>
@@ -217,47 +264,33 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
             />
           </div>
 
-          <div className="field-row">
-            <div className="field">
-              <label className="field-label" htmlFor="ai-apikey">
-                API Key（来源：{keySourceLabel}{config?.apiKeyMasked ? ` · ${config.apiKeyMasked}` : ""}）
-              </label>
-              <input
-                id="ai-apikey"
-                type="password"
-                className="field-input"
-                autoComplete="new-password"
-                disabled={form.clearApiKey}
-                value={form.apiKey}
-                onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))}
-                placeholder={config?.apiKeyMasked ? "输入新 Key 以覆盖，留空保持当前 Key" : "sk-xxxxxxxxxxxxxxxx"}
-              />
-              {config?.keySource === "db" ? (
-                <div
-                  style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}
-                  onClick={() => setForm((f) => ({ ...f, clearApiKey: !f.clearApiKey, apiKey: !f.clearApiKey ? "" : f.apiKey }))}
-                >
-                  <Checkbox
-                    checked={form.clearApiKey}
-                    readOnly
-                    ariaLabel="清除数据库已保存的 API Key"
-                  />
-                  <span>清除已保存的 API Key</span>
-                </div>
-              ) : null}
-            </div>
-            <div className="field">
-              <label className="field-label" htmlFor="ai-limit">每人每小时调用上限（1–500）</label>
-              <input
-                id="ai-limit"
-                type="number"
-                min={1}
-                max={500}
-                className="field-input"
-                value={form.hourlyLimit}
-                onChange={(e) => setForm((f) => ({ ...f, hourlyLimit: e.target.value }))}
-              />
-            </div>
+          <div className="field">
+            <label className="field-label" htmlFor="ai-apikey">
+              API Key（来源：{keySourceLabel}{config?.apiKeyMasked ? ` · ${config.apiKeyMasked}` : ""}）
+            </label>
+            <input
+              id="ai-apikey"
+              type="password"
+              className="field-input"
+              autoComplete="new-password"
+              disabled={form.clearApiKey}
+              value={form.apiKey}
+              onChange={(e) => setForm((f) => ({ ...f, apiKey: e.target.value }))}
+              placeholder={config?.apiKeyMasked ? "输入新 Key 以覆盖，留空保持当前 Key" : "sk-xxxxxxxxxxxxxxxx"}
+            />
+            {config?.keySource === "db" ? (
+              <div
+                style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}
+                onClick={() => setForm((f) => ({ ...f, clearApiKey: !f.clearApiKey, apiKey: !f.clearApiKey ? "" : f.apiKey }))}
+              >
+                <Checkbox
+                  checked={form.clearApiKey}
+                  readOnly
+                  ariaLabel="清除数据库已保存的 API Key"
+                />
+                <span>清除已保存的 API Key</span>
+              </div>
+            ) : null}
           </div>
 
           {testResult ? (

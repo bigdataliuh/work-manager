@@ -41,9 +41,18 @@ import {
   ensureAiSchema,
   getAdminAiConfigView,
   getUserAiStatus,
+  listProviderModels,
   saveAiConfig,
   testAiConnection
 } from "./ai-service.js";
+import {
+  deleteAgentConversation,
+  executeAgentProposal,
+  getAgentConversation,
+  listAgentConversations,
+  rejectAgentProposal,
+  runAgentChatStream
+} from "./ai-agent.js";
 import {
   addTaskComment,
   ensureCollabSchema,
@@ -1429,6 +1438,121 @@ app.post("/api/admin/ai-config/test", requireAuth, requireSuperAdmin, async (req
     const result = await testAiConnection(request.user.id);
     response.json(result);
   } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.get("/api/admin/ai-config/models", requireAuth, requireSuperAdmin, async (_request, response, next) => {
+  try {
+    const result = await listProviderModels();
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+// ---- Workbench AI Agent (Multi-turn Tool-Calling + SSE Streaming + Confirmation Cards) ----
+
+app.get("/api/ai/agent/conversations", requireAuth, async (request, response, next) => {
+  try {
+    const conversations = await listAgentConversations(request.user, request.query.limit);
+    response.json({ conversations });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.get("/api/ai/agent/conversations/:id", requireAuth, async (request, response, next) => {
+  try {
+    const conversation = await getAgentConversation(request.user, request.params.id);
+    if (!conversation) {
+      response.status(404).json({ message: "会话不存在" });
+      return;
+    }
+    response.json({ conversation });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.delete("/api/ai/agent/conversations/:id", requireAuth, async (request, response, next) => {
+  try {
+    await deleteAgentConversation(request.user, request.params.id);
+    response.json({ ok: true });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post("/api/ai/agent/chat", requireAuth, async (request, response, next) => {
+  const controller = new AbortController();
+  let responseFinished = false;
+  response.on("finish", () => { responseFinished = true; });
+  response.on("close", () => {
+    if (!responseFinished) controller.abort();
+  });
+
+  const emit = (eventName, payload) => {
+    if (response.writableEnded || responseFinished) return;
+    if (!response.headersSent) {
+      response.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      response.setHeader("Cache-Control", "no-cache, no-transform");
+      response.setHeader("Connection", "keep-alive");
+      response.setHeader("X-Accel-Buffering", "no");
+      response.flushHeaders?.();
+    }
+    response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  try {
+    await runAgentChatStream({
+      actor: request.user,
+      conversationId: request.body?.conversationId,
+      message: request.body?.message,
+      context: request.body?.context || {},
+      signal: controller.signal,
+      emit
+    });
+    if (!response.writableEnded) response.end();
+  } catch (error) {
+    if (controller.signal.aborted) {
+      if (!response.writableEnded) response.end();
+      return;
+    }
+    if (response.headersSent) {
+      emit("error", { message: error?.message || "智能体处理失败，请重试", code: error?.code || "AI_ERROR" });
+      if (!response.writableEnded) response.end();
+      return;
+    }
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/agent/proposals/:messageId/:proposalId/execute", requireAuth, async (request, response, next) => {
+  try {
+    const result = await executeAgentProposal(request.user, {
+      messageId: request.params.messageId,
+      proposalId: request.params.proposalId,
+      selectedIndices: Array.isArray(request.body?.selectedIndices) ? request.body.selectedIndices : null,
+      todayKey: request.body?.todayKey
+    });
+    response.json(result);
+  } catch (error) {
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/agent/proposals/:messageId/:proposalId/reject", requireAuth, async (request, response, next) => {
+  try {
+    const result = await rejectAgentProposal(request.user, {
+      messageId: request.params.messageId,
+      proposalId: request.params.proposalId
+    });
+    response.json(result);
+  } catch (error) {
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
     handleAiError(error, response, next);
   }
 });

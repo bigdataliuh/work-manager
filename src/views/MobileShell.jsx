@@ -217,16 +217,14 @@ export function MobileShell({
               <Icon.Briefcase size={17} />
             </button>
           ) : null}
-          {!readOnly ? (
-            <button
-              type="button"
-              className="btn btn-ghost btn-icon btn-sm"
-              aria-label="AI 助手"
-              onClick={onOpenAiAssistant}
-            >
-              <Icon.Sparkles size={17} style={{ color: "var(--ai-accent, #7c3aed)" }} />
-            </button>
-          ) : null}
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon btn-sm"
+            aria-label="AI 助手"
+            onClick={onOpenAiAssistant}
+          >
+            <Icon.Sparkles size={17} style={{ color: "var(--accent)" }} />
+          </button>
           <button
             type="button"
             className="btn btn-ghost btn-icon btn-sm notif-btn"

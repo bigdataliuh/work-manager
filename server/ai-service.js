@@ -9,8 +9,14 @@ export const AI_PROVIDER_PRESETS = {
   dashscope: {
     label: "阿里云百炼（通义千问）",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    defaultModel: "qwen-plus",
-    models: ["qwen-plus", "qwen-turbo", "qwen-max", "deepseek-v3"]
+    defaultModel: "qwen3.7-plus",
+    models: ["qwen3.7-plus", "qwen4-max", "qwen3.8-flash", "qwen3.8-max", "qwen3.5-plus", "qwen-plus", "qwen-max", "deepseek-v3"],
+    modelHints: {
+      "qwen3.7-plus": "推荐 · 智能体均衡主力",
+      "qwen4-max": "旗舰 · 复杂分析推理",
+      "qwen3.8-flash": "极速 · 低延迟轻量",
+      "qwen3.5-plus": "高性价比均衡版"
+    }
   },
   deepseek: {
     label: "DeepSeek 官方",
@@ -21,26 +27,25 @@ export const AI_PROVIDER_PRESETS = {
   kimi: {
     label: "月之暗面 Kimi",
     baseUrl: "https://api.moonshot.cn/v1",
-    defaultModel: "moonshot-v1-8k",
-    models: ["moonshot-v1-8k", "moonshot-v1-32k"]
+    defaultModel: "kimi-k2-0905-preview",
+    models: ["kimi-k2-0905-preview", "moonshot-v1-32k", "moonshot-v1-8k"]
   },
   zhipu: {
     label: "智谱 GLM",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
-    defaultModel: "glm-4-plus",
-    models: ["glm-4-plus", "glm-4-flash"]
+    defaultModel: "glm-4.5",
+    models: ["glm-4.5", "glm-4-plus", "glm-4-flash"]
   },
   custom: {
     label: "自定义 OpenAI 兼容接口",
     baseUrl: "",
-    defaultModel: "qwen-plus",
+    defaultModel: "qwen3.7-plus",
     models: []
   }
 };
 
-const DEFAULT_HOURLY_LIMIT = 30;
-const AI_TIMEOUT_MS = 35000;
-const MAX_CONCURRENT_AI_PER_USER = 2;
+const AI_TIMEOUT_MS = 40000;
+const MAX_CONCURRENT_AI_PER_USER = 4;
 const activeAiCallsByUser = new Map();
 
 const PRESET_ALLOWED_HOSTS = new Set(
@@ -160,6 +165,35 @@ export async function ensureAiSchema() {
       CONSTRAINT fk_ai_usage_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
   `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS ai_conversations (
+      id VARCHAR(40) NOT NULL PRIMARY KEY,
+      user_id INT UNSIGNED NOT NULL,
+      title VARCHAR(120) NOT NULL DEFAULT '新会话',
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+      INDEX idx_ai_conv_user_updated (user_id, updated_at),
+      CONSTRAINT fk_ai_conv_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS ai_messages (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      conversation_id VARCHAR(40) NOT NULL,
+      user_id INT UNSIGNED NOT NULL,
+      role VARCHAR(16) NOT NULL,
+      content MEDIUMTEXT NOT NULL,
+      tool_steps_json MEDIUMTEXT NULL,
+      proposals_json MEDIUMTEXT NULL,
+      model VARCHAR(80) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_ai_msg_conv (conversation_id, id),
+      CONSTRAINT fk_ai_msg_conv FOREIGN KEY (conversation_id) REFERENCES ai_conversations(id) ON DELETE CASCADE,
+      CONSTRAINT fk_ai_msg_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+  `);
 }
 
 async function readSettingsMap(keys) {
@@ -212,11 +246,9 @@ export async function loadAiRuntimeConfig() {
   const canUseEnvKey = Boolean(envApiKey && provider !== "custom" && currentOrigin && currentOrigin === envAllowedOrigin);
   const apiKey = dbApiKey || (canUseEnvKey ? envApiKey : "");
   const keySource = dbApiKey ? "db" : (canUseEnvKey ? "env" : "none");
-  const model = map.get("ai_model") || process.env.AI_MODEL || preset.defaultModel || "qwen-plus";
+  const model = map.get("ai_model") || process.env.AI_MODEL || preset.defaultModel || "qwen3.7-plus";
   const enabledSetting = map.get("ai_enabled");
   const enabled = enabledSetting === undefined ? Boolean(apiKey) : enabledSetting === "true";
-  const rawLimit = Number(map.get("ai_hourly_limit") || process.env.AI_HOURLY_LIMIT || DEFAULT_HOURLY_LIMIT);
-  const hourlyLimit = Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 500 ? rawLimit : DEFAULT_HOURLY_LIMIT;
 
   return {
     provider,
@@ -226,7 +258,7 @@ export async function loadAiRuntimeConfig() {
     keySource,
     enabled,
     configured: Boolean(apiKey && baseUrl && model),
-    hourlyLimit
+    unlimited: true
   };
 }
 
@@ -239,8 +271,8 @@ export async function saveAiConfig(actorUserId, payload = {}) {
   const rawBaseUrl = provider === "custom" ? String(payload.baseUrl || "").trim() : preset.baseUrl;
   const baseUrl = await validateSafeAiBaseUrl(rawBaseUrl, { resolveDns: provider === "custom" });
 
-  const model = String(payload.model || preset.defaultModel || "qwen-plus").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
-  if (!model) throw Object.assign(new Error("请填写模型名称（如 qwen-plus）"), { code: "INVALID_AI_CONFIG" });
+  const model = String(payload.model || preset.defaultModel || "qwen3.7-plus").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
+  if (!model) throw Object.assign(new Error("请填写模型名称（如 qwen3.7-plus）"), { code: "INVALID_AI_CONFIG" });
 
   const hostChanged = (() => {
     try {
@@ -259,15 +291,12 @@ export async function saveAiConfig(actorUserId, payload = {}) {
     );
   }
 
-  const hourlyLimit = Number(payload.hourlyLimit || DEFAULT_HOURLY_LIMIT);
-  const safeLimit = Number.isInteger(hourlyLimit) && hourlyLimit >= 1 && hourlyLimit <= 500 ? hourlyLimit : DEFAULT_HOURLY_LIMIT;
   const enabled = payload.enabled === false ? "false" : "true";
 
   await upsertSetting("ai_provider", provider, actorUserId);
   await upsertSetting("ai_base_url", baseUrl, actorUserId);
   await upsertSetting("ai_model", model, actorUserId);
   await upsertSetting("ai_enabled", enabled, actorUserId);
-  await upsertSetting("ai_hourly_limit", String(safeLimit), actorUserId);
 
   if (payload.clearApiKey) {
     await upsertSetting("ai_api_key_enc", "", actorUserId);
@@ -276,6 +305,38 @@ export async function saveAiConfig(actorUserId, payload = {}) {
   }
 
   return getAdminAiConfigView();
+}
+
+export async function listProviderModels() {
+  const cfg = await loadAiRuntimeConfig();
+  if (!cfg.configured) {
+    throw Object.assign(new Error("请先保存有效的 API Key 后再拉取线上模型列表"), { code: "AI_NOT_CONFIGURED" });
+  }
+  const safeBaseUrl = await validateSafeAiBaseUrl(cfg.baseUrl, { resolveDns: cfg.provider === "custom" });
+  let response;
+  try {
+    response = await fetch(`${safeBaseUrl}/models`, {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${cfg.apiKey}`
+      },
+      redirect: "error",
+      signal: AbortSignal.timeout(15000)
+    });
+  } catch {
+    throw Object.assign(new Error("拉取模型列表超时或网络异常"), { code: "AI_UPSTREAM_ERROR" });
+  }
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw Object.assign(new Error(`拉取模型列表失败（HTTP ${response.status}）`), { code: "AI_UPSTREAM_ERROR" });
+  }
+  const rawList = Array.isArray(data?.data) ? data.data : (Array.isArray(data?.models) ? data.models : []);
+  const ids = [...new Set(
+    rawList
+      .map((item) => String(item?.id || item?.name || "").trim())
+      .filter((id) => id && !/embedding|rerank|tts|asr|audio|wanx|wan\d|image|video|vl-ocr|stable-diffusion|flux/i.test(id))
+  )].sort((a, b) => a.localeCompare(b));
+  return { models: ids.slice(0, 80) };
 }
 
 export async function getAdminAiConfigView() {
@@ -306,7 +367,7 @@ export async function getAdminAiConfigView() {
     configured: cfg.configured,
     keySource: cfg.keySource,
     apiKeyMasked: maskSecret(cfg.apiKey, { prefix: 5, suffix: 4 }),
-    hourlyLimit: cfg.hourlyLimit,
+    unlimited: true,
     presets: AI_PROVIDER_PRESETS,
     usage7d: {
       totalCalls: Number(summaryRows[0]?.total_calls || 0),
@@ -317,21 +378,8 @@ export async function getAdminAiConfigView() {
   };
 }
 
-async function getUserHourlyUsage(userId) {
-  const pool = getDbPool();
-  const [rows] = await pool.query(
-    `SELECT COUNT(*) AS total
-       FROM ai_usage_logs
-      WHERE user_id = ?
-        AND created_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 HOUR)
-        AND status <> 'network_error'`,
-    [userId]
-  );
-  return Number(rows[0]?.total || 0);
-}
-
-export async function getUserAiStatus(userId) {
-  const [cfg, usedThisHour] = await Promise.all([loadAiRuntimeConfig(), getUserHourlyUsage(userId)]);
+export async function getUserAiStatus() {
+  const cfg = await loadAiRuntimeConfig();
   return {
     available: Boolean(cfg.configured && cfg.enabled),
     configured: cfg.configured,
@@ -339,9 +387,7 @@ export async function getUserAiStatus(userId) {
     provider: cfg.provider,
     providerLabel: AI_PROVIDER_PRESETS[cfg.provider]?.label || cfg.provider,
     model: cfg.model,
-    hourlyLimit: cfg.hourlyLimit,
-    usedThisHour,
-    remainingThisHour: Math.max(0, cfg.hourlyLimit - usedThisHour)
+    unlimited: true
   };
 }
 
@@ -397,7 +443,7 @@ export function extractJsonFromText(rawText) {
   }
 }
 
-async function recordAiUsage({ userId, feature, model, promptTokens = 0, completionTokens = 0, durationMs = 0, status = "ok" }) {
+export async function recordAiUsage({ userId, feature, model, promptTokens = 0, completionTokens = 0, durationMs = 0, status = "ok" }) {
   try {
     await getDbPool().query(
       `INSERT INTO ai_usage_logs (user_id, feature, model, prompt_tokens, completion_tokens, duration_ms, status)
@@ -420,14 +466,7 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
 
   const inFlight = activeAiCallsByUser.get(userId) || 0;
   if (!bypassLimit && inFlight >= MAX_CONCURRENT_AI_PER_USER) {
-    throw Object.assign(new Error("你有 AI 请求正在处理中，请稍候完成后再试"), { code: "AI_RATE_LIMITED" });
-  }
-
-  if (!bypassLimit) {
-    const used = await getUserHourlyUsage(userId);
-    if (used + inFlight >= cfg.hourlyLimit) {
-      throw Object.assign(new Error(`你本小时的 AI 调用次数已达上限（${cfg.hourlyLimit} 次/小时），请稍后再试`), { code: "AI_RATE_LIMITED" });
-    }
+    throw Object.assign(new Error("你有多个 AI 请求正在处理中，请稍候完成后再试"), { code: "AI_RATE_LIMITED" });
   }
 
   activeAiCallsByUser.set(userId, inFlight + 1);

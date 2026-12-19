@@ -2,11 +2,17 @@ import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
 import {
+  AI_PROVIDER_PRESETS,
   buildReportPolishSystemPrompt,
   localParseNaturalInput,
   localPlanToday,
   validateSafeAiBaseUrl
 } from "../server/ai-service.js";
+import {
+  applyProposalOperationsToState,
+  buildAgentToolDefinitions,
+  createStreamRoundAccumulator
+} from "../server/ai-agent.js";
 import { detectSmartCaptureIntent, splitCaptureLines } from "../src/smartCapture.js";
 import { getHierarchyRank, readSessionCookie } from "../server/auth-repository.js";
 import {
@@ -365,5 +371,120 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(formatMentionToken({ id: 1, displayName: "张三", username: "zs" }, null), "@张三");
     assert.deepEqual(rankMentionCandidates(null, { recentIds: null }), []);
     assert.deepEqual(groupUsersByDepartment(null), []);
+  });
+
+  test("AI Agent tool definitions enforce RBAC, stream accumulator merges chunked tool calls, and proposal engine mutates state cleanly", () => {
+    // 1. Model presets updated to current Qwen lineup
+    assert.equal(AI_PROVIDER_PRESETS.dashscope.defaultModel, "qwen3.7-plus");
+    assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen4-max"), true);
+    assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.8-flash"), true);
+
+    // 2. RBAC tool exposure
+    const memberTools = buildAgentToolDefinitions({ canAccessTeam: false }).map((t) => t.function.name);
+    const managerTools = buildAgentToolDefinitions({ canAccessTeam: true }).map((t) => t.function.name);
+    assert.equal(memberTools.includes("get_team_overview"), false);
+    assert.equal(managerTools.includes("get_team_overview"), true);
+    assert.equal(memberTools.includes("propose_create_items"), true);
+    assert.equal(memberTools.includes("propose_update_workspace"), true);
+    assert.equal(memberTools.includes("propose_push_dingtalk"), true);
+
+    // 3. Stream accumulator merges multi-chunk content + tool calls + usage safely
+    const acc = createStreamRoundAccumulator();
+    const deltas = [];
+    acc.feedEventData(JSON.stringify({ choices: [{ delta: { content: "正在" } }] }), (c) => deltas.push(c));
+    acc.feedEventData(JSON.stringify({ choices: [{ delta: { content: "查询" } }] }), (c) => deltas.push(c));
+    acc.feedEventData(JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: "call_1", function: { name: "search_", arguments: "{\"query\":" } }] } }] }));
+    acc.feedEventData(JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, function: { name: "tasks", arguments: "\"预算\"}" } }] }, finish_reason: "tool_calls" }] }));
+    acc.feedEventData(JSON.stringify({ usage: { prompt_tokens: 120, completion_tokens: 45 }, choices: [] }));
+    acc.feedEventData("{bad json}");
+    acc.feedEventData("[DONE]");
+    const res = acc.result();
+    assert.deepEqual(deltas, ["正在", "查询"]);
+    assert.equal(res.content, "正在查询");
+    assert.equal(res.finishReason, "tool_calls");
+    assert.equal(res.toolCalls.length, 1);
+    assert.equal(res.toolCalls[0].id, "call_1");
+    assert.equal(res.toolCalls[0].function.name, "search_tasks");
+    assert.deepEqual(JSON.parse(res.toolCalls[0].function.arguments), { query: "预算" });
+    assert.deepEqual(res.usage, { promptTokens: 120, completionTokens: 45 });
+
+    // 4. Proposal mutation engine: create_items (tasks & inbox)
+    const baseState = normalizeData({
+      categories: ["项目推进", "日常事务"],
+      tasks: [{
+        id: "t1",
+        name: "大报恩寺方案",
+        category: "项目推进",
+        priority: "中",
+        status: "进行中",
+        blocked: true,
+        blockerReason: "等报价",
+        deadlineMode: "date",
+        deadlineDate: "2026-12-20",
+        dailyActions: {
+          "2026-12-19": [{ title: "核对报价单", content: "", done: false, status: "pending" }]
+        }
+      }],
+      archivedTasks: [],
+      inbox: [{ id: "in1", text: "寄出盖章合同", done: false, doneDay: "", day: "2026-12-19" }]
+    });
+
+    const createdTasks = applyProposalOperationsToState(baseState, {
+      type: "create_items",
+      payload: {
+        mode: "tasks",
+        items: [{
+          name: "客户合同评审",
+          category: "项目推进",
+          priority: "高",
+          deadlineDate: "2026-12-24",
+          participants: "@zhangsan",
+          dailyPlans: [{ day: "2026-12-20", title: "初审条款", content: "" }]
+        }]
+      }
+    }, { todayKey: "2026-12-19", mentionUsers: [{ id: 1, username: "zhangsan", displayName: "张三" }] });
+    assert.equal(createdTasks.appliedCount, 1);
+    assert.equal(createdTasks.nextState.tasks.length, 2);
+    assert.equal(createdTasks.nextState.tasks[1].participants, "@张三");
+    assert.equal(createdTasks.nextState.tasks[1].deadlineDate, "2026-12-24");
+
+    const createdInbox = applyProposalOperationsToState(baseState, {
+      type: "create_items",
+      payload: { mode: "inbox", items: [{ name: "电话联系设计院", day: "2026-12-19" }] }
+    }, { todayKey: "2026-12-19" });
+    assert.equal(createdInbox.appliedCount, 1);
+    assert.equal(createdInbox.nextState.inbox.length, 2);
+
+    // 5. Proposal mutation engine: update_workspace ops
+    const updated = applyProposalOperationsToState(baseState, {
+      type: "update_workspace",
+      payload: {
+        operations: [
+          { op: "reschedule_plan", taskId: "t1", fromDay: "2026-12-19", toDay: "2026-12-21", title: "核对报价单" },
+          { op: "add_daily_plan", taskId: "t1", day: "2026-12-19", title: "准备评审PPT", reason: "提前备稿" },
+          { op: "toggle_plan_done", taskId: "t1", day: "2026-12-19", title: "准备评审PPT", done: true },
+          { op: "update_task", taskId: "t1", priority: "高", deadlineDate: "", blocked: false },
+          { op: "toggle_inbox_done", inboxId: "in1", done: true }
+        ]
+      }
+    }, { todayKey: "2026-12-19" });
+    assert.equal(updated.appliedCount, 5);
+    const t1 = updated.nextState.tasks[0];
+    assert.equal(t1.priority, "高");
+    assert.equal(t1.deadlineMode, "none");
+    assert.equal(t1.blocked, false);
+    assert.equal(t1.dailyActions["2026-12-21"]?.length, 1);
+    assert.equal(t1.dailyActions["2026-12-19"]?.[0]?.done, true);
+    assert.equal(updated.nextState.inbox[0].done, true);
+    assert.equal(updated.nextState.inbox[0].doneDay, "2026-12-19");
+
+    const archived = applyProposalOperationsToState(updated.nextState, {
+      type: "update_workspace",
+      payload: { operations: [{ op: "archive_task", taskId: "t1" }] }
+    }, { todayKey: "2026-12-19" });
+    assert.equal(archived.appliedCount, 1);
+    assert.equal(archived.nextState.tasks.length, 0);
+    assert.equal(archived.nextState.archivedTasks.length, 1);
+    assert.equal(archived.nextState.archivedTasks[0].status, "已完成");
   });
 });

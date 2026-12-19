@@ -363,6 +363,138 @@ export async function testAdminAiConfig() {
   return request("/admin/ai-config/test", { method: "POST" });
 }
 
+export async function listAdminAiModels() {
+  return request("/admin/ai-config/models");
+}
+
+// ---- Workbench AI Agent ----
+
+export async function listAgentConversations(limit = 25) {
+  const json = await request(`/ai/agent/conversations?limit=${encodeURIComponent(limit)}`);
+  return json.conversations || [];
+}
+
+export async function getAgentConversation(conversationId) {
+  const json = await request(`/ai/agent/conversations/${encodeURIComponent(conversationId)}`);
+  return json.conversation || null;
+}
+
+export async function deleteAgentConversation(conversationId) {
+  return request(`/ai/agent/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" });
+}
+
+export async function executeAgentProposal(messageId, proposalId, { selectedIndices = null, todayKey = "" } = {}) {
+  return request(
+    `/ai/agent/proposals/${encodeURIComponent(messageId)}/${encodeURIComponent(proposalId)}/execute`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        ...(Array.isArray(selectedIndices) ? { selectedIndices } : {}),
+        ...(todayKey ? { todayKey } : {})
+      })
+    }
+  );
+}
+
+export async function rejectAgentProposal(messageId, proposalId) {
+  return request(
+    `/ai/agent/proposals/${encodeURIComponent(messageId)}/${encodeURIComponent(proposalId)}/reject`,
+    { method: "POST" }
+  );
+}
+
+export async function streamAgentChat({ conversationId = "", message, context = {} }, { signal, onEvent } = {}) {
+  let response;
+  try {
+    response = await fetch(`${getApiBase()}/ai/agent/chat`, {
+      method: "POST",
+      credentials: "include",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "X-Requested-With": "fetch"
+      },
+      body: JSON.stringify({
+        ...(conversationId ? { conversationId } : {}),
+        message,
+        context
+      })
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" || signal?.aborted) {
+      const abortErr = new Error("请求已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      throw abortErr;
+    }
+    throw err;
+  }
+
+  if (!response.ok) {
+    let payload = null;
+    try { payload = await response.json(); } catch { payload = null; }
+    const error = new Error(payload?.message || `请求失败 (${response.status})`);
+    error.status = response.status;
+    error.payload = payload;
+    if (response.status === 401) unauthorizedHandler?.(error);
+    throw error;
+  }
+
+  if (!response.body) {
+    throw new Error("浏览器不支持流式响应");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+
+  function dispatchBlock(block) {
+    if (!block.trim()) return;
+    let eventName = "message";
+    const dataLines = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith("event:")) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trim());
+      }
+    }
+    if (!dataLines.length) return;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      parsed = { raw: dataLines.join("\n") };
+    }
+    onEvent?.(eventName, parsed);
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+      for (const block of blocks) {
+        dispatchBlock(block);
+      }
+    }
+    if (buffer.trim()) dispatchBlock(buffer);
+  } catch (err) {
+    if (err?.name === "AbortError" || signal?.aborted) {
+      const abortErr = new Error("请求已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+}
+
 export async function aiParseInput(payload, { signal } = {}) {
   return request("/ai/parse-input", { method: "POST", body: JSON.stringify(payload), signal });
 }
