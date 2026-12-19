@@ -41,6 +41,7 @@ export function ReportView({
   data,
   todayKey,
   authorName,
+  isImpersonating = false,
   canAccessTeam,
   isSuperAdmin,
   departments = [],
@@ -353,7 +354,7 @@ export function ReportView({
                   <span className="field-label">汇总范围</span>
                   <div className="segmented full">
                     <button type="button" className={`segmented-item ${scope === "personal" ? "active" : ""}`} onClick={() => setScope("personal")}>
-                      个人
+                      {isImpersonating && authorName ? authorName : "个人"}
                     </button>
                     {canAccessTeam ? (
                       <button type="button" className={`segmented-item ${scope === "department" ? "active" : ""}`} onClick={() => setScope("department")}>

@@ -850,7 +850,7 @@ export function TodayView({
                 <div className="card-header">
                   <div className="card-title">
                     <Icon.Users size={15} style={{ color: "var(--accent)" }} />
-                    <span>我参与的同事协同</span>
+                    <span>{isImpersonating ? "同事协同（参与中）" : "我参与的同事协同"}</span>
                   </div>
                   <span className="badge badge-active tabular">{collabTasks.length}</span>
                 </div>

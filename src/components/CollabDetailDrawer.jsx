@@ -20,6 +20,7 @@ function safeExternalUrl(raw) {
 export function CollabDetailDrawer({
   open,
   target, // { workspaceUserId, taskId, day, notification }
+  activeWorkspaceUserId = null,
   todayKey,
   mentionUsers,
   currentUser,
@@ -113,6 +114,7 @@ export function CollabDetailDrawer({
   const project = task?.projectId ? projects.find((p) => Number(p.id) === Number(task.projectId)) : null;
   const notification = target?.notification;
   const isOwnTask = Boolean(owner && currentUser && Number(owner.id) === Number(currentUser.id));
+  const isInOwnerWorkspace = Boolean(owner && activeWorkspaceUserId && Number(owner.id) === Number(activeWorkspaceUserId));
 
   const mentionedDraftUsers = useMemo(
     () => findMentionedUsers(metaDraft?.participants || "", mentionUsers),
@@ -393,7 +395,7 @@ export function CollabDetailDrawer({
                 className="btn btn-secondary btn-sm"
                 onClick={() => onOpenFullEdit(task)}
               >
-                <Icon.Edit size={13} /> 完整编辑 / AI 拆解
+                <Icon.Edit size={13} /> {isInOwnerWorkspace ? "完整编辑" : "回我的工作台编辑"}
               </button>
             ) : detail?.canEditWorkspace ? (
               <button
@@ -401,7 +403,15 @@ export function CollabDetailDrawer({
                 className="btn btn-secondary btn-sm"
                 onClick={() => onOpenOwnerWorkspace?.(owner, task, target?.day)}
               >
-                进入工作台 <Icon.ArrowRight size={13} />
+                {isInOwnerWorkspace ? (
+                  <>
+                    <Icon.Calendar size={13} /> 在周历中查看
+                  </>
+                ) : (
+                  <>
+                    进入工作台 <Icon.ArrowRight size={13} />
+                  </>
+                )}
               </button>
             ) : (
               <button type="button" className="btn btn-secondary btn-sm" onClick={onClose}>关闭</button>

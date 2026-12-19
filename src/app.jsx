@@ -687,6 +687,10 @@ function App() {
   const backupOwner = currentUser && workspaceId ? `${currentUser.id}:${workspaceId}` : null;
   const isImpersonating = Boolean(currentUser && workspaceUser && workspaceUser.id !== currentUser.id);
   const isReadOnlyWorkspace = isImpersonating && !impersonateEditMode;
+  const workspaceUserRef = useRef(workspaceUser);
+  workspaceUserRef.current = workspaceUser;
+  const isReadOnlyWorkspaceRef = useRef(isReadOnlyWorkspace);
+  isReadOnlyWorkspaceRef.current = isReadOnlyWorkspace;
 
   const dismissToast = useCallback((id) => {
     setToasts((current) => current.filter((item) => item.id !== id));
@@ -708,22 +712,32 @@ function App() {
       undoStackRef.current = [];
       redoStackRef.current = [];
       rawDispatch({ type: "loadRemote", data: next });
-      // Check if we had a pending deep-link jump from a notification after switching workspace
+      // Check if we had a pending deep-link jump after switching workspace
       if (pendingJumpRef.current) {
         const target = pendingJumpRef.current;
-        const found = (next.tasks || []).find((t) => t.id === target.taskId);
-        if (found) {
+        const activeWsId = workspaceUserRef.current?.id;
+        if (!target.workspaceUserId || Number(target.workspaceUserId) === Number(activeWsId)) {
+          const found = (next.tasks || []).find((t) => t.id === target.taskId);
           pendingJumpRef.current = null;
-          const canEditTarget = !isReadOnlyWorkspace;
-          window.setTimeout(() => {
-            setHighlightedTaskId(target.taskId);
-            window.setTimeout(() => setHighlightedTaskId(null), 2200);
-            if (target.day && isValidDayKey(target.day) && canEditTarget) {
-              setPlanDrawer({ open: true, taskId: target.taskId, day: target.day });
-            } else {
-              setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
-            }
-          }, 120);
+          if (found) {
+            const canEditTarget = !isReadOnlyWorkspaceRef.current;
+            window.setTimeout(() => {
+              if (target.day && isValidDayKey(target.day)) {
+                const currentMon = getMonday(new Date(`${todayKey}T00:00:00`));
+                const targetMon = getMonday(new Date(`${target.day}T00:00:00`));
+                const deltaWeeks = Math.round(diffDays(dateKey(currentMon), dateKey(targetMon)) / 7);
+                if (Number.isFinite(deltaWeeks)) setWeekOffset(deltaWeeks);
+                setMobileDay(target.day);
+              }
+              setHighlightedTaskId(target.taskId);
+              window.setTimeout(() => setHighlightedTaskId(null), 2200);
+              if (!target.forceTaskDrawer && target.day && isValidDayKey(target.day) && canEditTarget) {
+                setPlanDrawer({ open: true, taskId: target.taskId, day: target.day });
+              } else {
+                setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
+              }
+            }, 120);
+          }
         }
       }
     },
@@ -1234,6 +1248,7 @@ function App() {
       setSearchQuery("");
       setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
       setPlanDrawer({ open: false, taskId: null, day: null });
+      setCollabDrawer({ open: false, target: null });
       const returningOwn = currentUser && user.id === currentUser.id;
       if (!silent) {
         pushToast(
@@ -1396,8 +1411,14 @@ function App() {
     const taskId = notification.sourceTaskId;
     const day = notification.sourceDay;
 
-    // Own currently-open workspace -> open directly in local editor
-    if (targetWorkspaceId && targetWorkspaceId === workspaceUser?.id && taskId) {
+    // Own task while already in own workspace -> open directly in local editor
+    const isOwnActiveWorkspace = Boolean(
+      targetWorkspaceId &&
+      currentUser?.id &&
+      Number(targetWorkspaceId) === Number(currentUser.id) &&
+      Number(targetWorkspaceId) === Number(workspaceUser?.id)
+    );
+    if (isOwnActiveWorkspace && taskId) {
       const found = dataRef.current.tasks.find((t) => t.id === taskId);
       if (found) {
         if (day && isValidDayKey(day) && !isReadOnlyWorkspace) {
@@ -1427,7 +1448,7 @@ function App() {
     }
 
     pushToast("该通知缺少任务定位信息", "warning");
-  }, [todayKey, workspaceUser?.id, isReadOnlyWorkspace, pushToast]);
+  }, [todayKey, currentUser?.id, workspaceUser?.id, isReadOnlyWorkspace, pushToast]);
 
   const handleAssignTask = useCallback(async ({ targetUserId, task }) => {
     try {
@@ -1618,7 +1639,7 @@ function App() {
       { id: "act-projects", group: "导航视图", label: "前往：项目空间（跨部门协作）", sub: "4", icon: <Icon.Briefcase size={15} />, action: () => setView("projects") },
       ...(canAccessTeam ? [{ id: "act-team", group: "导航视图", label: "前往：团队总览", icon: <Icon.Users size={15} />, action: () => navigateToView("team") }] : []),
       { id: "act-archive", group: "导航视图", label: "前往：已完结归档", icon: <Icon.Archive size={15} />, action: () => navigateToView("archive") },
-      { id: "act-settings", group: "导航视图", label: "打开：设置中心（钉钉 / AI / 历史恢复）", icon: <Icon.Settings size={15} />, action: () => navigateToView("settings") },
+      { id: "act-settings", group: "导航视图", label: isSuperAdmin ? "打开：设置中心（钉钉 / AI / 数据容灾）" : "打开：设置中心（账号安全 / 钉钉推送 / 偏好）", icon: <Icon.Settings size={15} />, action: () => navigateToView("settings") },
       { id: "act-theme-dark", group: "外观偏好", label: "切换深色模式", icon: <Icon.Moon size={15} />, action: () => preferences.setThemeMode("dark") },
       { id: "act-theme-light", group: "外观偏好", label: "切换浅色模式", icon: <Icon.Sun size={15} />, action: () => preferences.setThemeMode("light") }
     ];
@@ -1638,6 +1659,9 @@ function App() {
       });
     });
 
+    const taskGroupLabel = isImpersonating
+      ? `跳转任务（${workspaceUser?.displayName || workspaceUser?.username || "成员"}${isReadOnlyWorkspace ? " · 只读" : " · 代管"}）`
+      : "跳转任务";
     data.tasks.forEach((task) => {
       const planSnippet = Object.values(task.dailyActions || {})
         .flat()
@@ -1646,7 +1670,7 @@ function App() {
         .slice(0, 400);
       list.push({
         id: `task-${task.id}`,
-        group: "跳转任务",
+        group: taskGroupLabel,
         label: task.name,
         sub: `${task.category} · ${task.status}${task.blocked ? " · 阻塞" : ""}`,
         keywords: `${task.responsible} ${task.participants} ${task.description || ""} ${planSnippet}`,
@@ -1683,7 +1707,7 @@ function App() {
       });
     }
     return list;
-  }, [currentUser, isReadOnlyWorkspace, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser, navigateToView, openAgentWithPrompt]);
+  }, [currentUser, workspaceUser?.displayName, workspaceUser?.username, isImpersonating, isReadOnlyWorkspace, isSuperAdmin, canAccessTeam, projects, data.tasks, data.archivedTasks, adminUsers, preferences, switchWorkspaceUser, navigateToView, openAgentWithPrompt]);
 
   // ---- Settings Handlers ----
 
@@ -2025,14 +2049,6 @@ function App() {
         }
       }}
       onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
-      onOpenOwnTask={(taskId) => {
-        const found = data.tasks.find((t) => t.id === taskId);
-        if (found) {
-          setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
-        } else if (workspaceUser?.id && taskId) {
-          setCollabDrawer({ open: true, target: { workspaceUserId: workspaceUser.id, taskId } });
-        }
-      }}
       onGoToProjectReport={(projectId) => {
         setReportTarget({ scope: "project", mode: "weekly", departmentId: null, projectId });
         setView("report");
@@ -2047,6 +2063,7 @@ function App() {
       data={data}
       todayKey={todayKey}
       authorName={workspaceUser?.displayName || workspaceUser?.username}
+      isImpersonating={isImpersonating}
       canAccessTeam={canAccessTeam}
       isSuperAdmin={isSuperAdmin}
       departments={departments}
@@ -2740,6 +2757,7 @@ function App() {
       <CollabDetailDrawer
         open={collabDrawer.open}
         target={collabDrawer.target}
+        activeWorkspaceUserId={workspaceUser?.id}
         todayKey={todayKey}
         mentionUsers={mentionUsers}
         currentUser={currentUser}
@@ -2753,10 +2771,17 @@ function App() {
         onOpenOwnerWorkspace={async (owner, task, day) => {
           setCollabDrawer({ open: false, target: null });
           if (Number(owner.id) === Number(workspaceUser?.id)) {
+            if (day && isValidDayKey(day)) {
+              const currentMon = getMonday(new Date(`${todayKey}T00:00:00`));
+              const targetMon = getMonday(new Date(`${day}T00:00:00`));
+              const deltaWeeks = Math.round(diffDays(dateKey(currentMon), dateKey(targetMon)) / 7);
+              if (Number.isFinite(deltaWeeks)) setWeekOffset(deltaWeeks);
+              setMobileDay(day);
+            }
             setView("week");
             setHighlightedTaskId(task.id);
             window.setTimeout(() => setHighlightedTaskId(null), 2200);
-            if (day && !isReadOnlyWorkspace) {
+            if (day && isValidDayKey(day) && !isReadOnlyWorkspace) {
               setPlanDrawer({ open: true, taskId: task.id, day });
             } else {
               const found = dataRef.current.tasks.find((t) => t.id === task.id);
@@ -2765,13 +2790,24 @@ function App() {
             return;
           }
           const targetUser = adminUsers.find((u) => u.id === owner.id) || owner;
-          pendingJumpRef.current = { taskId: task.id, day };
+          pendingJumpRef.current = { workspaceUserId: targetUser.id, taskId: task.id, day };
           await switchWorkspaceUser(targetUser, { targetView: "week" });
         }}
-        onOpenFullEdit={(task) => {
+        onOpenFullEdit={async (task) => {
           setCollabDrawer({ open: false, target: null });
-          const found = dataRef.current.tasks.find((t) => t.id === task?.id) || task;
-          if (found) setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
+          if (!task?.id) return;
+          if (currentUser && Number(workspaceUser?.id) !== Number(currentUser.id)) {
+            pendingJumpRef.current = {
+              workspaceUserId: currentUser.id,
+              taskId: task.id,
+              day: null,
+              forceTaskDrawer: true
+            };
+            await switchWorkspaceUser(currentUser, { targetView: view === "projects" ? "projects" : "week" });
+            return;
+          }
+          const found = dataRef.current.tasks.find((t) => t.id === task.id) || task;
+          setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
         }}
         onTaskMutated={({ workspaceUserId }) => {
           setProjectBoardRefreshKey((k) => k + 1);

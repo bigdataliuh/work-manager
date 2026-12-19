@@ -43,7 +43,6 @@ export function ProjectsView({
   onRefreshProjects,
   onOwnWorkspaceMutated,
   onOpenCollabTask,
-  onOpenOwnTask,
   onGoToProjectReport,
   onAskConfirm,
   onToast
@@ -826,10 +825,7 @@ export function ProjectsView({
                           key={`${task.workspaceUser?.id}-${task.id}-${task.archived ? "arch" : "live"}`}
                           className="project-task-card"
                           style={task.archived ? { opacity: 0.85 } : undefined}
-                          onClick={() => {
-                            if (isOwnerTask && !task.archived) onOpenOwnTask?.(task.id);
-                            else onOpenCollabTask?.({ workspaceUserId: task.workspaceUser?.id, taskId: task.id });
-                          }}
+                          onClick={() => onOpenCollabTask?.({ workspaceUserId: task.workspaceUser?.id, taskId: task.id })}
                         >
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
