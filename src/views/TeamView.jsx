@@ -708,7 +708,7 @@ export function TeamView({
                 <input
                   value={query}
                   onChange={(event) => setQuery(event.target.value)}
-                  placeholder="搜索成员、职位、部门或任务…"
+                  placeholder="搜索成员、部门或任务…"
                   aria-label="搜索团队成员"
                 />
                 {query ? (

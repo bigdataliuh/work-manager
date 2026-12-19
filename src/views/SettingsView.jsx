@@ -440,7 +440,7 @@ export function SettingsView({
                 <div className="card-header"><div className="card-title"><Icon.Folder size={15} /> 任务分类与自定义配色</div></div>
                 <div className="card-body">
                   <form
-                    style={{ display: "flex", gap: 8, marginBottom: 14 }}
+                    style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 14 }}
                     onSubmit={(event) => {
                       event.preventDefault();
                       if (!newCatName.trim()) return;
@@ -448,7 +448,7 @@ export function SettingsView({
                     }}
                   >
                     <input className="field-input" placeholder="输入新分类名称…" value={newCatName} onChange={(e) => setNewCatName(e.target.value)} />
-                    <button type="submit" className="btn btn-primary" disabled={!newCatName.trim()}>
+                    <button type="submit" className="btn btn-primary" style={{ height: 36 }} disabled={!newCatName.trim()}>
                       <Icon.Plus size={14} /> 新增分类
                     </button>
                   </form>
@@ -461,15 +461,15 @@ export function SettingsView({
                           <div className="admin-table-row" style={{ borderBottom: "none" }}>
                             {renamingCat === category ? (
                               <form
-                                style={{ display: "flex", gap: 6, flex: 1 }}
+                                style={{ display: "flex", alignItems: "center", gap: 6, flex: 1 }}
                                 onSubmit={(event) => {
                                   event.preventDefault();
                                   if (onRenameCategory(category, renameDraft.trim())) setRenamingCat(null);
                                 }}
                               >
                                 <input className="field-input" style={{ height: 30, padding: "0 8px" }} value={renameDraft} autoFocus onChange={(e) => setRenameDraft(e.target.value)} />
-                                <button type="submit" className="btn btn-primary btn-sm">保存</button>
-                                <button type="button" className="btn btn-ghost btn-sm" onClick={() => setRenamingCat(null)}>取消</button>
+                                <button type="submit" className="btn btn-primary btn-sm" style={{ height: 30 }}>保存</button>
+                                <button type="button" className="btn btn-ghost btn-sm" style={{ height: 30 }} onClick={() => setRenamingCat(null)}>取消</button>
                               </form>
                             ) : (
                               <>
@@ -657,7 +657,7 @@ export function SettingsView({
                 <div className="card">
                   <div className="card-header" style={{ flexWrap: "wrap" }}>
                     <div className="card-title"><Icon.Users size={15} /> 账号列表 ({filteredAdminUsers.length})</div>
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       {assignableDepartments.length > 0 ? (
                         <CustomSelect
                           variant="compact"

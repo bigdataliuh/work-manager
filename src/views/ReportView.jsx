@@ -446,7 +446,7 @@ export function ReportView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 30, height: 34, flexShrink: 0 }}
+                      style={{ width: 30, height: 36, flexShrink: 0 }}
                       aria-label="上一周"
                       onClick={() => setSelectedMonday((m) => shiftDayKey(m, -7))}
                     >
@@ -461,7 +461,7 @@ export function ReportView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 30, height: 34, flexShrink: 0 }}
+                      style={{ width: 30, height: 36, flexShrink: 0 }}
                       aria-label="下一周"
                       onClick={() => setSelectedMonday((m) => shiftDayKey(m, 7))}
                     >
@@ -476,7 +476,7 @@ export function ReportView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 30, height: 34, flexShrink: 0 }}
+                      style={{ width: 30, height: 36, flexShrink: 0 }}
                       aria-label="上个月"
                       onClick={() => {
                         const prev = getMonthBounds(monthBounds.year, monthBounds.month - 1);
@@ -494,7 +494,7 @@ export function ReportView({
                     <button
                       type="button"
                       className="btn btn-secondary btn-icon"
-                      style={{ width: 30, height: 34, flexShrink: 0 }}
+                      style={{ width: 30, height: 36, flexShrink: 0 }}
                       aria-label="下个月"
                       onClick={() => {
                         const next = getMonthBounds(monthBounds.year, monthBounds.month + 1);

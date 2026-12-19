@@ -27,6 +27,7 @@ const hashOf = (name) =>
 const indexPath = file("index.html");
 const html = readFileSync(indexPath, "utf8");
 const next = html
+  .replace(/(\.\/assets\/favicon\.png)(\?v=[^"]*)?"/g, `$1?v=${hashOf("assets/favicon.png")}"`)
   .replace(/(\.\/styles\.css)(\?v=[^"]*)?"/, `$1?v=${hashOf("styles.css")}"`)
   .replace(/(\.\/app\.js)(\?v=[^"]*)?"/, `$1?v=${hashOf("app.js")}"`);
 

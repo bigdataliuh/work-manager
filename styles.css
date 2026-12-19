@@ -327,6 +327,12 @@ textarea:focus-visible,
   transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
 }
 
+.field-input,
+.field-select {
+  height: 36px;
+  padding: 0 11px;
+}
+
 .field-input::placeholder,
 .field-textarea::placeholder {
   color: var(--ink-faint);
@@ -1033,18 +1039,18 @@ textarea:focus-visible,
 
 .search-box input {
   width: 210px;
-  height: 32px;
+  height: 34px;
   padding: 0 28px 0 32px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-subtle);
+  color: var(--ink-primary);
   font-size: 13px;
-  transition: width 0.18s ease, border-color 0.14s ease, background 0.14s ease;
+  transition: border-color 0.14s ease, background 0.14s ease, box-shadow 0.14s ease;
 }
 
 .search-box input:focus {
   outline: none;
-  width: 260px;
   background: var(--surface);
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-ring);
@@ -1345,12 +1351,17 @@ textarea:focus-visible,
 
 .quick-add-bar {
   display: flex;
+  align-items: center;
   gap: 8px;
   padding: 12px 16px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--surface-subtle);
   border-radius: var(--radius-md) var(--radius-md) 0 0;
   flex-wrap: wrap;
+}
+
+.quick-add-bar > .btn {
+  height: 36px;
 }
 
 .quick-add-select {
@@ -1378,14 +1389,23 @@ textarea:focus-visible,
 }
 
 .quick-add-input {
-  flex: 1;
+  width: 100%;
+  flex: none;
   min-width: 0;
   height: 36px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
+  color: var(--ink-primary);
   padding: 0 12px;
   font-size: 13.5px;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
+
+.quick-add-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-ring);
 }
 
 .quick-add-input.has-inline-tools {
@@ -2304,13 +2324,13 @@ textarea:focus-visible,
 }
 
 .pill-btn {
-  height: 30px;
-  padding: 0 11px;
+  height: 34px;
+  padding: 0 12px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--surface);
   color: var(--ink-secondary);
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 500;
   cursor: pointer;
   transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
@@ -3299,10 +3319,7 @@ textarea:focus-visible,
 
 @media (max-width: 1240px) {
   .search-box input {
-    width: 160px;
-  }
-  .search-box input:focus {
-    width: 200px;
+    width: 180px;
   }
 }
 
@@ -3488,6 +3505,7 @@ textarea:focus-visible,
 .mention-input-wrap > input,
 .mention-input-wrap > textarea {
   width: 100%;
+  flex: none;
 }
 
 .mention-popover {
@@ -4050,7 +4068,7 @@ textarea:focus-visible,
 }
 
 .cselect-compact {
-  height: 32px;
+  height: 34px;
   padding: 0 9px 0 11px;
   border-radius: var(--radius-sm);
   font-size: 12.5px;

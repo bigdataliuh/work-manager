@@ -2321,7 +2321,7 @@ function App() {
               {!sidebarCollapsed ? (
                 <div className="brand-text">
                   <div className="brand-name">江苏文创</div>
-                  <div className="brand-sub">部门协作工作台</div>
+                  <div className="brand-sub">工作台</div>
                 </div>
               ) : null}
               <button

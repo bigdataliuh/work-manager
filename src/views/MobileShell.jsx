@@ -320,14 +320,14 @@ export function MobileShell({
 
             {!readOnly ? (
               <form className="card" style={{ padding: 10, marginBottom: 12, display: "flex", flexDirection: "column", gap: 8 }} onSubmit={handleQuickSubmit}>
-                <div style={{ display: "flex", gap: 6 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                   <input
                     className="field-input"
                     value={quickText}
                     onChange={(e) => setQuickText(e.target.value)}
                     placeholder={effectiveTaskId === "__inbox__" ? "写一条今日临时待办（勾完自动进日报）…" : `快速记录${isSelectedToday ? "今日" : "当日"}计划…`}
                   />
-                  <button type="submit" className="btn btn-primary" disabled={!quickText.trim()}>添加</button>
+                  <button type="submit" className="btn btn-primary" style={{ height: 36 }} disabled={!quickText.trim()}>添加</button>
                 </div>
                 {activeTasks.length > 0 ? (
                   <CustomSelect
@@ -367,7 +367,7 @@ export function MobileShell({
                         {isEditing ? (
                           <input
                             className="field-input"
-                            style={{ padding: "4px 8px", fontSize: 13 }}
+                            style={{ height: 30, padding: "0 8px", fontSize: 13 }}
                             value={editingInboxText}
                             autoFocus
                             onChange={(e) => setEditingInboxText(e.target.value)}

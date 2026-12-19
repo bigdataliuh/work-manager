@@ -180,8 +180,8 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
                           ]}
                           ariaLabel="上级部门"
                         />
-                        <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !editName.trim()}>保存</button>
-                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingId(null)}>取消</button>
+                        <button type="submit" className="btn btn-primary btn-sm" style={{ height: 30 }} disabled={busy || !editName.trim()}>保存</button>
+                        <button type="button" className="btn btn-ghost btn-sm" style={{ height: 30 }} onClick={() => setEditingId(null)}>取消</button>
                       </div>
                       <input
                         className="field-input"
