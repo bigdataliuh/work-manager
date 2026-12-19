@@ -1525,14 +1525,15 @@ function App() {
     }
   }, []);
 
-  const handleAgentUndoProposal = useCallback(async (previousRevision) => {
-    const actorId = currentUserRef.current?.id;
-    if (!actorId || typeof previousRevision !== "number") return false;
+  const handleAgentUndoProposal = useCallback(async (previousRevision, targetWorkspaceId = null) => {
+    const wsId = targetWorkspaceId || currentUserRef.current?.id;
+    if (!wsId || typeof previousRevision !== "number") return false;
     try {
-      const restored = await restoreStateHistory(String(actorId), previousRevision);
-      if (restored?.state && Number(workspaceUser?.id) === Number(actorId)) {
+      const restored = await restoreStateHistory(String(wsId), previousRevision);
+      if (restored?.state && Number(workspaceUser?.id) === Number(wsId)) {
         sync.applyServerSnapshot(restored.state, restored.revision);
       }
+      setProjectBoardRefreshKey((k) => k + 1);
       pushToast("已撤销智能体刚才的工作台修改", "success");
       return true;
     } catch (err) {
@@ -1541,16 +1542,17 @@ function App() {
     }
   }, [workspaceUser?.id, sync, pushToast]);
 
-  const handleAgentWorkspaceSnapshot = useCallback((snapshot, previousRevision, resultMessage) => {
-    const actorId = currentUserRef.current?.id;
-    if (snapshot?.state && actorId && Number(workspaceUser?.id) === Number(actorId)) {
+  const handleAgentWorkspaceSnapshot = useCallback((snapshot, previousRevision, resultMessage, targetWorkspaceId = null) => {
+    const wsId = targetWorkspaceId || snapshot?.workspaceUserId || currentUserRef.current?.id;
+    if (snapshot?.state && wsId && Number(workspaceUser?.id) === Number(wsId)) {
       sync.applyServerSnapshot(snapshot.state, snapshot.revision);
     }
+    setProjectBoardRefreshKey((k) => k + 1);
     pushToast(
       resultMessage || "已更新工作台",
       "success",
       typeof previousRevision === "number"
-        ? { onUndo: () => { handleAgentUndoProposal(previousRevision); } }
+        ? { onUndo: () => { handleAgentUndoProposal(previousRevision, wsId); } }
         : {}
     );
   }, [workspaceUser?.id, sync, pushToast, handleAgentUndoProposal]);
@@ -2827,17 +2829,22 @@ function App() {
         canAccessTeam={canAccessTeam}
         isSuperAdmin={isSuperAdmin}
         currentView={view}
+        selectedProjectId={view === "projects" ? selectedProjectId : null}
+        selectedProjectName={view === "projects" ? (projects.find((p) => Number(p.id) === Number(selectedProjectId))?.name || "") : ""}
+        activeTaskId={taskDrawer.open ? (liveTaskDrawerTask?.id || "") : (planDrawer.open ? (planDrawerTask?.id || "") : "")}
+        activeTaskName={taskDrawer.open ? (liveTaskDrawerTask?.name || "") : (planDrawer.open ? (planDrawerTask?.name || "") : "")}
         todayKey={todayKey}
         aiStatus={aiStatus}
         tasks={data.tasks}
         launchRequest={agentLaunch}
         onClose={() => setAgentOpen(false)}
         onBeforeSend={async () => {
-          if (!mustChangePassword && !isImpersonating) {
+          if (!mustChangePassword && !isReadOnlyWorkspace) {
             await sync.flushNow();
           }
         }}
         onWorkspaceSnapshot={handleAgentWorkspaceSnapshot}
+        onNotificationsMutated={() => refreshNotifications().catch(() => {})}
         onUndoProposal={handleAgentUndoProposal}
         onOpenTask={handleOpenTask}
         onOpenAiSettings={() => {

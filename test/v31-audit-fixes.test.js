@@ -381,21 +381,27 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.8-max"), true);
     assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.7-plus"), true);
 
-    // 2. RBAC tool exposure (including report scope isolation)
+    // 2. Orthogonal 8-tool RBAC isolation (no bloated duplicate tools; member schema strips team params)
     const memberToolDefs = buildAgentToolDefinitions({ canAccessTeam: false });
     const managerToolDefs = buildAgentToolDefinitions({ canAccessTeam: true });
+    assert.equal(memberToolDefs.length, 8);
+    assert.equal(managerToolDefs.length, 8);
     const memberTools = memberToolDefs.map((t) => t.function.name);
-    const managerTools = managerToolDefs.map((t) => t.function.name);
-    assert.equal(memberTools.includes("get_team_overview"), false);
-    assert.equal(managerTools.includes("get_team_overview"), true);
-    assert.equal(memberTools.includes("get_member_schedule"), false);
-    assert.equal(managerTools.includes("get_member_schedule"), true);
+    const memberQueryProps = memberToolDefs.find((t) => t.function.name === "query_workspace")?.function?.parameters?.properties;
+    const managerQueryProps = managerToolDefs.find((t) => t.function.name === "query_workspace")?.function?.parameters?.properties;
+    assert.equal(memberQueryProps?.members, undefined);
+    assert.equal(Boolean(managerQueryProps?.members), true);
+    const memberOrgSchema = memberToolDefs.find((t) => t.function.name === "query_org_and_projects")?.function?.parameters?.properties;
+    const managerOrgSchema = managerToolDefs.find((t) => t.function.name === "query_org_and_projects")?.function?.parameters?.properties;
+    assert.deepEqual(memberOrgSchema?.view?.enum, ["projects"]);
+    assert.deepEqual(managerOrgSchema?.view?.enum, ["projects", "team_workload", "directory"]);
     const memberReportSchema = memberToolDefs.find((t) => t.function.name === "draft_work_report")?.function?.parameters?.properties;
     const managerReportSchema = managerToolDefs.find((t) => t.function.name === "draft_work_report")?.function?.parameters?.properties;
     assert.deepEqual(memberReportSchema?.scope?.enum, ["personal", "project"]);
     assert.equal(memberReportSchema?.departmentId, undefined);
     assert.deepEqual(managerReportSchema?.scope?.enum, ["personal", "department", "project"]);
     assert.equal(Boolean(managerReportSchema?.departmentId), true);
+    assert.equal(memberTools.includes("get_task_detail"), true);
     assert.equal(memberTools.includes("propose_create_items"), true);
     assert.equal(memberTools.includes("propose_update_workspace"), true);
     assert.equal(memberTools.includes("propose_push_dingtalk"), true);
@@ -475,20 +481,35 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
           { op: "reschedule_plan", taskId: "t1", fromDay: "2026-12-19", toDay: "2026-12-21", title: "核对报价单" },
           { op: "add_daily_plan", taskId: "t1", day: "2026-12-19", title: "准备评审PPT", reason: "提前备稿" },
           { op: "toggle_plan_done", taskId: "t1", day: "2026-12-19", title: "准备评审PPT", done: true },
-          { op: "update_task", taskId: "t1", priority: "高", deadlineDate: "", blocked: false },
+          { op: "update_task", taskId: "t1", priority: "高", deadlineDate: "", blocked: false, participants: "@zhangsan" },
+          { op: "update_checklist", taskId: "t1", checklistAdd: ["确认预算签字", "同步设计图"] },
           { op: "toggle_inbox_done", inboxId: "in1", done: true }
         ]
       }
-    }, { todayKey: "2026-12-19" });
-    assert.equal(updated.appliedCount, 5);
+    }, { todayKey: "2026-12-19", mentionUsers: [{ id: 1, username: "zhangsan", displayName: "张三" }] });
+    assert.equal(updated.appliedCount, 6);
     const t1 = updated.nextState.tasks[0];
     assert.equal(t1.priority, "高");
     assert.equal(t1.deadlineMode, "none");
     assert.equal(t1.blocked, false);
+    assert.equal(t1.participants, "@张三");
+    assert.equal(t1.checklist.length, 2);
     assert.equal(t1.dailyActions["2026-12-21"]?.length, 1);
     assert.equal(t1.dailyActions["2026-12-19"]?.[0]?.done, true);
     assert.equal(updated.nextState.inbox[0].done, true);
     assert.equal(updated.nextState.inbox[0].doneDay, "2026-12-19");
+
+    const toggledChecklist = applyProposalOperationsToState(updated.nextState, {
+      type: "update_workspace",
+      payload: {
+        operations: [
+          { op: "update_checklist", taskId: "t1", checklistToggle: [{ text: "预算签字", done: true }] }
+        ]
+      }
+    }, { todayKey: "2026-12-19" });
+    assert.equal(toggledChecklist.appliedCount, 1);
+    assert.equal(toggledChecklist.nextState.tasks[0].checklist[0].done, true);
+    assert.equal(toggledChecklist.nextState.tasks[0].checklist[1].done, false);
 
     const archived = applyProposalOperationsToState(updated.nextState, {
       type: "update_workspace",

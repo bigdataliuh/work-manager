@@ -16,8 +16,11 @@ const OP_TYPE_META = {
   reschedule_plan: { label: "顺延改期", tone: "warning" },
   toggle_plan_done: { label: "完成状态", tone: "success" },
   update_task: { label: "更新任务", tone: "accent" },
+  update_checklist: { label: "子清单", tone: "accent" },
   archive_task: { label: "完结归档", tone: "muted" },
-  toggle_inbox_done: { label: "临时待办", tone: "success" }
+  toggle_inbox_done: { label: "临时待办", tone: "success" },
+  add_comment: { label: "发表评论", tone: "accent" },
+  complete_notification: { label: "处理提醒", tone: "success" }
 };
 
 function getTimeGreeting() {
@@ -398,6 +401,7 @@ function ProposalCard({
                         {item.projectName ? <span>项目：{item.projectName}</span> : null}
                         {item.deadlineDate ? <span>截止 {item.deadlineDate}</span> : null}
                         {item.participants ? <span>{item.participants}</span> : null}
+                        {Array.isArray(item.checklist) && item.checklist.length > 0 ? <span>清单 {item.checklist.length} 项</span> : null}
                       </>
                     )}
                   </div>
@@ -525,6 +529,10 @@ export function AiAgentPanel({
   canAccessTeam = false,
   isSuperAdmin = false,
   currentView = "today",
+  selectedProjectId = null,
+  selectedProjectName = "",
+  activeTaskId = "",
+  activeTaskName = "",
   todayKey = "",
   aiStatus = null,
   tasks = [],
@@ -532,6 +540,7 @@ export function AiAgentPanel({
   onClose,
   onBeforeSend,
   onWorkspaceSnapshot,
+  onNotificationsMutated,
   onUndoProposal,
   onOpenTask,
   onOpenAiSettings,
@@ -905,6 +914,10 @@ export function AiAgentPanel({
           context: {
             todayKey,
             currentView,
+            selectedProjectId,
+            selectedProjectName,
+            activeTaskId,
+            activeTaskName,
             isImpersonating,
             workspaceUserName: workspaceUser?.displayName || workspaceUser?.username || ""
           }
@@ -1011,6 +1024,10 @@ export function AiAgentPanel({
     onBeforeSend,
     todayKey,
     currentView,
+    selectedProjectId,
+    selectedProjectName,
+    activeTaskId,
+    activeTaskName,
     isImpersonating,
     workspaceUser,
     refreshConversations,
@@ -1130,8 +1147,16 @@ export function AiAgentPanel({
       if (res?.proposal) {
         patchProposalInState(messageId, proposal.id, () => res.proposal);
       }
+      if (res?.notificationsMutated) {
+        onNotificationsMutated?.();
+      }
       if (res?.workspaceMutated && res?.snapshot?.state) {
-        onWorkspaceSnapshot?.(res.snapshot, res.previousRevision, res.proposal?.resultMessage || "已执行操作");
+        onWorkspaceSnapshot?.(
+          res.snapshot,
+          res.previousRevision,
+          res.proposal?.resultMessage || "已执行操作",
+          res.targetWorkspaceId
+        );
       } else {
         onToast?.(res?.proposal?.resultMessage || "已执行操作", "success");
       }
@@ -1163,7 +1188,7 @@ export function AiAgentPanel({
     if (busyProposalKey || typeof proposal.previousRevision !== "number") return;
     setBusyProposalKey(key);
     try {
-      const ok = await onUndoProposal?.(proposal.previousRevision);
+      const ok = await onUndoProposal?.(proposal.previousRevision, proposal.targetWorkspaceId);
       if (ok) {
         patchProposalInState(messageId, proposal.id, (p) => ({ ...p, undone: true }));
       }
