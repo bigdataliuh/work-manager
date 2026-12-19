@@ -315,16 +315,13 @@ export function WeekView({
   const [dragTarget, setDragTarget] = useState(null);
   const [workdaysOnly, setWorkdaysOnly] = useState(() => loadWorkdaysPref());
 
-  function toggleWorkdaysOnly() {
-    setWorkdaysOnly((prev) => {
-      const next = !prev;
-      try {
-        localStorage.setItem(WORKDAYS_PREF_KEY, next ? "1" : "0");
-      } catch {
-        // ignore
-      }
-      return next;
-    });
+  function updateWorkdaysOnly(next) {
+    setWorkdaysOnly(next);
+    try {
+      localStorage.setItem(WORKDAYS_PREF_KEY, next ? "1" : "0");
+    } catch {
+      // ignore
+    }
   }
 
   const visibleDays = useMemo(() => (workdaysOnly ? days.slice(0, 5) : days), [days, workdaysOnly]);
@@ -456,14 +453,26 @@ export function WeekView({
         </div>
 
         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className={`filter-pill ${workdaysOnly ? "active" : ""}`}
-            title="自动记住你的周历列数偏好"
-            onClick={toggleWorkdaysOnly}
-          >
-            {workdaysOnly ? "仅工作日（周一–五）" : "完整 7 天"}
-          </button>
+          <div className="segmented" role="group" aria-label="周历显示天数">
+            <button
+              type="button"
+              className={`segmented-item ${workdaysOnly ? "active" : ""}`}
+              aria-pressed={workdaysOnly}
+              title="仅展示周一至周五"
+              onClick={() => updateWorkdaysOnly(true)}
+            >
+              工作日
+            </button>
+            <button
+              type="button"
+              className={`segmented-item ${!workdaysOnly ? "active" : ""}`}
+              aria-pressed={!workdaysOnly}
+              title="展示周一至周日完整七天"
+              onClick={() => updateWorkdaysOnly(false)}
+            >
+              七天
+            </button>
+          </div>
           <div className="segmented">
             <button
               type="button"
