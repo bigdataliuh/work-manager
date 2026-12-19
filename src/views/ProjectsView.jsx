@@ -20,8 +20,8 @@ const PROJECT_COLORS = ["#2563EB", "#0F766E", "#7C3AED", "#D97706", "#DC2626", "
 const KANBAN_MOVE_OPTIONS = [
   { value: "待启动", label: "移至：待启动" },
   { value: "进行中", label: "移至：进行中" },
-  { value: "blocked", label: "移至：阻塞预警" },
-  { value: "已完成", label: "移至：已完成" }
+  { value: "已完成", label: "移至：已完成" },
+  { value: "blocked", label: "标记：阻塞" }
 ];
 
 export function ProjectsView({
@@ -63,6 +63,7 @@ export function ProjectsView({
   const [memberFilter, setMemberFilter] = useState("all");
   const [priorityFilter, setPriorityFilter] = useState("all");
   const [onlyOverdue, setOnlyOverdue] = useState(false);
+  const [onlyBlocked, setOnlyBlocked] = useState(false);
   const [boardSearch, setBoardSearch] = useState("");
   const [showAllMembers, setShowAllMembers] = useState(false);
   const [dragTask, setDragTask] = useState(null);
@@ -247,6 +248,9 @@ export function ProjectsView({
       const overdue = !t.archived && t.status !== "已完成" && t.deadlineMode === "date" && Boolean(t.deadlineDate) && t.deadlineDate < todayKey;
       if (!overdue) return false;
     }
+    if (onlyBlocked && boardMode === "kanban") {
+      if (t.archived || t.status === "已完成" || !t.blocked) return false;
+    }
     const q = boardSearch.trim().toLowerCase();
     if (q) {
       const hay = [t.name, t.responsible, t.participants, t.blockerReason, t.workspaceUser?.displayName, t.workspaceUser?.username]
@@ -256,17 +260,22 @@ export function ProjectsView({
       if (!hay.includes(q)) return false;
     }
     return true;
-  }, [memberFilter, priorityFilter, onlyOverdue, todayKey, boardSearch]);
+  }, [memberFilter, priorityFilter, onlyOverdue, onlyBlocked, boardMode, todayKey, boardSearch]);
+
+  const kanbanBlockedCount = useMemo(
+    () => (board?.tasks || []).filter((t) => t.blocked && t.status !== "已完成").length,
+    [board]
+  );
 
   const kanbanColumns = useMemo(() => {
     const activeList = (board?.tasks || []).filter(matchesBoardFilters);
     const archivedList = (board?.archivedTasks || [])
       .map((t) => ({ ...t, archived: true, status: "已完成", blocked: false }))
       .filter(matchesBoardFilters);
+    const blockedFirst = (list) => [...list].sort((a, b) => Number(Boolean(b.blocked)) - Number(Boolean(a.blocked)));
     return [
-      { key: "待启动", label: "待启动", tone: "neutral", tasks: activeList.filter((t) => !t.blocked && t.status === "待启动") },
-      { key: "进行中", label: "进行中", tone: "active", tasks: activeList.filter((t) => !t.blocked && (t.status === "进行中" || t.status === "已搁置")) },
-      { key: "blocked", label: "阻塞预警", tone: "danger", tasks: activeList.filter((t) => t.blocked && t.status !== "已完成") },
+      { key: "待启动", label: "待启动", tone: "neutral", tasks: blockedFirst(activeList.filter((t) => t.status === "待启动")) },
+      { key: "进行中", label: "进行中", tone: "active", tasks: blockedFirst(activeList.filter((t) => t.status === "进行中" || t.status === "已搁置")) },
       { key: "已完成", label: "已完成", tone: "success", tasks: [...activeList.filter((t) => t.status === "已完成"), ...archivedList] }
     ];
   }, [board, matchesBoardFilters]);
@@ -657,6 +666,18 @@ export function ProjectsView({
                         >
                           逾期
                         </button>
+                        {boardMode === "kanban" ? (
+                          <button
+                            type="button"
+                            className={`filter-pill ${onlyBlocked ? "active" : ""}`}
+                            style={onlyBlocked
+                              ? { background: "var(--danger)", color: "#fff" }
+                              : (kanbanBlockedCount > 0 ? { color: "var(--danger-text)", borderColor: "var(--danger-soft)" } : undefined)}
+                            onClick={() => setOnlyBlocked((v) => !v)}
+                          >
+                            阻塞{kanbanBlockedCount > 0 ? ` ${kanbanBlockedCount}` : ""}
+                          </button>
+                        ) : null}
                         <CustomSelect
                           variant="compact"
                           value={priorityFilter}
@@ -728,7 +749,7 @@ export function ProjectsView({
                                 return (
                                   <div
                                     key={`${task.workspaceUser?.id}-${task.id}-${task.archived ? "arch" : "live"}`}
-                                    className="kanban-card"
+                                    className={`kanban-card ${task.blocked && task.status !== "已完成" ? "is-blocked" : ""}`}
                                     style={task.archived ? { opacity: 0.82 } : undefined}
                                     draggable={canDrag}
                                     onDragStart={(e) => {
@@ -750,6 +771,9 @@ export function ProjectsView({
                                       </div>
                                     ) : null}
                                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
+                                      {!task.archived && task.blocked && task.status !== "已完成" ? (
+                                        <span className="badge badge-blocked"><Icon.AlertOctagon size={11} /> 阻塞</span>
+                                      ) : null}
                                       {task.archived ? <span className="badge badge-done">已归档</span> : null}
                                       {!task.archived && task.status === "已搁置" ? <StatusBadge status="已搁置" /> : null}
                                       <DeadlineChip task={task} todayKey={todayKey} />
@@ -850,7 +874,7 @@ export function ProjectsView({
         open={blockerPrompt.open}
         onClose={() => setBlockerPrompt({ open: false, task: null, reason: "" })}
         title="填写阻塞说明"
-        subtitle={blockerPrompt.task ? `任务「${blockerPrompt.task.name}」即将移入阻塞预警列` : ""}
+        subtitle={blockerPrompt.task ? `任务「${blockerPrompt.task.name}」即将标记为阻塞状态` : ""}
         width={420}
         footer={(
           <>

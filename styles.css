@@ -5001,18 +5001,12 @@ textarea:focus-visible,
 /* Project Multi-User Kanban Board */
 .project-kanban {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
   padding: 14px;
 }
 
-@media (max-width: 1180px) {
-  .project-kanban {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-}
-
-@media (max-width: 640px) {
+@media (max-width: 860px) {
   .project-kanban {
     grid-template-columns: 1fr;
   }
@@ -5085,6 +5079,10 @@ textarea:focus-visible,
   background: var(--surface);
   cursor: pointer;
   transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.kanban-card.is-blocked {
+  border-left: 3px solid var(--danger);
 }
 
 .kanban-card:hover {
