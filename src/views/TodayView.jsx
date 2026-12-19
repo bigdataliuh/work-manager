@@ -37,6 +37,22 @@ function saveOnboardingDismissed(userId) {
   }
 }
 
+function formatInboxDayBadge(dayKey, todayKey) {
+  if (!dayKey || !todayKey || dayKey === todayKey) return null;
+  const delta = diffDays(todayKey, dayKey);
+  if (!Number.isFinite(delta)) return null;
+  const shortDate = dayKey.slice(5);
+  if (delta === 1) return { label: `明天 ${shortDate}`, overdue: false };
+  if (delta === 2) return { label: `后天 ${shortDate}`, overdue: false };
+  if (delta === -1) return { label: `昨天 ${shortDate}`, overdue: true };
+  const [y, m, d] = dayKey.split("-").map(Number);
+  const dow = ["日", "一", "二", "三", "四", "五", "六"][new Date(Date.UTC(y, m - 1, d)).getUTCDay()] || "";
+  return {
+    label: dow ? `周${dow} ${shortDate}` : shortDate,
+    overdue: delta < 0
+  };
+}
+
 export function TodayView({
   user,
   workspaceUser,
@@ -72,6 +88,7 @@ export function TodayView({
   onCompleteNotification,
   onGoToReport,
   onImportTasks,
+  onImportCaptureItems,
   onApplyTodayPlans,
   onRefreshAiStatus,
   onToast
@@ -356,8 +373,13 @@ export function TodayView({
     try {
       const res = await aiParseInput({ text: clean, todayKey, categories }, { signal: controller.signal });
       if (captureAbortRef.current !== controller) return;
-      setCaptureResult(res);
-      setSelectedCaptureIdx(new Set((res.tasks || []).map((_, idx) => idx)));
+      const normalizedTasks = (res.tasks || []).map((t) => ({
+        ...t,
+        kind: t.kind === "inbox" ? "inbox" : "task",
+        day: t.day || t.deadlineDate || t.dailyPlans?.[0]?.day || todayKey
+      }));
+      setCaptureResult({ ...res, tasks: normalizedTasks });
+      setSelectedCaptureIdx(new Set(normalizedTasks.map((_, idx) => idx)));
     } catch (err) {
       if (err?.code === "ABORTED" || err?.name === "AbortError") return;
       onToast?.(err?.message || "智能识别失败，请稍后重试", "error");
@@ -389,14 +411,57 @@ export function TodayView({
     });
   }
 
+  function setAllCaptureKind(nextKind) {
+    setCaptureResult((prev) => {
+      if (!prev?.tasks) return prev;
+      return {
+        ...prev,
+        tasks: prev.tasks.map((t) => ({ ...t, kind: nextKind }))
+      };
+    });
+  }
+
+  const selectedCaptureCounts = useMemo(() => {
+    let inboxCount = 0;
+    let taskCount = 0;
+    (captureResult?.tasks || []).forEach((t, idx) => {
+      if (!selectedCaptureIdx.has(idx)) return;
+      if (t.kind === "inbox") inboxCount += 1;
+      else taskCount += 1;
+    });
+    return { inboxCount, taskCount, total: inboxCount + taskCount };
+  }, [captureResult, selectedCaptureIdx]);
+
   function confirmInlineCapture() {
     if (captureConfirmingRef.current) return;
-    const picked = (captureResult?.tasks || [])
-      .filter((_, idx) => selectedCaptureIdx.has(idx))
-      .map((t) => ({ ...t, checklist: [] }));
+    const picked = (captureResult?.tasks || []).filter((_, idx) => selectedCaptureIdx.has(idx));
     if (!picked.length) return;
+    const inboxItems = [];
+    const taskItems = [];
+    for (const item of picked) {
+      const cleanName = String(item.name || "").trim();
+      if (!cleanName) continue;
+      const itemDay = item.day || item.deadlineDate || item.dailyPlans?.[0]?.day || todayKey;
+      if (item.kind === "inbox") {
+        inboxItems.push({ text: cleanName, day: itemDay });
+      } else {
+        const plans = Array.isArray(item.dailyPlans) && item.dailyPlans.length
+          ? item.dailyPlans
+          : (itemDay ? [{ day: itemDay, title: cleanName, content: "" }] : []);
+        taskItems.push({ ...item, name: cleanName, dailyPlans: plans, checklist: [] });
+      }
+    }
+    if (!inboxItems.length && !taskItems.length) return;
     captureConfirmingRef.current = true;
-    onImportTasks?.(picked);
+    if (onImportCaptureItems) {
+      onImportCaptureItems({ tasks: taskItems, inboxItems });
+    } else {
+      if (inboxItems.length) {
+        if (onAddInboxItemsBatch) onAddInboxItemsBatch(inboxItems, todayKey);
+        else inboxItems.forEach((entry) => onAddInboxItem?.(entry.text, entry.day || todayKey));
+      }
+      if (taskItems.length) onImportTasks?.(taskItems);
+    }
     setQuickTitle("");
     setCaptureSourceText("");
     setCaptureResult(null);
@@ -750,14 +815,14 @@ export function TodayView({
                   {!captureBusy && !captureResult && effectiveTargetId === "__inbox__" && smartIntent.shouldSuggest ? (
                     <div className="smart-capture-hint">
                       <span className="smart-capture-hint-copy">
-                        识别到 <strong>{smartIntent.signals.join("、")}</strong> · 回车按临时待办记，或直接拆为正式任务排期
+                        识别到 <strong>{smartIntent.signals.join("、")}</strong> · 回车直接记今日待办，或点智能识别自动换算日期并选临时待办/正式任务
                       </span>
                       <button
                         type="button"
                         className="btn btn-ai-subtle btn-sm"
                         onClick={() => runInlineSmartParse(quickTitle)}
                       >
-                        <Icon.Sparkles size={12} /> 拆为正式任务
+                        <Icon.Sparkles size={12} /> 智能识别
                       </button>
                     </div>
                   ) : null}
@@ -768,7 +833,7 @@ export function TodayView({
                       {captureBusy ? (
                         <div className="inline-ai-head">
                           <span className="ai-badge">
-                            <Icon.Sparkles size={12} /> 正在识别内容并生成任务排期…
+                            <Icon.Sparkles size={12} /> 正在识别内容并生成排期建议…
                           </span>
                           <button type="button" className="btn btn-ghost btn-sm" onClick={cancelInlineCapture}>
                             取消
@@ -784,7 +849,25 @@ export function TodayView({
                               <span className="inline-ai-summary">{captureResult?.summary || "解析完成"}</span>
                             </div>
                             <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0, flexWrap: "wrap" }}>
-                              {capturePastedLines.length >= 2 ? (
+                              {(captureResult?.tasks || []).length >= 2 ? (
+                                (captureResult?.tasks || []).some((t) => t.kind !== "inbox") ? (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    onClick={() => setAllCaptureKind("inbox")}
+                                  >
+                                    全部设为临时待办
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    className="btn btn-ghost btn-sm"
+                                    onClick={() => setAllCaptureKind("task")}
+                                  >
+                                    全部设为正式任务
+                                  </button>
+                                )
+                              ) : capturePastedLines.length >= 2 ? (
                                 <button
                                   type="button"
                                   className="btn btn-ghost btn-sm"
@@ -800,10 +883,17 @@ export function TodayView({
                                 <button
                                   type="button"
                                   className="btn btn-primary btn-sm"
-                                  disabled={!selectedCaptureIdx.size}
+                                  disabled={!selectedCaptureCounts.total}
                                   onClick={confirmInlineCapture}
                                 >
-                                  <Icon.Check size={13} /> 确认创建 ({selectedCaptureIdx.size})
+                                  <Icon.Check size={13} />{" "}
+                                  {selectedCaptureCounts.inboxCount > 0 && selectedCaptureCounts.taskCount === 0
+                                    ? `添加临时待办 (${selectedCaptureCounts.inboxCount})`
+                                    : selectedCaptureCounts.taskCount > 0 && selectedCaptureCounts.inboxCount === 0
+                                      ? `创建正式任务 (${selectedCaptureCounts.taskCount})`
+                                      : selectedCaptureCounts.total > 0
+                                        ? `确认添加 (${selectedCaptureCounts.inboxCount} 待办 · ${selectedCaptureCounts.taskCount} 任务)`
+                                        : "确认添加 (0)"}
                                 </button>
                               ) : null}
                             </div>
@@ -811,13 +901,15 @@ export function TodayView({
 
                           {!(captureResult?.tasks || []).length ? (
                             <div className="inline-ai-empty">
-                              未识别出可创建的任务条目，可直接按临时待办添加或补充具体事项后重试。
+                              未识别出可创建的事项条目，可直接按临时待办添加或补充具体内容后重试。
                             </div>
                           ) : (
                             <div className="inline-ai-list">
                               {(captureResult?.tasks || []).map((t, idx) => {
                                 const checked = selectedCaptureIdx.has(idx);
+                                const isInbox = t.kind === "inbox";
                                 const matchedProject = t.projectId ? projectById.get(Number(t.projectId)) : null;
+                                const dateValue = isInbox ? (t.day || t.deadlineDate || "") : (t.deadlineDate || t.day || "");
                                 return (
                                   <div
                                     key={idx}
@@ -825,38 +917,70 @@ export function TodayView({
                                     onClick={() => toggleCaptureIdx(idx)}
                                     style={{ cursor: "pointer" }}
                                   >
-                                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: (t.participants || t.dailyPlans?.length) ? 5 : 0, flexWrap: "wrap" }}>
+                                    <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: (!isInbox && (t.participants || t.dailyPlans?.length)) ? 5 : 0, flexWrap: "wrap" }}>
                                       <Checkbox checked={checked} readOnly />
                                       <input
                                         className="ai-inline-title-input"
                                         value={t.name || ""}
-                                        aria-label="微调任务名称"
+                                        aria-label={isInbox ? "微调临时待办内容" : "微调任务名称"}
                                         onClick={(e) => e.stopPropagation()}
                                         onChange={(e) => updateCaptureTask(idx, { name: e.target.value })}
                                       />
-                                      <PriorityBadge priority={t.priority} />
-                                      <span className="badge badge-neutral">{t.category}</span>
-                                      {matchedProject ? (
-                                        <span className="badge-project">
-                                          <span className="pill-dot" style={{ background: matchedProject.color }} />
-                                          {matchedProject.name}
-                                        </span>
+                                      <div className="capture-kind-switch" role="group" aria-label="选择录入类型" onClick={(e) => e.stopPropagation()}>
+                                        <button
+                                          type="button"
+                                          className={`capture-kind-btn ${isInbox ? "active inbox" : ""}`}
+                                          aria-pressed={isInbox}
+                                          onClick={() => updateCaptureTask(idx, { kind: "inbox" })}
+                                        >
+                                          ⚡ 临时待办
+                                        </button>
+                                        <button
+                                          type="button"
+                                          className={`capture-kind-btn ${!isInbox ? "active task" : ""}`}
+                                          aria-pressed={!isInbox}
+                                          onClick={() => updateCaptureTask(idx, { kind: "task" })}
+                                        >
+                                          正式任务
+                                        </button>
+                                      </div>
+                                      {!isInbox ? (
+                                        <>
+                                          <PriorityBadge priority={t.priority} />
+                                          <span className="badge badge-neutral">{t.category}</span>
+                                          {matchedProject ? (
+                                            <span className="badge-project">
+                                              <span className="pill-dot" style={{ background: matchedProject.color }} />
+                                              {matchedProject.name}
+                                            </span>
+                                          ) : null}
+                                        </>
                                       ) : null}
-                                      <span onClick={(e) => e.stopPropagation()} style={{ width: 130 }}>
+                                      <span onClick={(e) => e.stopPropagation()} style={{ width: 158, flexShrink: 0 }}>
                                         <CustomDatePicker
                                           variant="sm"
-                                          value={t.deadlineDate || ""}
-                                          onChange={(val) => updateCaptureTask(idx, { deadlineMode: val ? "date" : "none", deadlineDate: val || "" })}
-                                          placeholder="截止日期"
+                                          value={dateValue}
+                                          onChange={(val) => {
+                                            const cleanVal = val || "";
+                                            updateCaptureTask(idx, {
+                                              day: cleanVal,
+                                              deadlineMode: cleanVal ? "date" : "none",
+                                              deadlineDate: cleanVal,
+                                              dailyPlans: cleanVal && (!t.dailyPlans?.length || t.dailyPlans.length === 1)
+                                                ? [{ day: cleanVal, title: t.dailyPlans?.[0]?.title || t.name || "", content: t.dailyPlans?.[0]?.content || "" }]
+                                                : t.dailyPlans
+                                            });
+                                          }}
+                                          placeholder={isInbox ? "计划日期" : "截止日期"}
                                           clearable
-                                          ariaLabel="微调截止日期"
+                                          ariaLabel={isInbox ? "微调待办日期" : "微调截止日期"}
                                         />
                                       </span>
                                     </div>
-                                    {t.participants ? (
+                                    {!isInbox && t.participants ? (
                                       <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginBottom: 3, paddingLeft: 26 }}>协作者：{t.participants}</div>
                                     ) : null}
-                                    {t.dailyPlans?.length ? (
+                                    {!isInbox && t.dailyPlans?.length ? (
                                       <div style={{ fontSize: 12, color: "var(--accent)", display: "flex", flexWrap: "wrap", gap: "3px 12px", paddingLeft: 26 }}>
                                         {t.dailyPlans.map((p, pIdx) => (
                                           <span key={pIdx} className="tabular">📅 {p.day}：{p.title}</span>
@@ -990,6 +1114,7 @@ export function TodayView({
                   </div>
                   {[...activeInbox, ...(showOldCompletedInbox ? olderCompletedInbox : [])].map((item) => {
                     const isEditing = editingInboxId === item.id;
+                    const dayBadge = formatInboxDayBadge(item.day, todayKey);
                     return (
                       <div key={item.id} className="inbox-row">
                         <button
@@ -1021,12 +1146,22 @@ export function TodayView({
                               }}
                             />
                           ) : (
-                            <div
-                              className={`plan-row-title ${item.done ? "done" : ""} ${!readOnly ? "clickable-text" : ""}`}
-                              title={!readOnly ? "点击直接修改文字" : undefined}
-                              onClick={() => !readOnly && startEditInbox(item)}
-                            >
-                              {item.text}
+                            <div className="inbox-row-title-line">
+                              <div
+                                className={`plan-row-title ${item.done ? "done" : ""} ${!readOnly ? "clickable-text" : ""}`}
+                                title={!readOnly ? "点击直接修改文字" : undefined}
+                                onClick={() => !readOnly && startEditInbox(item)}
+                              >
+                                {item.text}
+                              </div>
+                              {dayBadge ? (
+                                <span
+                                  className={`inbox-day-tag tabular ${dayBadge.overdue && !item.done ? "overdue" : ""}`}
+                                  title={`计划日期：${item.day}`}
+                                >
+                                  {dayBadge.label}
+                                </span>
+                              ) : null}
                             </div>
                           )}
                         </div>

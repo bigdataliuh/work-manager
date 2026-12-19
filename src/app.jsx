@@ -226,12 +226,49 @@ function dataReducer(state, action) {
 
     case "addInboxItemsBatch": {
       const createdAt = new Date().toISOString();
-      const items = (Array.isArray(action.texts) ? action.texts : [])
-        .map((raw) => String(raw || "").trim())
-        .filter(Boolean)
-        .map((text) => ({ id: genId(), text, done: false, doneDay: "", day: action.day || "", createdAt }));
+      const rawEntries = Array.isArray(action.items) ? action.items : (Array.isArray(action.texts) ? action.texts : []);
+      const items = rawEntries
+        .map((raw) => {
+          if (raw && typeof raw === "object") {
+            const text = String(raw.text || raw.name || "").trim();
+            if (!text) return null;
+            return { id: genId(), text, done: false, doneDay: "", day: String(raw.day || action.day || "").trim(), createdAt };
+          }
+          const text = String(raw || "").trim();
+          if (!text) return null;
+          return { id: genId(), text, done: false, doneDay: "", day: action.day || "", createdAt };
+        })
+        .filter(Boolean);
       if (!items.length) return state;
       return updateTimestamp({ ...state, inbox: [...items, ...(state.inbox || [])] });
+    }
+
+    case "importCaptureItems": {
+      const createdAt = new Date().toISOString();
+      const defaultDay = String(action.defaultDay || "").trim();
+      const newTasks = (Array.isArray(action.tasks) ? action.tasks : []).map((raw) => {
+        const dailyActions = {};
+        for (const p of raw.dailyPlans || []) {
+          if (!p?.day || !(p.title || p.content)) continue;
+          if (!dailyActions[p.day]) dailyActions[p.day] = [];
+          dailyActions[p.day].push({ title: p.title || "", content: p.content || "", done: false, status: "pending" });
+        }
+        return normalizeTask({ ...raw, id: genId(), dailyActions: Object.keys(dailyActions).length ? dailyActions : (raw.dailyActions || {}) }, state.categories);
+      }).filter((t) => t.name);
+      const newInbox = (Array.isArray(action.inboxItems) ? action.inboxItems : [])
+        .map((raw) => {
+          const text = String(typeof raw === "string" ? raw : (raw?.text || raw?.name || "")).trim();
+          if (!text) return null;
+          const day = String(typeof raw === "object" ? (raw?.day || defaultDay) : defaultDay).trim();
+          return { id: genId(), text, done: false, doneDay: "", day, createdAt };
+        })
+        .filter(Boolean);
+      if (!newTasks.length && !newInbox.length) return state;
+      return updateTimestamp({
+        ...state,
+        tasks: newTasks.length ? [...state.tasks, ...newTasks] : state.tasks,
+        inbox: newInbox.length ? [...newInbox, ...(state.inbox || [])] : state.inbox
+      });
     }
 
     case "editInboxItem": {
@@ -272,14 +309,19 @@ function dataReducer(state, action) {
     case "convertInboxToTask": {
       const target = (state.inbox || []).find((i) => i.id === action.id);
       if (!target) return state;
+      const planDay = target.day || action.day;
+      const defaultCategory = state.categories.find((c) => /日常|常规|普通|一般/.test(c))
+        || state.categories.find((c) => !/紧急|加急/.test(c))
+        || state.categories[0]
+        || "日常任务";
       const newTask = normalizeTask({
         id: genId(),
         name: target.text,
-        category: state.categories[0] || "日常任务",
+        category: defaultCategory,
         priority: "中",
         status: "进行中",
         responsible: "我",
-        dailyActions: action.day ? { [action.day]: [{ title: target.text, content: "", done: false, status: "pending" }] } : {}
+        dailyActions: planDay ? { [planDay]: [{ title: target.text, content: "", done: false, status: "pending" }] } : {}
       }, state.categories);
       return updateTimestamp({
         ...state,
@@ -2098,6 +2140,7 @@ function App() {
       departments={departments}
       persistedStateRef={teamUiStateRef}
       onSelectWorkspace={(user) => switchWorkspaceUser(user, { targetView: user?.id === currentUser?.id ? "today" : "week", fromTeam: true })}
+      onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
       onGoToDepartmentReport={(deptId) => {
         setReportTarget({ scope: "department", mode: "weekly", departmentId: deptId || null, projectId: null });
         setView("report");
@@ -2639,6 +2682,18 @@ function App() {
                   dispatch({ type: "addTasksBatch", tasks: parsedTasks });
                   refreshAiStatus().catch(() => {});
                   pushToast(`已智能创建 ${parsedTasks.length} 项任务并写入排期`, "success", { onUndo: makeBoundUndo() });
+                }}
+                onImportCaptureItems={({ tasks: parsedTasks = [], inboxItems = [] }) => {
+                  if (isReadOnlyWorkspace || (!parsedTasks.length && !inboxItems.length)) return;
+                  dispatch({ type: "importCaptureItems", tasks: parsedTasks, inboxItems, defaultDay: todayKey });
+                  refreshAiStatus().catch(() => {});
+                  const parts = [];
+                  if (inboxItems.length) parts.push(`${inboxItems.length} 条临时待办`);
+                  if (parsedTasks.length) parts.push(`${parsedTasks.length} 项正式任务`);
+                  const suffix = inboxItems.length && !parsedTasks.length
+                    ? "（勾选后自动计入汇报）"
+                    : "并写入排期";
+                  pushToast(`已添加 ${parts.join("、")}${suffix}`, "success", { onUndo: makeBoundUndo() });
                 }}
                 onApplyTodayPlans={(recs, day) => {
                   if (isReadOnlyWorkspace || !recs?.length) return;

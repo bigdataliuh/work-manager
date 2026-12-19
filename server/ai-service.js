@@ -802,6 +802,74 @@ export function normalizeMentionTextToChinese(text, mentionUsers = []) {
   return out;
 }
 
+function escapeRegExp(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function filterGroundedParticipants(participantsText, rawInput, mentionUsers = []) {
+  const cleanParticipants = String(participantsText || "").trim();
+  const raw = String(rawInput || "").trim();
+  if (!cleanParticipants || !raw) return "";
+  const tokens = cleanParticipants.match(/@[^\s@，,。；;、()（）【】[\]]+/g) || [];
+  if (!tokens.length) return "";
+
+  const users = Array.isArray(mentionUsers) ? mentionUsers : [];
+  const rawLower = raw.toLowerCase();
+  const kept = [];
+  const seen = new Set();
+
+  for (const token of tokens) {
+    const label = token.slice(1).trim();
+    if (!label) continue;
+    const key = label.toLowerCase();
+    if (seen.has(key)) continue;
+
+    const matchedUser = users.find((u) => {
+      const d = String(u?.displayName || "").trim();
+      const un = String(u?.username || "").trim();
+      return (d && d.toLowerCase() === key) || (un && un.toLowerCase() === key);
+    });
+
+    let grounded = false;
+    if (matchedUser) {
+      const d = String(matchedUser.displayName || "").trim();
+      const un = String(matchedUser.username || "").trim();
+      if (d && raw.includes(d)) {
+        grounded = true;
+      } else if (un && new RegExp(`(^|[^a-z0-9_])${escapeRegExp(un.toLowerCase())}([^a-z0-9_]|$)`, "i").test(rawLower)) {
+        grounded = true;
+      } else if (d.length >= 3 && raw.includes(d.slice(1))) {
+        grounded = true;
+      } else if (d.length >= 2) {
+        const surname = escapeRegExp(d[0]);
+        if (new RegExp(`(${surname}(?:总|老师|姐|哥|部长|总监|经理|主任|同事)|(?:小|老)${surname})`).test(raw)) {
+          grounded = true;
+        }
+      }
+    } else if (raw.includes(label)) {
+      grounded = true;
+    }
+
+    if (grounded) {
+      seen.add(key);
+      kept.push(token);
+    }
+  }
+  return kept.join(" ");
+}
+
+export function inferCaptureKind(item, rawText = "") {
+  if (item?.kind === "inbox" || item?.kind === "task") return item.kind;
+  const text = String(rawText || item?.name || "").trim();
+  if (item?.projectId !== null && item?.projectId !== undefined && Number.isFinite(Number(item.projectId))) return "task";
+  if (item?.priority === "高") return "task";
+  if (String(item?.participants || "").trim()) return "task";
+  if (Array.isArray(item?.dailyPlans) && item.dailyPlans.length >= 2) return "task";
+  if (Array.isArray(item?.checklist) && item.checklist.length >= 2) return "task";
+  if (/项目|方案|交付|上线|评审|打样|采集|开发|设计|研发|撰写|编制|专项|招标|投标|推进|攻关/.test(text)) return "task";
+  return "inbox";
+}
+
 function parseSingleNaturalLine(raw, { baseDay, by, bm, baseDow, safeCategories, projects, mentionUsers, displayCounts }) {
   let deadlineDate = "";
   let planDay = baseDay;
@@ -883,7 +951,8 @@ function parseSingleNaturalLine(raw, { baseDay, by, bm, baseDow, safeCategories,
     .trim()
     .slice(0, 80) || raw.slice(0, 80);
 
-  return {
+  const participants = mentioned.join(" ");
+  const draft = {
     name: cleanedTitle,
     category,
     projectId,
@@ -892,11 +961,16 @@ function parseSingleNaturalLine(raw, { baseDay, by, bm, baseDow, safeCategories,
     deadlineMode: deadlineDate ? "date" : "none",
     deadlineDate,
     deadlineText: "",
+    day: deadlineDate || planDay,
     responsible: "我",
-    participants: mentioned.join(" "),
+    participants,
     description: raw.length > 60 ? raw : "",
     checklist: [],
     dailyPlans: [{ day: planDay, title: cleanedTitle, content: "" }]
+  };
+  return {
+    ...draft,
+    kind: inferCaptureKind(draft, raw)
   };
 }
 
@@ -944,16 +1018,32 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
 
 // ---- 1. Natural Language / Voice Quick Capture ----
 
-function normalizeAiParsedTasks(rawTasks, { safeCategories, validProjectIds, mentionUsers, safeToday }) {
+function normalizeAiParsedTasks(rawTasks, { safeCategories, validProjectIds, mentionUsers, safeToday, cleanText = "" }) {
   return rawTasks.slice(0, 12).map((t) => {
     const rawDeadlineDate = isValidIsoDay(t?.deadlineDate) ? String(t.deadlineDate).trim() : "";
+    const rawDay = isValidIsoDay(t?.day) ? String(t.day).trim() : "";
     const rawDeadlineText = String(t?.deadlineText || "").trim().slice(0, 60);
     let deadlineMode = ["none", "date", "text"].includes(t?.deadlineMode) ? t.deadlineMode : (rawDeadlineDate ? "date" : "none");
     if (deadlineMode === "date" && !rawDeadlineDate) deadlineMode = "none";
     if (deadlineMode === "text" && !rawDeadlineText) deadlineMode = "none";
     const priority = ["高", "中", "低"].includes(t?.priority) ? t.priority : "中";
     const rawTitle = String(t?.name || t?.title || "").trim();
-    return {
+    const rawParticipants = normalizeMentionTextToChinese(String(t?.participants || "").trim(), mentionUsers).slice(0, 200);
+    const participants = cleanText
+      ? filterGroundedParticipants(rawParticipants, cleanText, mentionUsers)
+      : rawParticipants;
+    const dailyPlans = Array.isArray(t?.dailyPlans)
+      ? t.dailyPlans
+          .filter((p) => p && (p.title || p.content))
+          .slice(0, 10)
+          .map((p) => ({
+            day: isValidIsoDay(p.day) ? String(p.day).trim() : safeToday,
+            title: normalizeMentionTextToChinese(normalizeAiText(p.title || p.content || ""), mentionUsers).slice(0, 100),
+            content: normalizeMentionTextToChinese(normalizeAiText(p.content || ""), mentionUsers).slice(0, 300)
+          }))
+      : [];
+    const effectiveDay = rawDay || (deadlineMode === "date" ? rawDeadlineDate : "") || dailyPlans[0]?.day || safeToday;
+    const normalized = {
       name: normalizeMentionTextToChinese(rawTitle, mentionUsers).slice(0, 100),
       category: safeCategories.includes(t?.category) ? t.category : pickDefaultCategory(safeCategories, priority),
       projectId: validProjectIds.has(Number(t?.projectId)) ? Number(t.projectId) : null,
@@ -962,20 +1052,17 @@ function normalizeAiParsedTasks(rawTasks, { safeCategories, validProjectIds, men
       deadlineMode,
       deadlineDate: deadlineMode === "date" ? rawDeadlineDate : "",
       deadlineText: deadlineMode === "text" ? rawDeadlineText : "",
+      day: effectiveDay,
       responsible: normalizeMentionTextToChinese(String(t?.responsible || "我").trim(), mentionUsers).slice(0, 40),
-      participants: normalizeMentionTextToChinese(String(t?.participants || "").trim(), mentionUsers).slice(0, 200),
+      participants,
       description: normalizeMentionTextToChinese(normalizeAiText(t?.description || ""), mentionUsers).slice(0, 1000),
       checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => normalizeAiText(s || "")).filter(Boolean).slice(0, 10) : [],
-      dailyPlans: Array.isArray(t?.dailyPlans)
-        ? t.dailyPlans
-            .filter((p) => p && (p.title || p.content))
-            .slice(0, 10)
-            .map((p) => ({
-              day: isValidIsoDay(p.day) ? String(p.day).trim() : safeToday,
-              title: normalizeMentionTextToChinese(normalizeAiText(p.title || p.content || ""), mentionUsers).slice(0, 100),
-              content: normalizeMentionTextToChinese(normalizeAiText(p.content || ""), mentionUsers).slice(0, 300)
-            }))
-        : []
+      dailyPlans
+    };
+    const explicitKind = t?.kind === "inbox" || t?.kind === "task" ? t.kind : undefined;
+    return {
+      ...normalized,
+      kind: inferCaptureKind({ ...normalized, kind: explicitKind }, normalized.name || cleanText)
     };
   }).filter((t) => t.name);
 }
@@ -1005,7 +1092,9 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
   "summary": "一句话概括解析结果",
   "tasks": [
     {
-      "name": "清晰简洁的任务标题（不超过40字）",
+      "name": "清晰简洁的事项标题（不超过40字）",
+      "kind": "inbox"|"task",
+      "day": "YYYY-MM-DD（该事项发生的计划日期，未提及则填今天）",
       "category": "必须从可用分类列表选一项",
       "projectId": null或匹配到的项目组数字id,
       "priority": "高"|"中"|"低",
@@ -1013,7 +1102,7 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
       "deadlineDate": "YYYY-MM-DD或空字符串",
       "deadlineText": "仅当deadlineMode为text时填写",
       "responsible": "负责人姓名，未指定填 我",
-      "participants": "若提到同事请转为 @中文姓名 空格分隔（使用同事列表中的 name 字段，严禁使用拼音 username），否则空字符串",
+      "participants": "仅当用户原文明确点名具体同事或写了 @ 时才转为 @中文姓名 空格分隔，严禁因提到部门名而自动 @ 部门成员，未点名具体同事时必须为空字符串",
       "description": "补充背景说明（可选）",
       "checklist": ["子步骤1", "子步骤2"],
       "dailyPlans": [
@@ -1024,12 +1113,16 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
 }
 规则：
 1. 准确换算相对时间（今天/明天/后天/本周五/下周三/月底等）为 YYYY-MM-DD。
-2. 必须返回包含非空 tasks 数组的 JSON 对象，哪怕只有 1 条任务也要放在 tasks 数组中；如果包含多个独立事项，拆分成多条 tasks；如果是一个任务配多天动作，拆成 1 条 task + 多条 dailyPlans。
-3. 普通会议、沟通或常规事项优先选择日常类分类，仅在明确紧急/加急时选择紧急任务。
-4. 只输出合法 JSON，不要额外解释。`;
+2. 必须返回包含非空 tasks 数组的 JSON 对象，哪怕只有 1 条事项也要放在 tasks 数组中；如果包含多个独立事项，拆分成多条；如果是一个跨天任务配多天动作，拆成 1 条 task + 多条 dailyPlans。
+3. 准确判断 kind：
+   - "inbox"（临时待办）：单日可完成的轻量小事、随手提醒或单次沟通（如开会、打电话、发消息、寄快递、报销、盖章、约时间、确认一下等，不需要跨天跟进或拆步骤）。
+   - "task"（正式任务）：需要跨天推进、有明确交付物/多步骤拆解、归属项目组、或高优/多人协同跟踪的工作任务。
+4. 普通会议、沟通或常规事项优先选择日常类分类，仅在明确紧急/加急时选择紧急任务。
+5. 严禁因提到部门或团队名称（如“文旅事业部”“产品部”）而自动 @ 该部门里的同事！
+6. 只输出合法 JSON，不要额外解释。`;
 
   const validProjectIds = new Set((projects || []).map((p) => Number(p.id)));
-  const normalizeOpts = { safeCategories, validProjectIds, mentionUsers, safeToday };
+  const normalizeOpts = { safeCategories, validProjectIds, mentionUsers, safeToday, cleanText };
 
   let result = await callChatCompletion({
     userId: user.id,
@@ -1075,7 +1168,7 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
   return {
     engine: "ai",
     model: result.model,
-    summary: normalizeAiText((parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.summary : "") || `AI 已解析出 ${safeTasks.length} 项任务`),
+    summary: normalizeAiText((parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.summary : "") || `AI 已识别 ${safeTasks.length} 项安排`),
     tasks: safeTasks
   };
 }
@@ -1178,7 +1271,7 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
       "priority": "高"|"中"|"低",
       "deadlineDate": "YYYY-MM-DD或空字符串",
       "responsible": "负责人姓名",
-      "participants": "若提到同事请用 @中文姓名 空格分隔（使用团队成员列表中的 name 字段，严禁使用拼音 username）",
+      "participants": "仅当纪要原文明确点名具体同事时用 @中文姓名 空格分隔（严禁因提到部门名而自动 @ 部门成员），否则空字符串",
       "description": "任务背景与交付要求",
       "firstDayPlan": { "day": "YYYY-MM-DD", "title": "第一步落地动作" }
     }

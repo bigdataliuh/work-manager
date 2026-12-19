@@ -8,6 +8,8 @@ import {
   buildReportPolishSystemPrompt,
   extractJsonFromText,
   extractParsedTaskArray,
+  filterGroundedParticipants,
+  inferCaptureKind,
   localParseNaturalInput,
   localPlanToday,
   pickDefaultCategory,
@@ -593,5 +595,57 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(multiFallback.tasks[0].category, "日常任务");
     assert.equal(multiFallback.summary.includes("配置大模型"), false);
     assert.match(multiFallback.summary, /格式异常.*兜底/);
+  });
+
+  test("filterGroundedParticipants strips phantom department-wide @mentions while keeping explicitly referenced colleagues", () => {
+    const users = [
+      { id: 1, username: "liuxiaojian", displayName: "刘晓剑", departmentName: "文旅事业部" },
+      { id: 2, username: "zhangchangjian", displayName: "张昌健", departmentName: "文旅事业部" },
+      { id: 3, username: "zhangxiaoyue", displayName: "张萧月", departmentName: "文旅事业部" },
+      { id: 4, username: "mipeng", displayName: "米鹏", departmentName: "文旅事业部" },
+      { id: 5, username: "admin", displayName: "刘昊", departmentName: "数智拓展" },
+      { id: 6, username: "zoukexuan", displayName: "邹可萱", departmentName: "数智拓展" }
+    ];
+
+    assert.equal(
+      filterGroundedParticipants("@刘晓剑 @张昌健 @张萧月 @米鹏", "周二跟文旅事业部开会", users),
+      ""
+    );
+    assert.equal(
+      filterGroundedParticipants("@刘昊 @米鹏", "周二找刘总开会", users),
+      "@刘昊"
+    );
+    assert.equal(
+      filterGroundedParticipants("@邹可萱 @米鹏", "周二找可萱核对数据", users),
+      "@邹可萱"
+    );
+    assert.equal(
+      filterGroundedParticipants("@邹可萱", "周二 @zoukexuan 一起确认", users),
+      "@邹可萱"
+    );
+  });
+
+  test("inferCaptureKind and localParseNaturalInput classify lightweight one-offs as inbox with scheduled day and complex work as task", () => {
+    const meeting = localParseNaturalInput({
+      text: "周二跟文旅事业部开会",
+      todayKey: "2026-12-19",
+      categories: ["紧急任务", "日常任务"]
+    });
+    assert.equal(meeting.tasks[0].kind, "inbox");
+    assert.equal(meeting.tasks[0].day, "2026-12-22");
+
+    const formal = localParseNaturalInput({
+      text: "下周三前完成朝天宫项目方案评审",
+      todayKey: "2026-12-19",
+      categories: ["紧急任务", "日常任务"],
+      projects: [{ id: 7, name: "朝天宫项目" }]
+    });
+    assert.equal(formal.tasks[0].kind, "task");
+    assert.equal(formal.tasks[0].day, "2026-12-23");
+
+    assert.equal(inferCaptureKind({ kind: "inbox", projectId: 7 }, "项目会"), "inbox");
+    assert.equal(inferCaptureKind({ kind: "task" }, "开个短会"), "task");
+    assert.equal(inferCaptureKind({ name: "下午寄快递", priority: "中", dailyPlans: [{ day: "2026-12-19", title: "寄快递" }] }), "inbox");
+    assert.equal(inferCaptureKind({ name: "多天推进", priority: "中", dailyPlans: [{ day: "2026-12-19", title: "第一步" }, { day: "2026-12-20", title: "第二步" }] }), "task");
   });
 });
