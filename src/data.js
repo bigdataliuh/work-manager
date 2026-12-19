@@ -110,8 +110,9 @@ export function formatDateInput(dateString) {
 }
 
 export function formatDeadline(task) {
+  if (!task || typeof task !== "object") return "";
   if (task.deadlineMode === "date" && task.deadlineDate) return formatDateInput(task.deadlineDate);
-  if (task.deadlineMode === "text") return task.deadlineText;
+  if (task.deadlineMode === "text") return String(task.deadlineText || "");
   return "";
 }
 
@@ -122,17 +123,18 @@ export function deadlineSortValue(task) {
 }
 
 export function sortTasks(tasks) {
+  if (!Array.isArray(tasks)) return [];
   return [...tasks].sort((left, right) => {
-    const priorityDiff = (PRIORITY_RANK[left.priority] ?? 99) - (PRIORITY_RANK[right.priority] ?? 99);
+    const priorityDiff = (PRIORITY_RANK[left?.priority] ?? 99) - (PRIORITY_RANK[right?.priority] ?? 99);
     if (priorityDiff !== 0) return priorityDiff;
 
-    const statusDiff = (STATUS_RANK[left.status] ?? 99) - (STATUS_RANK[right.status] ?? 99);
+    const statusDiff = (STATUS_RANK[left?.status] ?? 99) - (STATUS_RANK[right?.status] ?? 99);
     if (statusDiff !== 0) return statusDiff;
 
-    const deadlineDiff = deadlineSortValue(left) - deadlineSortValue(right);
+    const deadlineDiff = deadlineSortValue(left || {}) - deadlineSortValue(right || {});
     if (deadlineDiff !== 0) return deadlineDiff;
 
-    return left.name.localeCompare(right.name, "zh-CN");
+    return String(left?.name || "").localeCompare(String(right?.name || ""), "zh-CN");
   });
 }
 
@@ -525,11 +527,20 @@ export function updateTimestamp(data) {
 function isNormalizedPlanArray(value) {
   return (
     Array.isArray(value) &&
-    value.every((item) => item && typeof item === "object" && typeof item.status === "string" && typeof item.done === "boolean")
+    value.every(
+      (item) =>
+        item &&
+        typeof item === "object" &&
+        typeof item.title === "string" &&
+        typeof item.content === "string" &&
+        typeof item.status === "string" &&
+        typeof item.done === "boolean"
+    )
   );
 }
 
 export function getCellItems(task, day, { includeCanceled = false } = {}) {
+  if (!task || !day) return null;
   const raw = task.dailyActions?.[day];
   if (!raw) return null;
   const normalized = isNormalizedPlanArray(raw) ? raw : normalizePlanItems(raw);
@@ -659,29 +670,30 @@ export function buildWorkReport(data, {
   includeUpcoming = true,
   includeRisks = true,
   authorName = ""
-}) {
+} = {}) {
   const tasks = data?.tasks || [];
   const archivedTasks = data?.archivedTasks || [];
   const allTasks = [...tasks, ...archivedTasks];
   const isMonthly = mode === "monthly";
   const isWeekly = mode === "weekly";
+  const fallbackToday = isValidDayKey(dayKey) ? dayKey : dateKey(new Date());
 
-  let rangeStart = dayKey;
-  let rangeEnd = dayKey;
-  let nextStart = shiftDayKey(dayKey, 1);
-  let nextEnd = shiftDayKey(dayKey, 1);
+  let rangeStart = fallbackToday;
+  let rangeEnd = fallbackToday;
+  let nextStart = shiftDayKey(fallbackToday, 1);
+  let nextEnd = shiftDayKey(fallbackToday, 1);
 
   if (isWeekly) {
-    rangeStart = weekStart;
-    rangeEnd = weekEnd;
-    nextStart = shiftDayKey(weekEnd, 1);
-    nextEnd = shiftDayKey(weekEnd, 7);
+    rangeStart = isValidDayKey(weekStart) ? weekStart : dateKey(getMonday(new Date(`${fallbackToday}T00:00:00`)));
+    rangeEnd = isValidDayKey(weekEnd) ? weekEnd : shiftDayKey(rangeStart, 6);
+    nextStart = shiftDayKey(rangeEnd, 1);
+    nextEnd = shiftDayKey(rangeEnd, 7);
   } else if (isMonthly) {
-    const base = monthStart || dayKey || dateKey(new Date());
+    const base = isValidDayKey(monthStart) ? monthStart : fallbackToday;
     const [yy, mm] = base.split("-").map(Number);
     const bounds = getMonthBounds(yy, mm);
-    rangeStart = monthStart || bounds.start;
-    rangeEnd = monthEnd || bounds.end;
+    rangeStart = isValidDayKey(monthStart) ? monthStart : bounds.start;
+    rangeEnd = isValidDayKey(monthEnd) ? monthEnd : bounds.end;
     nextStart = bounds.nextStart;
     nextEnd = bounds.nextEnd;
   }

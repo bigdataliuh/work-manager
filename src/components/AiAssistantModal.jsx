@@ -27,9 +27,9 @@ export function AiAssistantModal({
   workspaceUserId,
   aiStatus,
   todayKey,
-  categories,
-  projects,
-  tasks,
+  categories = [],
+  projects = [],
+  tasks = [],
   mentionUsers = [],
   currentUser = null,
   onClose,
@@ -65,10 +65,17 @@ export function AiAssistantModal({
   const supportsSpeech = typeof window !== "undefined" && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
 
   function stopSpeech() {
-    if (!recognitionRef.current) return;
+    const rec = recognitionRef.current;
+    if (!rec) return;
     intentionalStopRef.current = true;
-    try { recognitionRef.current.stop(); } catch { /* ignore */ }
     recognitionRef.current = null;
+    rec.onresult = null;
+    rec.onerror = null;
+    rec.onend = null;
+    try {
+      if (typeof rec.abort === "function") rec.abort();
+      else rec.stop();
+    } catch { /* ignore */ }
     setListening(false);
   }
 
@@ -94,6 +101,11 @@ export function AiAssistantModal({
   }, [open, initialTab]);
 
   useEffect(() => {
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
+    }
+    setBusy(false);
     setCaptureResult(null);
     setMeetingResult(null);
     setTodayResult(null);
@@ -127,7 +139,8 @@ export function AiAssistantModal({
       rec.onresult = (event) => {
         const pieces = [];
         for (let i = event.resultIndex; i < event.results.length; i += 1) {
-          if (event.results[i].isFinal) pieces.push(event.results[i][0].transcript);
+          const transcript = event.results[i]?.[0]?.transcript;
+          if (event.results[i]?.isFinal && transcript) pieces.push(transcript);
         }
         if (pieces.length) {
           const joined = pieces.join(" ");
@@ -163,15 +176,18 @@ export function AiAssistantModal({
     setBusy(true);
     try {
       const res = await aiParseInput({ text: captureText.trim(), todayKey, categories }, { signal: controller.signal });
+      if (abortRef.current !== controller) return;
       setCaptureResult(res);
       setSelectedCaptureIdx(new Set((res.tasks || []).map((_, idx) => idx)));
     } catch (err) {
-      if (err?.code === "ABORTED") return;
+      if (err?.code === "ABORTED" || err?.name === "AbortError" || abortRef.current !== controller) return;
       onToast?.(err?.message || "解析失败", "error");
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
-      setBusy(false);
-      onRefreshAiStatus?.();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setBusy(false);
+        onRefreshAiStatus?.();
+      }
     }
   }
 
@@ -183,15 +199,18 @@ export function AiAssistantModal({
     setBusy(true);
     try {
       const res = await aiExtractMeeting({ text: meetingText.trim(), todayKey, categories }, { signal: controller.signal });
+      if (abortRef.current !== controller) return;
       setMeetingResult(res);
       setSelectedMeetingIdx(new Set((res.actionItems || []).map((_, idx) => idx)));
     } catch (err) {
-      if (err?.code === "ABORTED") return;
+      if (err?.code === "ABORTED" || err?.name === "AbortError" || abortRef.current !== controller) return;
       onToast?.(err?.message || "提取失败", "error");
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
-      setBusy(false);
-      onRefreshAiStatus?.();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setBusy(false);
+        onRefreshAiStatus?.();
+      }
     }
   }
 
@@ -209,15 +228,18 @@ export function AiAssistantModal({
         title: entry.item.title || entry.item.content
       }));
       const res = await aiPlanToday({ todayKey, tasks, pastUnfinished: past }, { signal: controller.signal });
+      if (abortRef.current !== controller) return;
       setTodayResult(res);
       setSelectedTodayIdx(new Set((res.recommendations || []).map((_, idx) => idx)));
     } catch (err) {
-      if (err?.code === "ABORTED") return;
+      if (err?.code === "ABORTED" || err?.name === "AbortError" || abortRef.current !== controller) return;
       onToast?.(err?.message || "AI 规划失败", "error");
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
-      setBusy(false);
-      onRefreshAiStatus?.();
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setBusy(false);
+        onRefreshAiStatus?.();
+      }
     }
   }
 
@@ -286,7 +308,7 @@ export function AiAssistantModal({
     onClose?.();
   }
 
-  const projectNameById = (pid) => projects.find((p) => Number(p.id) === Number(pid))?.name || "";
+  const projectNameById = (pid) => (projects || []).find((p) => Number(p.id) === Number(pid))?.name || "";
 
   return (
     <Modal
@@ -404,7 +426,7 @@ export function AiAssistantModal({
                       />
                       <PriorityBadge priority={t.priority} />
                       <span className="badge badge-neutral">{t.category}</span>
-                      {t.projectId ? <span className="badge-project">{projectNameById(t.projectId)}</span> : null}
+                      {t.projectId && projectNameById(t.projectId) ? <span className="badge-project">{projectNameById(t.projectId)}</span> : null}
                       <span onClick={(e) => e.stopPropagation()} style={{ width: 134 }}>
                         <CustomDatePicker
                           variant="sm"

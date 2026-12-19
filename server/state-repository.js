@@ -1019,7 +1019,7 @@ export async function saveStateRecord(
       }
     };
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     throw error;
   } finally {
     connection.release();

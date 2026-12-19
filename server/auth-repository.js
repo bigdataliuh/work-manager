@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { promisify } from "node:util";
 
+import { safeClipUnicode } from "./date-utils.js";
 import { getDbPool } from "./db.js";
 
 export const SESSION_COOKIE = "work_manager_session";
@@ -65,7 +66,7 @@ function normalizeUsername(username) {
 }
 
 function normalizeDisplayName(displayName, username) {
-  return String(displayName || "").trim() || username;
+  return safeClipUnicode(displayName, 100) || username;
 }
 
 function validateUsername(username) {
@@ -421,7 +422,7 @@ export async function bootstrapAdminUser() {
 
   const passwordHash = await hashPassword(password);
   const [result] = await pool.query(
-    "INSERT INTO users (username, display_name, role, admin_level, password_hash, is_active) VALUES (?, ?, 'admin', 1, ?, 1)",
+    "INSERT INTO users (username, display_name, role, admin_level, is_super_admin, password_hash, is_active) VALUES (?, ?, 'admin', 1, 1, ?, 1)",
     [username, displayName, passwordHash]
   );
 
@@ -625,7 +626,7 @@ export async function getUserById(userId) {
 function parseDepartmentId(value) {
   if (value === null || value === undefined || value === "") return null;
   const num = Number(value);
-  return Number.isInteger(num) && num > 0 ? num : null;
+  return Number.isInteger(num) && num > 0 && num <= 4294967295 ? num : null;
 }
 
 export async function createUser({
@@ -709,7 +710,7 @@ export async function updateUser(userId, { displayName, role, adminLevel, isSupe
     }
     await connection.commit();
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     if (error?.code === "ER_NO_REFERENCED_ROW_2") {
       throw Object.assign(new Error("指定的部门不存在"), { code: "INVALID_DEPARTMENT" });
     }
@@ -778,13 +779,13 @@ export async function changeOwnPassword(userId, currentPassword, newPassword, ke
     await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
     if (newSessionToken) {
       await connection.query(
-        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, ?)",
-        [hashSessionToken(newSessionToken), userId, sessionExpiresAt()]
+        "INSERT INTO sessions (token_hash, user_id, expires_at) VALUES (?, ?, DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? DAY))",
+        [hashSessionToken(newSessionToken), userId, SESSION_TTL_DAYS]
       );
     }
     await connection.commit();
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     throw error;
   } finally {
     connection.release();
@@ -808,7 +809,7 @@ export async function resetUserPassword(userId, password, { mustChangePassword =
     await connection.query("DELETE FROM sessions WHERE user_id = ?", [userId]);
     await connection.commit();
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     throw error;
   } finally {
     connection.release();

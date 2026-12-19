@@ -43,6 +43,8 @@ export async function request(path, options = {}) {
     : null;
 
   let response;
+  let payload = null;
+  let jsonParseFailed = false;
   try {
     response = await fetch(`${getApiBase()}${path}`, {
       ...fetchOptions,
@@ -54,23 +56,30 @@ export async function request(path, options = {}) {
         ...(fetchOptions.headers || {})
       }
     });
+    if (response.status !== 204) {
+      try {
+        payload = await response.json();
+      } catch {
+        payload = null;
+        jsonParseFailed = true;
+      }
+    }
   } catch (err) {
     if (timedOut) {
       const timeoutErr = new Error("请求超时，请检查网络连接后重试");
       timeoutErr.code = "REQUEST_TIMEOUT";
       throw timeoutErr;
     }
+    if (err?.name === "AbortError" || externalSignal?.aborted) {
+      const abortErr = new Error("请求已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      throw abortErr;
+    }
     throw err;
   } finally {
     if (timerId !== null) globalThis.clearTimeout(timerId);
     if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
-  }
-
-  let payload = null;
-  try {
-    payload = await response.json();
-  } catch {
-    payload = null;
   }
 
   if (!response.ok) {
@@ -81,6 +90,12 @@ export async function request(path, options = {}) {
       unauthorizedHandler?.(error);
     }
     throw error;
+  }
+
+  if (response.status !== 204 && (jsonParseFailed || payload === null)) {
+    const parseErr = new Error("服务器返回格式异常，请稍后重试");
+    parseErr.code = "INVALID_RESPONSE";
+    throw parseErr;
   }
 
   return payload;
@@ -142,7 +157,7 @@ export async function getTeamReport({
   includeUpcoming = true,
   includeRisks = true,
   signal
-} = {}) {
+} = {}, extraOptions = {}) {
   const params = new URLSearchParams({
     scope,
     mode,
@@ -158,7 +173,7 @@ export async function getTeamReport({
   if (weekEnd) params.set("weekEnd", weekEnd);
   if (monthStart) params.set("monthStart", monthStart);
   if (monthEnd) params.set("monthEnd", monthEnd);
-  return request(`/team/report?${params.toString()}`, { signal });
+  return request(`/team/report?${params.toString()}`, { signal: extraOptions?.signal ?? signal });
 }
 
 // ---- Departments & Cross-department Projects ----
@@ -248,14 +263,14 @@ export async function saveCollabTaskPlans(workspaceUserId, taskId, day, items, b
   });
 }
 
-export async function getAnalyticsOverview({ today, days = 14, departmentId, projectId, signal } = {}) {
+export async function getAnalyticsOverview({ today, days = 14, departmentId, projectId, signal } = {}, extraOptions = {}) {
   const params = new URLSearchParams();
   if (today) params.set("today", today);
   if (days) params.set("days", String(days));
   if (departmentId) params.set("departmentId", String(departmentId));
   if (projectId) params.set("projectId", String(projectId));
   const query = params.toString();
-  return request(`/analytics/overview${query ? `?${query}` : ""}`, { signal });
+  return request(`/analytics/overview${query ? `?${query}` : ""}`, { signal: extraOptions?.signal ?? signal });
 }
 
 // ---- Cross-workspace Collaboration & Task Comments ----

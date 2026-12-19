@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { catColor, collectUnfinishedPastPlans, dateKey, dayLabel, getCellItems, getMonday } from "../data.js";
+import { catColor, collectUnfinishedPastPlans, dateKey, dayLabel, getCellItems, getMonday, isValidDayKey } from "../data.js";
 import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
@@ -54,15 +54,19 @@ export function MobileShell({
   const [editingInboxText, setEditingInboxText] = useState("");
   const hasTeamAccess = Boolean(canAccessTeam ?? isAdmin);
 
-  function commitMobileInboxEdit() {
+  function commitMobileInboxEdit(item = null) {
     if (!editingInboxId) return;
     const trimmed = editingInboxText.trim();
-    if (trimmed) onEditInboxItem?.(editingInboxId, trimmed);
+    if (trimmed && (!item || trimmed !== item.text)) {
+      onEditInboxItem?.(editingInboxId, trimmed);
+    }
     setEditingInboxId(null);
     setEditingInboxText("");
   }
 
-  const mobileDayObj = new Date(`${mobileDay}T00:00:00`);
+  const safeTodayKey = isValidDayKey(todayKey) ? todayKey : dateKey(new Date());
+  const safeMobileDay = isValidDayKey(mobileDay) ? mobileDay : safeTodayKey;
+  const mobileDayObj = new Date(`${safeMobileDay}T00:00:00`);
   const monday = getMonday(mobileDayObj);
   const mondayStr = dateKey(monday);
   const days = useMemo(() => {
@@ -88,28 +92,34 @@ export function MobileShell({
     const q = searchQuery.trim().toLowerCase();
     const planned = [];
     for (const task of data.tasks || []) {
-      const items = getCellItems(task, mobileDay);
+      const items = getCellItems(task, safeMobileDay);
       if (!items?.length) continue;
       if (q) {
-        const hit = task.name.toLowerCase().includes(q) || items.some((i) => (i.title || "").toLowerCase().includes(q) || (i.content || "").toLowerCase().includes(q));
+        const hit = String(task.name || "").toLowerCase().includes(q) || items.some((i) => (i.title || "").toLowerCase().includes(q) || (i.content || "").toLowerCase().includes(q));
         if (!hit) continue;
       }
       planned.push({ task, items });
     }
     return planned;
-  }, [data.tasks, mobileDay, searchQuery]);
+  }, [data.tasks, safeMobileDay, searchQuery]);
 
-  const isSelectedToday = mobileDay === todayKey;
+  const isSelectedToday = safeMobileDay === safeTodayKey;
 
   const activeInbox = useMemo(() => {
-    if (!isSelectedToday) return [];
     const q = searchQuery.trim().toLowerCase();
     return (data.inbox || []).filter((item) => {
-      if (item.done && item.doneDay !== todayKey && (item.doneDay || item.day !== todayKey)) return false;
+      if (isSelectedToday) {
+        if (item.done && item.doneDay !== safeTodayKey && (item.doneDay || item.day !== safeTodayKey)) return false;
+      } else {
+        const matchesDay = item.done
+          ? (item.doneDay === safeMobileDay || (!item.doneDay && item.day === safeMobileDay))
+          : item.day === safeMobileDay;
+        if (!matchesDay) return false;
+      }
       if (q && !String(item.text || "").toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [data.inbox, isSelectedToday, todayKey, searchQuery]);
+  }, [data.inbox, isSelectedToday, safeTodayKey, safeMobileDay, searchQuery]);
 
   const dayStat = useMemo(() => {
     let total = 0;
@@ -143,9 +153,9 @@ export function MobileShell({
     event.preventDefault();
     if (readOnly || !quickText.trim()) return;
     if (effectiveTaskId === "__inbox__") {
-      onAddInboxItem?.(quickText.trim(), mobileDay);
+      onAddInboxItem?.(quickText.trim(), safeMobileDay);
     } else {
-      onQuickAddPlan(effectiveTaskId, mobileDay, quickText.trim());
+      onQuickAddPlan(effectiveTaskId, safeMobileDay, quickText.trim());
     }
     setQuickText("");
   }
@@ -268,7 +278,7 @@ export function MobileShell({
                 <button
                   key={key}
                   type="button"
-                  className={`mobile-day-chip ${key === mobileDay ? "active" : ""} ${key === todayKey ? "today" : ""}`}
+                  className={`mobile-day-chip ${key === safeMobileDay ? "active" : ""} ${key === safeTodayKey ? "today" : ""}`}
                   onClick={() => setMobileDay(key)}
                 >
                   <span className="dow">{dayLabel(date)}</span>
@@ -363,12 +373,12 @@ export function MobileShell({
                             value={editingInboxText}
                             autoFocus
                             onChange={(e) => setEditingInboxText(e.target.value)}
-                            onBlur={commitMobileInboxEdit}
+                            onBlur={() => commitMobileInboxEdit(item)}
                             onKeyDown={(e) => {
                               if (e.nativeEvent?.isComposing) return;
                               if (e.key === "Enter") {
                                 e.preventDefault();
-                                commitMobileInboxEdit();
+                                commitMobileInboxEdit(item);
                               } else if (e.key === "Escape") {
                                 setEditingInboxId(null);
                                 setEditingInboxText("");
@@ -446,7 +456,7 @@ export function MobileShell({
                         className={`check-circle ${only.done ? "done" : ""}`}
                         aria-label={only.done ? "取消完成" : "标记完成"}
                         aria-pressed={only.done}
-                        onClick={() => onToggleItemDone(task.id, mobileDay, 0)}
+                        onClick={() => onToggleItemDone(task.id, safeMobileDay, 0)}
                       >
                         {only.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
                       </button>
@@ -460,7 +470,7 @@ export function MobileShell({
                         {only.status === "waiting" ? <span className="badge badge-hold" style={{ marginLeft: 6 }}>待跟进</span> : null}
                       </button>
                       {!readOnly ? (
-                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>编辑</button>
+                        <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, safeMobileDay)}>编辑</button>
                       ) : null}
                     </div>
                   </div>
@@ -477,18 +487,18 @@ export function MobileShell({
                       <span className="today-task-name">{task.name}</span>
                     </button>
                     {!readOnly ? (
-                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>编辑</button>
+                      <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenPlanDrawer(task.id, safeMobileDay)}>编辑</button>
                     ) : null}
                   </div>
                   {items.map((item, idx) => (
-                    <div key={`${task.id}-${mobileDay}-${idx}`} className="plan-check-row">
+                    <div key={`${task.id}-${safeMobileDay}-${idx}`} className="plan-check-row">
                       <button
                         type="button"
                         disabled={readOnly}
                         className={`check-circle ${item.done ? "done" : ""}`}
                         aria-label={item.done ? "取消完成" : "标记完成"}
                         aria-pressed={item.done}
-                        onClick={() => onToggleItemDone(task.id, mobileDay, idx)}
+                        onClick={() => onToggleItemDone(task.id, safeMobileDay, idx)}
                       >
                         {item.done ? <Icon.Check size={12} strokeWidth={2.6} /> : null}
                       </button>
@@ -496,11 +506,11 @@ export function MobileShell({
                         className={`plan-row-copy ${!readOnly ? "clickable-text" : ""}`}
                         role={!readOnly ? "button" : undefined}
                         tabIndex={!readOnly ? 0 : undefined}
-                        onClick={() => { if (!readOnly) onOpenPlanDrawer(task.id, mobileDay); }}
+                        onClick={() => { if (!readOnly) onOpenPlanDrawer(task.id, safeMobileDay); }}
                         onKeyDown={(e) => {
                           if (!readOnly && (e.key === "Enter" || e.key === " ")) {
                             e.preventDefault();
-                            onOpenPlanDrawer(task.id, mobileDay);
+                            onOpenPlanDrawer(task.id, safeMobileDay);
                           }
                         }}
                       >
@@ -566,7 +576,7 @@ export function MobileShell({
                   </div>
                   <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
                     {!readOnly ? (
-                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpenPlanDrawer(task.id, mobileDay)}>记计划</button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => onOpenPlanDrawer(task.id, safeMobileDay)}>记计划</button>
                     ) : null}
                     <button type="button" className="btn btn-ghost btn-sm" onClick={() => onOpenTask(task)}>详情</button>
                   </div>
@@ -579,7 +589,7 @@ export function MobileShell({
 
       {view === "projects" ? <div className="mobile-content" style={{ padding: 0 }}>{renderProjects?.()}</div> : null}
       {view === "report" ? <div className="mobile-content" style={{ padding: 0 }}>{renderReport()}</div> : null}
-      {view === "team" ? <div className="mobile-content" style={{ padding: 0 }}>{renderTeam()}</div> : null}
+      {view === "team" && hasTeamAccess ? <div className="mobile-content" style={{ padding: 0 }}>{renderTeam()}</div> : null}
       {view === "archive" ? <div className="mobile-content" style={{ padding: 0 }}>{renderArchive()}</div> : null}
       {view === "settings" ? (
         <div className="mobile-content" style={{ padding: 0 }}>

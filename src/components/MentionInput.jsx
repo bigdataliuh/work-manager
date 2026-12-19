@@ -24,9 +24,16 @@ export function MentionInput({
   currentUser = null,
   className = "",
   onKeyDown,
+  onKeyUp,
+  onClick,
+  onFocus,
+  onBlur,
+  onCompositionStart,
+  onCompositionEnd,
   inputRef,
   ...rest
 }) {
+  const safeUsers = useMemo(() => (Array.isArray(users) ? users : []), [users]);
   const internalRef = useRef(null);
   const elRef = inputRef || internalRef;
   const popoverRef = useRef(null);
@@ -38,21 +45,21 @@ export function MentionInput({
 
   const duplicateNames = useMemo(() => {
     const counts = new Map();
-    for (const u of users) {
+    for (const u of safeUsers) {
       const name = String(u?.displayName || "").trim();
       if (name) counts.set(name, (counts.get(name) || 0) + 1);
     }
     return counts;
-  }, [users]);
+  }, [safeUsers]);
 
   const candidates = useMemo(() => {
     if (!trigger) return [];
-    return rankMentionCandidates(users, {
+    return rankMentionCandidates(safeUsers, {
       query: trigger.query,
       recentIds,
       currentDeptId: currentUser?.departmentId || null
     }).slice(0, 12);
-  }, [trigger, users, recentIds, currentUser?.departmentId]);
+  }, [trigger, safeUsers, recentIds, currentUser?.departmentId]);
 
   const isOpen = Boolean(trigger && candidates.length > 0);
   const popStyle = useAnchoredPopover(elRef, popoverRef, isOpen, {
@@ -106,7 +113,7 @@ export function MentionInput({
     if (!trigger || !user) return;
     window.clearTimeout(blurTimerRef.current);
     const text = String(value || "");
-    const token = `${formatMentionToken(user, users)} `;
+    const token = `${formatMentionToken(user, safeUsers)} `;
     const nextText = text.slice(0, trigger.start) + token + text.slice(trigger.end);
     const nextCaret = trigger.start + token.length;
     recordRecentMention(user.id);
@@ -161,29 +168,39 @@ export function MentionInput({
     <div className="mention-input-wrap">
       <Tag
         ref={elRef}
+        {...rest}
         className={className}
         value={value}
         onChange={handleChange}
         onKeyDown={handleKeyDown}
-        onCompositionStart={() => {
+        onCompositionStart={(e) => {
           isComposingRef.current = true;
+          onCompositionStart?.(e);
         }}
         onCompositionEnd={(e) => {
           isComposingRef.current = false;
           refreshTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length);
+          onCompositionEnd?.(e);
         }}
         onKeyUp={(e) => {
           if (["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) {
             refreshTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length);
           }
+          onKeyUp?.(e);
         }}
-        onClick={(e) => refreshTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length)}
-        onFocus={() => window.clearTimeout(blurTimerRef.current)}
-        onBlur={() => {
+        onClick={(e) => {
+          refreshTrigger(e.target.value, e.target.selectionStart ?? e.target.value.length);
+          onClick?.(e);
+        }}
+        onFocus={(e) => {
+          window.clearTimeout(blurTimerRef.current);
+          onFocus?.(e);
+        }}
+        onBlur={(e) => {
           window.clearTimeout(blurTimerRef.current);
           blurTimerRef.current = window.setTimeout(() => setTrigger(null), 160);
+          onBlur?.(e);
         }}
-        {...rest}
       />
       {isOpen && typeof document !== "undefined"
         ? createPortal(

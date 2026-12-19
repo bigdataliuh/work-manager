@@ -29,8 +29,15 @@ export function usePreferences() {
     const media = window.matchMedia?.("(prefers-color-scheme: dark)");
     if (!media) return undefined;
     const listener = () => applyTheme("system");
-    media.addEventListener("change", listener);
-    return () => media.removeEventListener("change", listener);
+    if (typeof media.addEventListener === "function") {
+      media.addEventListener("change", listener);
+      return () => media.removeEventListener("change", listener);
+    }
+    if (typeof media.addListener === "function") {
+      media.addListener(listener);
+      return () => media.removeListener(listener);
+    }
+    return undefined;
   }, [themeMode, applyTheme]);
 
   useEffect(() => {

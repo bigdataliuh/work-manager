@@ -21,8 +21,8 @@ function archivedMonthKey(task) {
 }
 
 export function ArchiveView({
-  archivedTasks,
-  categories,
+  archivedTasks = [],
+  categories = [],
   categoryColors,
   projects = [],
   workspaceUserId = null,
@@ -88,17 +88,19 @@ export function ArchiveView({
         if (monthFilter !== "全部" && archivedMonthKey(task) !== monthFilter) return false;
         if (!q) return true;
         return (
-          task.name.toLowerCase().includes(q) ||
-          task.category.toLowerCase().includes(q) ||
-          task.responsible.toLowerCase().includes(q) ||
-          task.participants.toLowerCase().includes(q) ||
+          String(task.name || "").toLowerCase().includes(q) ||
+          String(task.category || "").toLowerCase().includes(q) ||
+          String(task.responsible || "").toLowerCase().includes(q) ||
+          String(task.participants || "").toLowerCase().includes(q) ||
           String(task.description || "").toLowerCase().includes(q)
         );
       })
       .sort((a, b) => {
-        if (sort === "earliest") return new Date(a.archivedAt || 0).getTime() - new Date(b.archivedAt || 0).getTime();
-        if (sort === "category") return a.category.localeCompare(b.category, "zh-CN");
-        return new Date(b.archivedAt || 0).getTime() - new Date(a.archivedAt || 0).getTime();
+        const aTime = new Date(a.archivedAt || 0).getTime() || 0;
+        const bTime = new Date(b.archivedAt || 0).getTime() || 0;
+        if (sort === "earliest") return aTime - bTime;
+        if (sort === "category") return String(a.category || "").localeCompare(String(b.category || ""), "zh-CN");
+        return bTime - aTime;
       });
   }, [archivedTasks, query, category, projectFilter, monthFilter, sort]);
 

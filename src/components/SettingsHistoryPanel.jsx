@@ -1,7 +1,13 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { getStateHistorySnapshot, listStateHistory, restoreStateHistory } from "../sync.js";
 import { Icon } from "./Icons.jsx";
 import { Modal, PriorityBadge, StatusBadge } from "./UI.jsx";
+
+function formatSnapshotTime(value) {
+  if (!value) return "未知时间";
+  const dt = new Date(value);
+  return Number.isNaN(dt.getTime()) ? "未知时间" : dt.toLocaleString("zh-CN");
+}
 
 export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, onToast }) {
   const [history, setHistory] = useState([]);
@@ -10,58 +16,90 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
   const [previewEntry, setPreviewEntry] = useState(null);
   const [previewData, setPreviewData] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const workspaceIdRef = useRef(workspaceId);
+  workspaceIdRef.current = workspaceId;
+  const historyReqIdRef = useRef(0);
+  const previewReqIdRef = useRef(0);
 
   const refresh = useCallback(async () => {
-    if (!workspaceId) return;
+    const targetWs = workspaceId;
+    if (!targetWs) {
+      setHistory([]);
+      setLoading(false);
+      return;
+    }
+    const reqId = ++historyReqIdRef.current;
     setLoading(true);
     try {
-      const list = await listStateHistory(workspaceId);
+      const list = await listStateHistory(targetWs);
+      if (reqId !== historyReqIdRef.current || workspaceIdRef.current !== targetWs) return;
       setHistory(list);
     } catch (err) {
+      if (reqId !== historyReqIdRef.current || workspaceIdRef.current !== targetWs) return;
       onToast?.(err?.message || "加载云端版本历史失败", "error");
     } finally {
-      setLoading(false);
+      if (reqId === historyReqIdRef.current && workspaceIdRef.current === targetWs) {
+        setLoading(false);
+      }
     }
   }, [workspaceId, onToast]);
 
   useEffect(() => {
+    previewReqIdRef.current += 1;
+    setPreviewEntry(null);
+    setPreviewData(null);
+    setPreviewLoading(false);
+    setRestoringRev(null);
     refresh();
   }, [refresh]);
 
   async function handlePreview(entry) {
+    const targetWs = workspaceId;
+    const reqId = ++previewReqIdRef.current;
     setPreviewEntry(entry);
     setPreviewData(null);
     setPreviewLoading(true);
     try {
-      const snap = await getStateHistorySnapshot(workspaceId, entry.revision);
+      const snap = await getStateHistorySnapshot(targetWs, entry.revision);
+      if (reqId !== previewReqIdRef.current || workspaceIdRef.current !== targetWs) return;
       setPreviewData(snap?.snapshot?.state || snap?.state || snap);
     } catch (err) {
+      if (reqId !== previewReqIdRef.current || workspaceIdRef.current !== targetWs) return;
       onToast?.(err?.message || "快照详情加载失败", "error");
       setPreviewEntry(null);
     } finally {
-      setPreviewLoading(false);
+      if (reqId === previewReqIdRef.current && workspaceIdRef.current === targetWs) {
+        setPreviewLoading(false);
+      }
     }
   }
 
   function handleRestore(entry) {
     if (restoringRev !== null) return;
+    const targetWs = workspaceId;
     onAskConfirm?.({
       title: `恢复到云端历史版本 #${entry.revision}`,
-      message: `将工作台回滚到 ${new Date(entry.createdAt).toLocaleString("zh-CN")} 的快照（含 ${entry.taskCount} 项活跃任务、${entry.planCount} 条计划）。如果近期有项目成员协同编辑过任务，回滚会覆盖这些变更；回滚前的当前版本也会自动保留为新快照，可随时再次恢复。`,
+      message: `将工作台回滚到 ${formatSnapshotTime(entry.createdAt)} 的快照（含 ${entry.taskCount} 项活跃任务、${entry.planCount} 条计划）。如果近期有项目成员协同编辑过任务，回滚会覆盖这些变更；回滚前的当前版本也会自动保留为新快照，可随时再次恢复。`,
       confirmLabel: "确认回滚恢复",
       confirmTone: "danger",
       onConfirm: async () => {
+        if (workspaceIdRef.current !== targetWs) return;
         setRestoringRev(entry.revision);
         try {
-          const restored = await restoreStateHistory(workspaceId, entry.revision);
+          const restored = await restoreStateHistory(targetWs, entry.revision);
+          if (workspaceIdRef.current !== targetWs) return;
           setPreviewEntry(null);
           onRestored?.(restored);
           await refresh();
           onToast?.(`已成功回滚到历史版本 #${entry.revision}`);
         } catch (err) {
-          onToast?.(err?.message || "回滚失败", "error");
+          if (workspaceIdRef.current === targetWs) {
+            onToast?.(err?.message || "回滚失败", "error");
+          }
         } finally {
-          setRestoringRev(null);
+          if (workspaceIdRef.current === targetWs) {
+            setRestoringRev(null);
+          }
         }
       }
     });
@@ -92,7 +130,7 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span className="badge badge-neutral tabular">版本 #{entry.revision}</span>
                     <strong className="tabular" style={{ fontSize: 13 }}>
-                      {entry.createdAt ? new Date(entry.createdAt).toLocaleString("zh-CN") : ""}
+                      {entry.createdAt ? formatSnapshotTime(entry.createdAt) : ""}
                     </strong>
                     {entry.actorUser ? (
                       <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>

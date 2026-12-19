@@ -114,11 +114,13 @@ export function ProjectsView({
   const viewerOwnerName = workspaceUser?.displayName || workspaceUser?.username || "";
 
   const refreshBoard = useCallback(async () => {
+    const reqId = ++boardReqIdRef.current;
     if (!effectiveProjectId) {
       setBoard(null);
+      setLoading(false);
       return;
     }
-    const reqId = ++boardReqIdRef.current;
+    setBoard((prev) => (prev && Number(prev.project?.id) === Number(effectiveProjectId) ? prev : null));
     setLoading(true);
     try {
       const res = await getProjectBoard(effectiveProjectId, { today: todayKey, weekStart, weekEnd });
@@ -126,6 +128,7 @@ export function ProjectsView({
       setBoard(res);
     } catch (err) {
       if (reqId === boardReqIdRef.current) {
+        setBoard(null);
         onToast?.(err?.message || "加载项目看板失败", "error");
       }
     } finally {
@@ -319,12 +322,15 @@ export function ProjectsView({
 
   async function executeSaveMembers() {
     if (!activeProject || !memberDraft.size || saving) return;
+    const removedSelf = Boolean(!isSuperAdmin && currentUser && !memberDraft.has(currentUser.id));
     setSaving(true);
     try {
       const members = [...memberDraft.entries()].map(([userId, memberRole]) => ({ userId, memberRole }));
       await setProjectMembers(activeProject.id, members);
       await onRefreshProjects?.();
-      await refreshBoard();
+      if (!removedSelf) {
+        await refreshBoard();
+      }
       setMemberModalOpen(false);
       onToast?.("项目组成员已更新");
     } catch (err) {

@@ -138,6 +138,8 @@ export function ConfirmDialog({ open, title, message, confirmLabel = "确认", c
     setPending(true);
     try {
       await onConfirm();
+    } catch (err) {
+      console.error("[ConfirmDialog] confirm action failed:", err);
     } finally {
       setPending(false);
     }
@@ -172,8 +174,8 @@ export function ConfirmDialog({ open, title, message, confirmLabel = "确认", c
   );
 }
 
-export function ToastStack({ toasts, onDismiss }) {
-  if (!toasts.length) return null;
+export function ToastStack({ toasts = [], onDismiss }) {
+  if (!Array.isArray(toasts) || !toasts.length) return null;
   return (
     <div className="toast-stack">
       {toasts.map((toast) => {
@@ -226,6 +228,7 @@ export function StatusBadge({ status }) {
 }
 
 export function DeadlineChip({ task, todayKey }) {
+  if (!task) return null;
   const label = formatDeadline(task);
   if (!label) return null;
   let tone = "";
@@ -272,12 +275,16 @@ export function Avatar({ name, seed, size = 28 }) {
 export { MentionPicker } from "./MentionPicker.jsx";
 
 export function ProgressRing({ value = 0, total = 0, size = 54, stroke = 5 }) {
-  const radius = (size - stroke) / 2;
+  const safeSize = Math.max(8, Number(size) || 54);
+  const safeStroke = Math.max(1, Math.min(safeSize / 2 - 1, Number(stroke) || 5));
+  const radius = Math.max(1, (safeSize - safeStroke) / 2);
   const circumference = 2 * Math.PI * radius;
-  const pct = total > 0 ? Math.min(1, value / total) : 0;
+  const safeVal = Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
+  const safeTotal = Number.isFinite(Number(total)) ? Math.max(0, Number(total)) : 0;
+  const pct = safeTotal > 0 ? Math.min(1, safeVal / safeTotal) : 0;
   const offset = circumference * (1 - pct);
 
-  const pctInt = total > 0 ? Math.round(pct * 100) : 0;
+  const pctInt = safeTotal > 0 ? Math.round(pct * 100) : 0;
 
   return (
     <div
@@ -285,18 +292,18 @@ export function ProgressRing({ value = 0, total = 0, size = 54, stroke = 5 }) {
       aria-valuenow={pctInt}
       aria-valuemin={0}
       aria-valuemax={100}
-      aria-label={total > 0 ? `完成进度 ${pctInt}%` : "暂无进度"}
-      style={{ position: "relative", width: size, height: size, flexShrink: 0 }}
+      aria-label={safeTotal > 0 ? `完成进度 ${pctInt}%` : "暂无进度"}
+      style={{ position: "relative", width: safeSize, height: safeSize, flexShrink: 0 }}
     >
-      <svg width={size} height={size} style={{ transform: "rotate(-90deg)" }}>
-        <circle cx={size / 2} cy={size / 2} r={radius} fill="none" stroke="var(--border)" strokeWidth={stroke} />
+      <svg width={safeSize} height={safeSize} style={{ transform: "rotate(-90deg)" }}>
+        <circle cx={safeSize / 2} cy={safeSize / 2} r={radius} fill="none" stroke="var(--border)" strokeWidth={safeStroke} />
         <circle
-          cx={size / 2}
-          cy={size / 2}
+          cx={safeSize / 2}
+          cy={safeSize / 2}
           r={radius}
           fill="none"
-          stroke={pct === 1 && total > 0 ? "var(--success)" : "var(--accent)"}
-          strokeWidth={stroke}
+          stroke={pct === 1 && safeTotal > 0 ? "var(--success)" : "var(--accent)"}
+          strokeWidth={safeStroke}
           strokeDasharray={circumference}
           strokeDashoffset={offset}
           strokeLinecap="round"

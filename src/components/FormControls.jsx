@@ -57,7 +57,7 @@ export function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 14
     const onResize = () => reposition();
     const onScroll = (event) => {
       // Ignore scrolling inside the popover's own scrollable list to avoid unnecessary re-renders
-      if (popoverRef.current && event.target && popoverRef.current.contains(event.target)) return;
+      if (popoverRef.current && event.target instanceof Node && popoverRef.current.contains(event.target)) return;
       reposition();
     };
     window.addEventListener("resize", onResize);
@@ -136,10 +136,14 @@ export function CustomSelect({
 
   const normalizedOptions = useMemo(
     () =>
-      options.map((opt) =>
+      (Array.isArray(options) ? options : []).map((opt) =>
         typeof opt === "string" || typeof opt === "number"
           ? { value: String(opt), label: String(opt) }
-          : { ...opt, value: opt.value === null || opt.value === undefined ? "" : String(opt.value) }
+          : {
+              ...(opt || {}),
+              value: opt?.value === null || opt?.value === undefined ? "" : String(opt.value),
+              label: String(opt?.label ?? "")
+            }
       ),
     [options]
   );
@@ -168,14 +172,20 @@ export function CustomSelect({
     maxHeight: 290
   });
 
+  const filteredRef = useRef(filtered);
+  filteredRef.current = filtered;
+
+  useEffect(() => {
+    if (!open || !showSearch) return undefined;
+    const timer = window.setTimeout(() => searchRef.current?.focus(), 10);
+    return () => window.clearTimeout(timer);
+  }, [open, showSearch]);
+
   useEffect(() => {
     if (!open) return;
-    const idx = filtered.findIndex((opt) => opt.value === currentValue);
+    const idx = filteredRef.current.findIndex((opt) => opt.value === currentValue);
     setActiveIdx(idx >= 0 ? idx : 0);
-    if (showSearch) {
-      window.setTimeout(() => searchRef.current?.focus(), 10);
-    }
-  }, [open, showSearch, filtered, currentValue]);
+  }, [open, query, currentValue]);
 
   useEffect(() => {
     if (!open || !popoverRef.current) return;

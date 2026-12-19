@@ -35,13 +35,14 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
       const res = await getAnalyticsOverview({
         today: todayKey,
         days,
-        departmentId: departmentId || undefined
-      }, { signal: controller.signal });
+        departmentId: departmentId || undefined,
+        signal: controller.signal
+      });
       if (reqId !== reqIdRef.current) return;
       setData(res);
       setSelectedSlotDay(null);
     } catch (err) {
-      if (err?.code === "ABORTED" || reqId !== reqIdRef.current) return;
+      if (err?.code === "ABORTED" || err?.name === "AbortError" || reqId !== reqIdRef.current) return;
       const msg = err?.message || "数据看板加载失败";
       setError(msg);
       onToast?.(msg, "error");
@@ -54,6 +55,7 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
   useEffect(() => {
     load();
     return () => {
+      reqIdRef.current += 1;
       if (abortRef.current) {
         abortRef.current.abort();
         abortRef.current = null;
@@ -84,11 +86,11 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
 
   const loadedDays = data.range?.days || days;
   const displayScope = data.scopeLabel || scopeLabel || "团队统计";
-  const { summary, statusBreakdown = [], priorityBreakdown = [], categoryBreakdown = [], dailyTrend = [], departmentBreakdown = [], projectBreakdown = [] } = data;
-  const maxTrendVal = Math.max(1, ...dailyTrend.map((d) => d.total || 0));
-  const totalStatusCount = Math.max(1, statusBreakdown.reduce((acc, s) => acc + s.count, 0));
-  const totalPriorityCount = Math.max(1, priorityBreakdown.reduce((acc, p) => acc + p.count, 0));
-  const maxCatCount = Math.max(1, ...categoryBreakdown.map((c) => c.active + c.done));
+  const { summary = {}, statusBreakdown = [], priorityBreakdown = [], categoryBreakdown = [], dailyTrend = [], departmentBreakdown = [], projectBreakdown = [] } = data;
+  const maxTrendVal = Math.max(1, ...dailyTrend.map((d) => Number(d?.total || 0)));
+  const totalStatusCount = Math.max(1, statusBreakdown.reduce((acc, s) => acc + Number(s?.count || 0), 0));
+  const totalPriorityCount = Math.max(1, priorityBreakdown.reduce((acc, p) => acc + Number(p?.count || 0), 0));
+  const maxCatCount = Math.max(1, ...categoryBreakdown.map((c) => Number(c?.active || 0) + Number(c?.done || 0)));
   const activeSlot = selectedSlotDay ? dailyTrend.find((s) => s.day === selectedSlotDay) : null;
 
   return (
@@ -125,31 +127,31 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
         <div className="card kpi-card">
           <span className="kpi-label"><Icon.CheckCircle size={14} /> 近 {loadedDays} 天计划完成率</span>
           <span className="kpi-value tabular" style={{ color: "var(--accent)" }}>
-            {summary.periodCompletionRate === null ? "—" : `${summary.periodCompletionRate}%`}
+            {summary.periodCompletionRate == null || !Number.isFinite(Number(summary.periodCompletionRate)) ? "—" : `${summary.periodCompletionRate}%`}
             <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 8 }}>
-              {summary.periodPlanDone}/{summary.periodPlanTotal} 项
+              {Number(summary.periodPlanDone || 0)}/{Number(summary.periodPlanTotal || 0)} 项
             </span>
           </span>
         </div>
         <div className="card kpi-card">
           <span className="kpi-label"><Icon.ListTodo size={14} /> 活跃 / 已完结任务</span>
           <span className="kpi-value tabular">
-            {summary.activeTasks}
+            {Number(summary.activeTasks || 0)}
             <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 8 }}>
-              已完结 {summary.completedTasks}
+              已完结 {Number(summary.completedTasks || 0)}
             </span>
           </span>
         </div>
         <div className="card kpi-card">
           <span className="kpi-label"><Icon.AlertOctagon size={14} /> 阻塞 / 已逾期</span>
-          <span className="kpi-value tabular" style={{ color: (summary.blockedTasks + summary.overdueTasks) > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
-            {summary.blockedTasks} / {summary.overdueTasks}
+          <span className="kpi-value tabular" style={{ color: (Number(summary.blockedTasks || 0) + Number(summary.overdueTasks || 0)) > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
+            {Number(summary.blockedTasks || 0)} / {Number(summary.overdueTasks || 0)}
           </span>
         </div>
         <div className="card kpi-card">
           <span className="kpi-label"><Icon.Clock size={14} /> 3 天内临期提醒</span>
-          <span className="kpi-value tabular" style={{ color: summary.dueSoonTasks > 0 ? "var(--warning)" : "var(--ink-primary)" }}>
-            {summary.dueSoonTasks}
+          <span className="kpi-value tabular" style={{ color: Number(summary.dueSoonTasks || 0) > 0 ? "var(--warning)" : "var(--ink-primary)" }}>
+            {Number(summary.dueSoonTasks || 0)}
           </span>
         </div>
       </div>
@@ -171,10 +173,12 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
           <div style={{ overflowX: "auto", paddingBottom: 4 }}>
             <div className="analytics-trend-chart" style={{ minWidth: dailyTrend.length > 16 ? dailyTrend.length * 24 : undefined }}>
               {dailyTrend.map((slot, idx) => {
-                const totalPct = Math.round((slot.total / maxTrendVal) * 100);
-                const donePct = slot.total > 0 ? Math.round((slot.done / maxTrendVal) * 100) : 0;
-                const rate = slot.total > 0 ? Math.round((slot.done / slot.total) * 100) : 0;
-                const shortDay = slot.day.slice(5);
+                const slotTotal = Number(slot?.total || 0);
+                const slotDone = Number(slot?.done || 0);
+                const totalPct = Math.min(100, Math.max(0, Math.round((slotTotal / maxTrendVal) * 100)));
+                const donePct = slotTotal > 0 ? Math.min(100, Math.max(0, Math.round((slotDone / maxTrendVal) * 100))) : 0;
+                const rate = slotTotal > 0 ? Math.min(100, Math.max(0, Math.round((slotDone / slotTotal) * 100))) : 0;
+                const shortDay = String(slot?.day || "").slice(5);
                 const isTodaySlot = slot.day === todayKey;
                 const isSelected = selectedSlotDay === slot.day;
                 const showLabel = dailyTrend.length <= 16 || idx % 4 === 0 || idx === dailyTrend.length - 1 || isTodaySlot;
@@ -288,9 +292,11 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
             ) : (
               <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
                 {categoryBreakdown.map((cat) => {
-                  const total = cat.active + cat.done;
-                  const widthPct = Math.round((total / maxCatCount) * 100);
-                  const donePct = total > 0 ? Math.round((cat.done / total) * 100) : 0;
+                  const activeCnt = Number(cat?.active || 0);
+                  const doneCnt = Number(cat?.done || 0);
+                  const total = activeCnt + doneCnt;
+                  const widthPct = Math.min(100, Math.max(0, Math.round((total / maxCatCount) * 100)));
+                  const donePct = total > 0 ? Math.min(100, Math.max(0, Math.round((doneCnt / total) * 100))) : 0;
                   return (
                     <div key={cat.category} className="analytics-hbar-row">
                       <div className="analytics-hbar-head">
@@ -354,10 +360,10 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
                     <td>
                       <div className="analytics-rate-cell">
                         <div className="analytics-rate-bar">
-                          <div style={{ width: `${dept.completionRate ?? 0}%` }} />
+                          <div style={{ width: `${Math.min(100, Math.max(0, Number(dept.completionRate ?? 0) || 0))}%` }} />
                         </div>
                         <span className="tabular" style={{ fontSize: 12, minWidth: 72, textAlign: "right" }}>
-                          {dept.completionRate === null ? "—" : `${dept.completionRate}%`}
+                          {dept.completionRate == null || !Number.isFinite(Number(dept.completionRate)) ? "—" : `${dept.completionRate}%`}
                           <span style={{ color: "var(--ink-faint)", marginLeft: 4 }}>({dept.planDone}/{dept.planTotal})</span>
                         </span>
                       </div>

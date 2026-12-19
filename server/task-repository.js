@@ -62,11 +62,16 @@ export function normalizePlanItemServer(item) {
 function normalizeDailyActionsServer(rawDaily = {}) {
   const out = {};
   if (!rawDaily || typeof rawDaily !== "object" || Array.isArray(rawDaily)) return out;
+  let dayCount = 0;
   for (const [day, rawList] of Object.entries(rawDaily)) {
     if (!DAY_KEY_RE.test(String(day))) continue;
     const arr = Array.isArray(rawList) ? rawList : [rawList];
-    const items = arr.map(normalizePlanItemServer).filter(Boolean);
-    if (items.length) out[day] = items;
+    const items = arr.slice(0, 100).map(normalizePlanItemServer).filter(Boolean);
+    if (items.length) {
+      out[day] = items;
+      dayCount += 1;
+      if (dayCount >= 1000) break;
+    }
   }
   return out;
 }
@@ -621,8 +626,8 @@ export async function ensureWorkspaceMigratedInTx(conn, userId, lockedRow) {
     const norm = normalizeTaskServer(raw, { isArchived: false, validProjectIds });
     if (!norm.name) return;
     let id = norm.id;
-    while (seenIds.has(id)) id = genTaskId();
-    seenIds.add(id);
+    while (seenIds.has(id.toLowerCase())) id = genTaskId();
+    seenIds.add(id.toLowerCase());
     norm.id = id;
     taskTuples.push(buildTaskInsertTuple(userId, norm, { isArchived: false, sortOrder: idx, actorUserId: userId }));
     actionTuples.push(...buildDailyActionTuples(userId, norm.id, norm.dailyActions));
@@ -633,8 +638,8 @@ export async function ensureWorkspaceMigratedInTx(conn, userId, lockedRow) {
     const norm = normalizeTaskServer(raw, { isArchived: true, validProjectIds });
     if (!norm.name) return;
     let id = norm.id;
-    while (seenIds.has(id)) id = genTaskId();
-    seenIds.add(id);
+    while (seenIds.has(id.toLowerCase())) id = genTaskId();
+    seenIds.add(id.toLowerCase());
     norm.id = id;
     taskTuples.push(buildTaskInsertTuple(userId, norm, { isArchived: true, sortOrder: idx, actorUserId: userId }));
     actionTuples.push(...buildDailyActionTuples(userId, norm.id, norm.dailyActions));
@@ -768,8 +773,8 @@ export async function migrateJsonWorkspacesToRelational() {
         const norm = normalizeTaskServer(raw, { isArchived: false, validProjectIds });
         if (!norm.name) return;
         let id = norm.id;
-        while (seenIds.has(id)) id = genTaskId();
-        seenIds.add(id);
+        while (seenIds.has(id.toLowerCase())) id = genTaskId();
+        seenIds.add(id.toLowerCase());
         norm.id = id;
         taskTuples.push(buildTaskInsertTuple(userId, norm, { isArchived: false, sortOrder: idx, actorUserId: userId }));
         actionTuples.push(...buildDailyActionTuples(userId, norm.id, norm.dailyActions));
@@ -780,8 +785,8 @@ export async function migrateJsonWorkspacesToRelational() {
         const norm = normalizeTaskServer(raw, { isArchived: true, validProjectIds });
         if (!norm.name) return;
         let id = norm.id;
-        while (seenIds.has(id)) id = genTaskId();
-        seenIds.add(id);
+        while (seenIds.has(id.toLowerCase())) id = genTaskId();
+        seenIds.add(id.toLowerCase());
         norm.id = id;
         taskTuples.push(buildTaskInsertTuple(userId, norm, { isArchived: true, sortOrder: idx, actorUserId: userId }));
         actionTuples.push(...buildDailyActionTuples(userId, norm.id, norm.dailyActions));
@@ -807,7 +812,7 @@ export async function migrateJsonWorkspacesToRelational() {
       migratedTasks += taskTuples.length;
       migratedActions += actionTuples.length;
     } catch (error) {
-      await conn.rollback();
+      await conn.rollback().catch(() => {});
       console.error(`[migration] failed migrating tasks for user ${userId}:`, error);
       throw error;
     } finally {
@@ -952,6 +957,7 @@ export async function syncWorkspaceTasksDiff(
 
   const nextEntries = [];
   const seenIds = new Set();
+  const seenLowerIds = new Set();
   (nextState?.tasks || []).forEach((raw, idx) => {
     const prev = raw?.id ? prevMap.get(String(raw.id)) : null;
     const norm = normalizeTaskServer(raw, {
@@ -959,7 +965,9 @@ export async function syncWorkspaceTasksDiff(
       validProjectIds,
       preservedProjectId: prev?.task?.projectId || null
     });
-    if (!norm.name || seenIds.has(norm.id)) return;
+    const lowerId = norm.id.toLowerCase();
+    if (!norm.name || seenLowerIds.has(lowerId)) return;
+    seenLowerIds.add(lowerId);
     seenIds.add(norm.id);
     nextEntries.push({ task: norm, isArchived: false, sortOrder: idx });
   });
@@ -970,14 +978,16 @@ export async function syncWorkspaceTasksDiff(
       validProjectIds,
       preservedProjectId: prev?.task?.projectId || null
     });
-    if (!norm.name || seenIds.has(norm.id)) return;
+    const lowerId = norm.id.toLowerCase();
+    if (!norm.name || seenLowerIds.has(lowerId)) return;
+    seenLowerIds.add(lowerId);
     seenIds.add(norm.id);
     nextEntries.push({ task: norm, isArchived: true, sortOrder: idx });
   });
 
   const deletedIds = [];
   for (const prevId of prevMap.keys()) {
-    if (!seenIds.has(prevId)) deletedIds.push(prevId);
+    if (!seenIds.has(prevId) && !seenLowerIds.has(prevId.toLowerCase())) deletedIds.push(prevId);
   }
   if (deletedIds.length) {
     for (let offset = 0; offset < deletedIds.length; offset += 200) {
@@ -1394,7 +1404,7 @@ export async function patchTaskRelational({
       events: { createdMentions, newlyBlocked }
     };
   } catch (error) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     throw error;
   } finally {
     conn.release();
@@ -1519,7 +1529,7 @@ export async function saveTaskDayPlansRelational({
       events: { createdMentions }
     };
   } catch (error) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     throw error;
   } finally {
     conn.release();
@@ -1528,19 +1538,23 @@ export async function saveTaskDayPlansRelational({
 
 export async function createProjectTaskRelational({ actor, projectId, payload = {} }) {
   const pid = Number(projectId);
+  if (!Number.isInteger(pid) || pid <= 0 || pid > 4294967295) {
+    throw Object.assign(new Error("无效的项目组 ID"), { code: "PROJECT_NOT_FOUND" });
+  }
   const requestedAssignee = payload.assigneeUserId !== undefined && payload.assigneeUserId !== null && payload.assigneeUserId !== ""
     ? Number(payload.assigneeUserId)
     : Number(actor.id);
-  const wsId = Number.isInteger(requestedAssignee) && requestedAssignee > 0 ? requestedAssignee : Number(actor.id);
+  const wsId = Number.isInteger(requestedAssignee) && requestedAssignee > 0 && requestedAssignee <= 4294967295
+    ? requestedAssignee
+    : Number(actor.id);
 
-  await ensureUserStateRowExists(wsId);
   const pool = getDbPool();
   const conn = await pool.getConnection();
 
   try {
     await conn.beginTransaction();
 
-    // Validate active project & assignee membership BEFORE snapshotting history
+    // Validate active project & assignee membership BEFORE creating/locking user state or snapshotting history
     const [projRows] = await conn.query(
       "SELECT id, status FROM projects WHERE id = ? LIMIT 1",
       [pid]
@@ -1567,6 +1581,12 @@ export async function createProjectTaskRelational({ actor, projectId, payload = 
     if (!assigneeRows[0].is_member && !(wsId === Number(actor.id) && isSuperAdmin(actor))) {
       throw Object.assign(new Error("只能将项目任务指派给当前项目组成员"), { code: "FORBIDDEN" });
     }
+
+    await conn.query(
+      `INSERT IGNORE INTO user_states (user_id, revision, data_json, tasks_migrated)
+       VALUES (?, 0, '{}', 1)`,
+      [wsId]
+    );
 
     const assignee = assigneeRows[0];
     const defaultResponsible = assignee.display_name || assignee.username || actor.displayName || actor.username || "我";
@@ -1627,7 +1647,7 @@ export async function createProjectTaskRelational({ actor, projectId, payload = 
       events: { createdMentions, newlyBlocked }
     };
   } catch (error) {
-    await conn.rollback();
+    await conn.rollback().catch(() => {});
     throw error;
   } finally {
     conn.release();
@@ -1642,7 +1662,8 @@ export async function getAnalyticsOverview({ users = [], projectId = null, visib
   const startDay = shiftIsoDay(today, -(safeDays - 1));
   const soonEnd = shiftIsoDay(today, 3);
   const userIds = users.map((u) => Number(u.id)).filter((id) => Number.isInteger(id) && id > 0);
-  const pid = projectId ? Number(projectId) : null;
+  const rawPid = projectId ? Number(projectId) : null;
+  const pid = Number.isInteger(rawPid) && rawPid > 0 && rawPid <= 4294967295 ? rawPid : null;
   const visiblePidList = Array.isArray(visibleProjectIds)
     ? visibleProjectIds.map(Number).filter((id) => Number.isInteger(id) && id > 0)
     : (visibleProjectIds instanceof Set ? [...visibleProjectIds].map(Number).filter((id) => Number.isInteger(id) && id > 0) : null);

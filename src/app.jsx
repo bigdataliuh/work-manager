@@ -11,6 +11,7 @@ import {
   genId,
   getCellItems,
   getMonday,
+  isValidDayKey,
   loadBackup,
   normalizeData,
   normalizePlanItems,
@@ -616,8 +617,8 @@ function App() {
 
   // Persisted TeamView UI state across subordinate visits
   const teamUiStateRef = useRef({
-    viewMode: "tree",
-    selectedDeptId: "",
+    viewMode: null,
+    selectedNode: "all",
     filter: "all",
     sortBy: "load",
     search: "",
@@ -682,17 +683,20 @@ function App() {
       // Check if we had a pending deep-link jump from a notification after switching workspace
       if (pendingJumpRef.current) {
         const target = pendingJumpRef.current;
-        pendingJumpRef.current = null;
-        window.setTimeout(() => {
-          setHighlightedTaskId(target.taskId);
-          window.setTimeout(() => setHighlightedTaskId(null), 2200);
-          if (target.day && next.tasks?.some((t) => t.id === target.taskId)) {
-            setPlanDrawer({ open: true, taskId: target.taskId, day: target.day });
-          } else {
-            const found = next.tasks?.find((t) => t.id === target.taskId);
-            if (found) setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
-          }
-        }, 120);
+        const found = (next.tasks || []).find((t) => t.id === target.taskId);
+        if (found) {
+          pendingJumpRef.current = null;
+          const canEditTarget = !isReadOnlyWorkspace;
+          window.setTimeout(() => {
+            setHighlightedTaskId(target.taskId);
+            window.setTimeout(() => setHighlightedTaskId(null), 2200);
+            if (target.day && isValidDayKey(target.day) && canEditTarget) {
+              setPlanDrawer({ open: true, taskId: target.taskId, day: target.day });
+            } else {
+              setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
+            }
+          }, 120);
+        }
       }
     },
     onBackup: (snapshot, reason) => {
@@ -795,8 +799,15 @@ function App() {
     undoStackRef.current = [];
     redoStackRef.current = [];
     pendingJumpRef.current = null;
-    teamUiStateRef.current = { viewMode: "tree", selectedDeptId: "", filter: "all", sortBy: "load", search: "", scrollTop: 0 };
+    teamUiStateRef.current = { viewMode: null, selectedNode: "all", filter: "all", sortBy: "load", search: "", scrollTop: 0 };
   }, []);
+
+  // Guard against stale or unauthorized #team route for non-managers
+  useEffect(() => {
+    if (authStatus === "authenticated" && view === "team" && !canAccessTeam) {
+      setView("today");
+    }
+  }, [authStatus, view, canAccessTeam]);
 
   const activateUserSession = useCallback((user) => {
     setRecentMentionsScope(user?.id || null);
@@ -1065,8 +1076,9 @@ function App() {
     try {
       const user = await login(username, password);
       activateUserSession(user);
+      const userCanAccessTeam = user.role === "admin" || Boolean(user.deptRole === "manager" && user.departmentId);
       const parsed = parseRouteHash(preferences.homeView || "today");
-      setView(parsed.view);
+      setView(parsed.view === "team" && !userCanAccessTeam ? "today" : parsed.view);
       if (!user.mustChangePassword) {
         await loadAuxiliaryData(user);
       }
@@ -1125,6 +1137,13 @@ function App() {
     resetAllUiState();
     setSessionNotice("");
     setAuthStatus("anonymous");
+    if (window.location.hash) {
+      try {
+        window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
+      } catch {
+        // ignore history API errors
+      }
+    }
     rawDispatch({ type: "loadRemote", data: defaultData() });
   }
 
@@ -1309,7 +1328,7 @@ function App() {
     if (targetWorkspaceId && targetWorkspaceId === workspaceUser?.id && taskId) {
       const found = dataRef.current.tasks.find((t) => t.id === taskId);
       if (found) {
-        if (day && !isReadOnlyWorkspace) {
+        if (day && isValidDayKey(day) && !isReadOnlyWorkspace) {
           const currentMon = getMonday(new Date(`${todayKey}T00:00:00`));
           const targetMon = getMonday(new Date(`${day}T00:00:00`));
           const deltaWeeks = Math.round(diffDays(dateKey(currentMon), dateKey(targetMon)) / 7);
@@ -1778,10 +1797,10 @@ function App() {
   }
 
   async function handlePullFromCloud() {
-    try {
-      await sync.pullLatest();
+    const ok = await sync.pullLatest();
+    if (ok) {
       pushToast("已从服务端加载最新数据，本机版本已自动备份");
-    } catch {
+    } else {
       pushToast("从服务端刷新失败", "error");
     }
   }
@@ -1993,7 +2012,11 @@ function App() {
       onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
       onOpenOwnTask={(taskId) => {
         const found = data.tasks.find((t) => t.id === taskId);
-        if (found) setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
+        if (found) {
+          setTaskDrawer({ open: true, mode: "edit", taskId: found.id, task: found });
+        } else if (workspaceUser?.id && taskId) {
+          setCollabDrawer({ open: true, target: { workspaceUserId: workspaceUser.id, taskId } });
+        }
       }}
       onGoToProjectReport={(projectId) => {
         setReportTarget({ scope: "project", mode: "weekly", departmentId: null, projectId });
@@ -2138,7 +2161,7 @@ function App() {
       onRefreshAiStatus={refreshAiStatus}
       onHistoryRestored={(restored) => {
         if (restored?.state) {
-          sync.applyServerSnapshot(restored);
+          sync.applyServerSnapshot(restored.state, restored.revision);
         } else {
           sync.pullLatest({ flushFirst: false }).catch(() => {});
         }

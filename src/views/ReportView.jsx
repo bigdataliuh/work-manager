@@ -147,7 +147,9 @@ export function ReportView({
       reportAbortRef.current.abort();
       reportAbortRef.current = null;
     }
+    const seq = ++reportSeqRef.current;
     if (scope === "personal") {
+      setRemoteReport(null);
       setRemoteLoading(false);
       return;
     }
@@ -156,9 +158,9 @@ export function ReportView({
       setRemoteLoading(false);
       return;
     }
-    const seq = ++reportSeqRef.current;
     const controller = new AbortController();
     reportAbortRef.current = controller;
+    setRemoteReport(null);
     setRemoteLoading(true);
     try {
       const res = await getTeamReport({
@@ -174,12 +176,14 @@ export function ReportView({
         groupBy,
         format,
         includeUpcoming,
-        includeRisks
-      }, { signal: controller.signal });
+        includeRisks,
+        signal: controller.signal
+      });
       if (seq !== reportSeqRef.current) return;
       setRemoteReport(res);
     } catch (err) {
-      if (err?.code === "ABORTED" || seq !== reportSeqRef.current) return;
+      if (err?.code === "ABORTED" || err?.name === "AbortError" || seq !== reportSeqRef.current) return;
+      setRemoteReport(null);
       onToast?.(err?.message || "汇总汇报生成失败", "error");
     } finally {
       if (reportAbortRef.current === controller) reportAbortRef.current = null;
@@ -190,6 +194,8 @@ export function ReportView({
   useEffect(() => {
     loadRemoteReport();
     return () => {
+      reportSeqRef.current += 1;
+      aiSeqRef.current += 1;
       if (reportAbortRef.current) {
         reportAbortRef.current.abort();
         reportAbortRef.current = null;
@@ -217,6 +223,7 @@ export function ReportView({
   useEffect(() => {
     // Cancel in-flight AI polish when scope/range/mode changes
     if (aiAbortRef.current) {
+      aiSeqRef.current += 1;
       aiAbortRef.current.abort();
       aiAbortRef.current = null;
       setAiBusy(false);
@@ -279,7 +286,7 @@ export function ReportView({
       });
       onToast?.("AI 已完成汇报润色与复盘提炼");
     } catch (err) {
-      if (err?.code === "ABORTED" || seq !== aiSeqRef.current) return;
+      if (err?.code === "ABORTED" || err?.name === "AbortError" || seq !== aiSeqRef.current) return;
       onToast?.(err?.message || "AI 润色失败", "error");
     } finally {
       if (aiAbortRef.current === controller) aiAbortRef.current = null;

@@ -128,7 +128,8 @@ export async function listTaskComments(workspaceUserId, taskId, actor = null) {
 
 export async function getCollabTaskDetail(actor, { workspaceUserId, taskId, day = null }) {
   const access = await verifyCollabTaskAccess(actor, workspaceUserId, taskId);
-  const comments = await listTaskComments(access.workspaceUser.id, taskId, actor);
+  const canonicalTaskId = access.task.id;
+  const comments = await listTaskComments(access.workspaceUser.id, canonicalTaskId, actor);
   return {
     ...access,
     day: day || null,
@@ -143,6 +144,7 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
   }
 
   const access = await verifyCollabTaskAccess(actor, workspaceUserId, taskId);
+  const canonicalTaskId = access.task.id;
   const pool = getDbPool();
   const connection = await pool.getConnection();
   let commentId;
@@ -153,7 +155,7 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
     // Re-verify task existence inside transaction to prevent orphan comments on concurrent delete
     const [existsRows] = await connection.query(
       "SELECT 1 FROM tasks WHERE workspace_user_id = ? AND id = ? LIMIT 1 FOR SHARE",
-      [access.workspaceUser.id, String(taskId)]
+      [access.workspaceUser.id, canonicalTaskId]
     );
     if (!existsRows.length) {
       throw Object.assign(new Error("该任务已被删除或不存在"), { code: "NOT_FOUND" });
@@ -163,25 +165,25 @@ export async function addTaskComment(actor, { workspaceUserId, taskId, content }
     // restrict comment @mentions to existing task collaborators so outsiders cannot gain unauthorized access.
     const allowedRecipientIds = access.canEditWorkspace || access.viaProject
       ? null
-      : await listExistingTaskCollaboratorIds(connection, access.workspaceUser.id, String(taskId));
+      : await listExistingTaskCollaboratorIds(connection, access.workspaceUser.id, canonicalTaskId);
 
     const [result] = await connection.query(
       "INSERT INTO task_comments (workspace_user_id, task_id, author_user_id, content) VALUES (?, ?, ?, ?)",
-      [access.workspaceUser.id, String(taskId), actor.id, cleanContent]
+      [access.workspaceUser.id, canonicalTaskId, actor.id, cleanContent]
     );
     commentId = Number(result.insertId);
     createdMentions = await createCommentNotifications(connection, {
       commentId,
       actorUserId: actor.id,
       workspaceUserId: access.workspaceUser.id,
-      taskId: String(taskId),
+      taskId: canonicalTaskId,
       taskName: access.task.name || "未命名任务",
       content: cleanContent,
       allowedRecipientIds
     });
     await connection.commit();
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     throw error;
   } finally {
     connection.release();

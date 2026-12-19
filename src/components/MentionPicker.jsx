@@ -81,13 +81,19 @@ export function MentionPicker({
     return deptGroups.filter((g) => g.key === deptFilter);
   }, [deptGroups, deptFilter]);
 
-  const closePopover = useCallback(() => {
+  const safeMentionedUsers = Array.isArray(mentionedUsers) ? mentionedUsers : [];
+
+  const closePopoverWithFocus = useCallback(() => {
     setOpen(false);
     window.setTimeout(() => triggerRef.current?.focus(), 0);
   }, []);
 
+  const closePopoverSilent = useCallback(() => {
+    setOpen(false);
+  }, []);
+
   const popRefs = useMemo(() => [triggerRef, popoverRef], []);
-  useDismissOnOutsideAndEsc(open, popRefs, closePopover);
+  useDismissOnOutsideAndEsc(open, popRefs, closePopoverSilent);
 
   const popStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
     minWidth: 344,
@@ -175,7 +181,7 @@ export function MentionPicker({
 
   return (
     <div className="mention-picker-bar">
-      {mentionedUsers.map((user) => {
+      {safeMentionedUsers.map((user) => {
         const label = getMentionLabel(user);
         const tooltip = [label, user.departmentName, user.jobTitle].filter(Boolean).join(" · ");
         return (
@@ -208,7 +214,7 @@ export function MentionPicker({
         onClick={() => setOpen((prev) => !prev)}
       >
         <Icon.At size={12} />
-        <span>{mentionedUsers.length > 0 ? "添加" : triggerLabel}</span>
+        <span>{safeMentionedUsers.length > 0 ? "添加" : triggerLabel}</span>
       </button>
 
       {open && typeof document !== "undefined"
@@ -336,9 +342,9 @@ export function MentionPicker({
               {/* Footer */}
               <div className="mention-picker-footer">
                 <span className="mention-picker-summary">
-                  {mentionedUsers.length > 0 ? `已提及 ${mentionedUsers.length} 人` : "支持多选，点击即可切换"}
+                  {safeMentionedUsers.length > 0 ? `已提及 ${safeMentionedUsers.length} 人` : "支持多选，点击即可切换"}
                 </span>
-                <button type="button" className="btn btn-primary btn-sm" style={{ height: 26, padding: "0 10px" }} onClick={closePopover}>
+                <button type="button" className="btn btn-primary btn-sm" style={{ height: 26, padding: "0 10px" }} onClick={closePopoverWithFocus}>
                   完成
                 </button>
               </div>

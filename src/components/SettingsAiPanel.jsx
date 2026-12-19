@@ -233,14 +233,17 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
                 placeholder={config?.apiKeyMasked ? "输入新 Key 以覆盖，留空保持当前 Key" : "sk-xxxxxxxxxxxxxxxx"}
               />
               {config?.keySource === "db" ? (
-                <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
+                <div
+                  style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}
+                  onClick={() => setForm((f) => ({ ...f, clearApiKey: !f.clearApiKey, apiKey: !f.clearApiKey ? "" : f.apiKey }))}
+                >
                   <Checkbox
                     checked={form.clearApiKey}
-                    onChange={(val) => setForm((f) => ({ ...f, clearApiKey: val, apiKey: val ? "" : f.apiKey }))}
+                    readOnly
                     ariaLabel="清除数据库已保存的 API Key"
                   />
                   <span>清除已保存的 API Key</span>
-                </label>
+                </div>
               ) : null}
             </div>
             <div className="field">

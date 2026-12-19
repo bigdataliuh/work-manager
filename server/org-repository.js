@@ -1,4 +1,5 @@
 import { getDbPool } from "./db.js";
+import { clampInt } from "./date-utils.js";
 import { isSuperAdmin, maskUsernameForActor } from "./auth-repository.js";
 
 const PROJECT_COLORS = ["#2563EB", "#0F766E", "#7C3AED", "#D97706", "#DC2626", "#0284C7", "#059669", "#DB2777"];
@@ -143,15 +144,16 @@ export async function createDepartment({ name, parentId = null, description = ""
   if (!cleanName || cleanName.length > 100) {
     throw Object.assign(new Error("部门名称不能为空且不超过 100 字"), { code: "INVALID_DEPARTMENT" });
   }
-  const safeParent = parentId ? Number(parentId) : null;
-  if (safeParent !== null && (!Number.isInteger(safeParent) || safeParent <= 0)) {
+  const safeParent = parentId === null || parentId === undefined || parentId === "" ? null : Number(parentId);
+  if (safeParent !== null && (!Number.isInteger(safeParent) || safeParent <= 0 || safeParent > 4294967295)) {
     throw Object.assign(new Error("无效的上级部门"), { code: "INVALID_DEPARTMENT" });
   }
+  const safeSortOrder = clampInt(sortOrder, 0, -100000, 100000);
   const pool = getDbPool();
   try {
     const [result] = await pool.query(
       "INSERT INTO departments (name, parent_id, description, sort_order) VALUES (?, ?, ?, ?)",
-      [cleanName, safeParent, String(description || "").trim().slice(0, 255), Number(sortOrder) || 0]
+      [cleanName, safeParent, String(description || "").trim().slice(0, 255), safeSortOrder]
     );
     const [rows] = await pool.query("SELECT * FROM departments WHERE id = ? LIMIT 1", [result.insertId]);
     return normalizeDepartment({ ...rows[0], member_count: 0 });
@@ -181,7 +183,13 @@ export async function updateDepartment(departmentId, { name, parentId, descripti
   if (!nextName || nextName.length > 100) {
     throw Object.assign(new Error("部门名称不能为空且不超过 100 字"), { code: "INVALID_DEPARTMENT" });
   }
-  let nextParent = parentId === undefined ? current.parent_id : (parentId ? Number(parentId) : null);
+  let nextParent = current.parent_id;
+  if (parentId !== undefined) {
+    nextParent = parentId === null || parentId === "" ? null : Number(parentId);
+    if (nextParent !== null && (!Number.isInteger(nextParent) || nextParent <= 0 || nextParent > 4294967295)) {
+      throw Object.assign(new Error("无效的上级部门"), { code: "INVALID_DEPARTMENT" });
+    }
+  }
   if (nextParent === id) {
     throw Object.assign(new Error("不能将部门设为自己的上级部门"), { code: "INVALID_DEPARTMENT" });
   }
@@ -192,7 +200,7 @@ export async function updateDepartment(departmentId, { name, parentId, descripti
     }
   }
   const nextDesc = description === undefined ? current.description : String(description || "").trim().slice(0, 255);
-  const nextOrder = sortOrder === undefined ? current.sort_order : (Number(sortOrder) || 0);
+  const nextOrder = sortOrder === undefined ? current.sort_order : clampInt(sortOrder, 0, -100000, 100000);
 
   try {
     await pool.query(
@@ -361,16 +369,18 @@ export async function getUserProjectMembership(projectId, userId) {
 }
 
 export async function canViewProject(actor, projectId) {
-  if (!actor || !projectId) return false;
+  const pid = Number(projectId);
+  if (!actor || !Number.isInteger(pid) || pid <= 0 || pid > 4294967295) return false;
   if (isSuperAdmin(actor)) return true;
-  const membership = await getUserProjectMembership(projectId, actor.id);
+  const membership = await getUserProjectMembership(pid, actor.id);
   return Boolean(membership);
 }
 
 export async function canManageProject(actor, projectId) {
-  if (!actor || !projectId) return false;
+  const pid = Number(projectId);
+  if (!actor || !Number.isInteger(pid) || pid <= 0 || pid > 4294967295) return false;
   if (isSuperAdmin(actor)) return true;
-  const membership = await getUserProjectMembership(projectId, actor.id);
+  const membership = await getUserProjectMembership(pid, actor.id);
   return membership?.memberRole === "lead";
 }
 
@@ -406,7 +416,7 @@ export async function createProject(actor, { name, code = "", description = "", 
     await connection.commit();
     return getProjectById(projectId, actor);
   } catch (error) {
-    await connection.rollback();
+    await connection.rollback().catch(() => {});
     throw error;
   } finally {
     connection.release();
@@ -459,6 +469,7 @@ export async function setProjectMembers(projectId, members = [], actor = null) {
   }
 
   const connection = await getDbPool().getConnection();
+  let inTx = false;
   try {
     const requestedIds = [...deduped.keys()];
     const [activeRows] = await connection.query(
@@ -475,6 +486,7 @@ export async function setProjectMembers(projectId, members = [], actor = null) {
     }
 
     await connection.beginTransaction();
+    inTx = true;
     await connection.query("DELETE FROM project_members WHERE project_id = ?", [current.id]);
     const rows = validEntries.map(([uid, role]) => [current.id, uid, role]);
     await connection.query(
@@ -482,9 +494,10 @@ export async function setProjectMembers(projectId, members = [], actor = null) {
       [rows]
     );
     await connection.commit();
+    inTx = false;
     return getProjectById(current.id, actor);
   } catch (error) {
-    await connection.rollback();
+    if (inTx) await connection.rollback().catch(() => {});
     throw error;
   } finally {
     connection.release();

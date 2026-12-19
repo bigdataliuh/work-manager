@@ -83,11 +83,13 @@ export function TaskDrawer({
   useEffect(() => {
     if (!open) {
       initKeyRef.current = "";
+      openSessionRef.current += 1;
       if (aiAbortRef.current) {
         aiAbortRef.current.abort();
         aiAbortRef.current = null;
       }
       setAiBusy(false);
+      setCommentBusy(false);
       return;
     }
     const nextKey = `${mode}:${mode === "edit" ? (initialTask?.id || "") : "new"}:${workspaceUserId || ""}`;
@@ -99,6 +101,7 @@ export function TaskDrawer({
       aiAbortRef.current = null;
     }
     setAiBusy(false);
+    setCommentBusy(false);
     setAiSuggestion(null);
     setCommentText("");
     setCreatePlanTiming("today");
@@ -140,6 +143,14 @@ export function TaskDrawer({
     return () => { active = false; };
   }, [open, mode, initialTask?.id, workspaceUserId]);
 
+  useEffect(() => () => {
+    openSessionRef.current += 1;
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
+  }, []);
+
   function handleCloseAttempt() {
     if (!readOnly) {
       if (draftComparableSnapshot(draft) !== initialSnapshotRef.current) {
@@ -167,14 +178,24 @@ export function TaskDrawer({
     });
   }
 
-  function updateDeadline(deadlineMode, value = "") {
+  function updateDeadline(deadlineMode, value = undefined) {
     if (readOnly) return;
     if (deadlineMode === "none") {
       setDraft((current) => ({ ...current, deadlineMode: "none", deadlineDate: "", deadlineText: "" }));
     } else if (deadlineMode === "date") {
-      setDraft((current) => ({ ...current, deadlineMode: "date", deadlineDate: value || current.deadlineDate, deadlineText: "" }));
+      setDraft((current) => ({
+        ...current,
+        deadlineMode: "date",
+        deadlineDate: value !== undefined ? value : current.deadlineDate,
+        deadlineText: ""
+      }));
     } else {
-      setDraft((current) => ({ ...current, deadlineMode: "text", deadlineDate: "", deadlineText: value || current.deadlineText }));
+      setDraft((current) => ({
+        ...current,
+        deadlineMode: "text",
+        deadlineDate: "",
+        deadlineText: value !== undefined ? value : current.deadlineText
+      }));
     }
   }
 
@@ -217,7 +238,7 @@ export function TaskDrawer({
       if (token !== openSessionRef.current) return;
       setAiSuggestion(res);
     } catch (err) {
-      if (err?.code === "ABORTED" || token !== openSessionRef.current) return;
+      if (err?.code === "ABORTED" || err?.name === "AbortError" || token !== openSessionRef.current) return;
       onToast?.(err?.message || "AI 拆解失败", "error");
     } finally {
       if (aiAbortRef.current === controller) aiAbortRef.current = null;
@@ -256,7 +277,7 @@ export function TaskDrawer({
     try {
       const created = await addTaskComment(workspaceUserId, taskId, content);
       if (token !== openSessionRef.current) return;
-      setComments((prev) => [...prev, created]);
+      if (created) setComments((prev) => [...prev, created]);
       setCommentText("");
       onToast?.("评论已发送");
     } catch (err) {

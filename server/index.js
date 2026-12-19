@@ -764,11 +764,20 @@ app.get("/api/team/overview", requireAuth, requireTeamManager, async (request, r
       .filter((user) => user.isActive)
       .map((user) => presentUserForActor(request.user, user));
     const todayKey = isValidIsoDay(request.query.today) ? String(request.query.today) : "";
-    const weekStart = isValidIsoDay(request.query.weekStart) ? String(request.query.weekStart) : "";
-    const weekEnd = isValidIsoDay(request.query.weekEnd) ? String(request.query.weekEnd) : "";
-    if (weekStart && weekEnd && Math.abs(diffIsoDays(weekStart, weekEnd)) > 14) {
-      response.status(400).json({ message: "团队总览周期跨度不能超过 14 天" });
+    const rawWeekStart = isValidIsoDay(request.query.weekStart) ? String(request.query.weekStart) : "";
+    const rawWeekEnd = isValidIsoDay(request.query.weekEnd) ? String(request.query.weekEnd) : "";
+    if ((rawWeekStart && !rawWeekEnd) || (!rawWeekStart && rawWeekEnd)) {
+      response.status(400).json({ message: "团队总览的周期起止日期需成对提供" });
       return;
+    }
+    const weekStart = rawWeekStart;
+    const weekEnd = rawWeekEnd;
+    if (weekStart && weekEnd) {
+      const span = diffIsoDays(weekStart, weekEnd);
+      if (span < 0 || span > 14) {
+        response.status(400).json({ message: "团队总览周期跨度不能超过 14 天且开始日期不能晚于结束日期" });
+        return;
+      }
     }
     const members = await getTeamOverview(activeUsers, { todayKey, weekStart, weekEnd });
     response.json({ members });
@@ -793,14 +802,32 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
     const monthStart = isValidIsoDay(request.query.monthStart) ? String(request.query.monthStart) : "";
     const monthEnd = isValidIsoDay(request.query.monthEnd) ? String(request.query.monthEnd) : "";
 
-    // Enforce bounded date spans to prevent unbounded multi-year memory exhaustion
-    if (mode === "weekly" && weekStart && weekEnd && Math.abs(diffIsoDays(weekStart, weekEnd)) > 14) {
-      response.status(400).json({ message: "周报统计区间不能超过 14 天" });
-      return;
+    // Enforce bounded date spans (including rejecting one-sided or inverted ranges) to prevent unbounded scans
+    if (mode === "weekly") {
+      if ((weekStart && !weekEnd) || (!weekStart && weekEnd)) {
+        response.status(400).json({ message: "周报统计区间起止日期需成对提供" });
+        return;
+      }
+      if (weekStart && weekEnd) {
+        const span = diffIsoDays(weekStart, weekEnd);
+        if (span < 0 || span > 14) {
+          response.status(400).json({ message: "周报统计区间不能超过 14 天且开始日期不能晚于结束日期" });
+          return;
+        }
+      }
     }
-    if (mode === "monthly" && monthStart && monthEnd && Math.abs(diffIsoDays(monthStart, monthEnd)) > 45) {
-      response.status(400).json({ message: "月报统计区间不能超过 45 天" });
-      return;
+    if (mode === "monthly") {
+      if ((monthStart && !monthEnd) || (!monthStart && monthEnd)) {
+        response.status(400).json({ message: "月报统计区间起止日期需成对提供" });
+        return;
+      }
+      if (monthStart && monthEnd) {
+        const span = diffIsoDays(monthStart, monthEnd);
+        if (span < 0 || span > 45) {
+          response.status(400).json({ message: "月报统计区间不能超过 45 天且开始日期不能晚于结束日期" });
+          return;
+        }
+      }
     }
 
     if (scope === "project") {
@@ -1155,15 +1182,17 @@ app.put("/api/tasks/:workspaceUserId/:taskId/plans/:day", requireAuth, async (re
 
 app.get("/api/analytics/overview", requireAuth, async (request, response, next) => {
   try {
-    const projectIdParam = request.query.projectId ? Number(request.query.projectId) : null;
+    const rawProjectId = request.query.projectId ? Number(request.query.projectId) : null;
+    const projectIdParam = Number.isInteger(rawProjectId) && rawProjectId > 0 && rawProjectId <= 4294967295 ? rawProjectId : null;
     const rawDept = String(request.query.departmentId || "").trim();
-    const deptIdParam = rawDept && rawDept !== "unassigned" ? Number(rawDept) : null;
+    const rawDeptNum = rawDept && rawDept !== "unassigned" ? Number(rawDept) : null;
+    const deptIdParam = Number.isInteger(rawDeptNum) && rawDeptNum > 0 && rawDeptNum <= 4294967295 ? rawDeptNum : null;
     const days = Number(request.query.days || 14);
     const todayKey = isValidIsoDay(request.query.today) ? String(request.query.today) : "";
 
     let scopedUsers = [];
     let scopeLabel = isSuperAdmin(request.user) ? "全公司" : (request.user.departmentName || "本部门");
-    if (projectIdParam && Number.isInteger(projectIdParam) && projectIdParam > 0) {
+    if (projectIdParam) {
       if (!(await canViewProject(request.user, projectIdParam))) {
         response.status(403).json({ message: "你不是该项目组成员，无权查看项目数据统计" });
         return;
@@ -1235,8 +1264,8 @@ app.get("/api/collab/item", requireAuth, async (request, response, next) => {
 
 app.get("/api/tasks/:workspaceUserId/:taskId/comments", requireAuth, async (request, response, next) => {
   try {
-    await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
-    const comments = await listTaskComments(Number(request.params.workspaceUserId), request.params.taskId, request.user);
+    const access = await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
+    const comments = await listTaskComments(access.workspaceUser.id, access.task.id, request.user);
     response.json({ comments });
   } catch (error) {
     if (error?.code === "INVALID_TARGET") { response.status(400).json({ message: error.message }); return; }

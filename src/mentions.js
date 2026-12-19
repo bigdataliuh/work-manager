@@ -47,8 +47,9 @@ export function isDuplicateDisplayName(user, users = []) {
 
 export function formatMentionToken(user, users = []) {
   if (!user) return "";
+  const list = Array.isArray(users) ? users : [];
   // When two active colleagues share the exact same Chinese displayName, fall back to unique @username
-  if (users.length && isDuplicateDisplayName(user, users) && user.username) {
+  if (list.length && isDuplicateDisplayName(user, list) && user.username) {
     return `@${String(user.username).trim()}`;
   }
   const label = getMentionLabel(user);
@@ -295,7 +296,8 @@ export function recordRecentMention(userId, scopeUserId = activeRecentScopeUserI
 
 export function rankMentionCandidates(users = [], { query = "", recentIds = [], currentDeptId = null } = {}) {
   const q = String(query || "").trim().toLowerCase();
-  const recentRank = new Map(recentIds.map((id, index) => [Number(id), index]));
+  const safeRecentIds = Array.isArray(recentIds) ? recentIds : [];
+  const recentRank = new Map(safeRecentIds.map((id, index) => [Number(id), index]));
   const activeUsers = (Array.isArray(users) ? users : []).filter((u) => u && (u.displayName || u.username));
 
   if (!q) {
@@ -351,7 +353,7 @@ export function rankMentionCandidates(users = [], { query = "", recentIds = [], 
 
 export function groupUsersByDepartment(users = [], currentDeptId = null) {
   const map = new Map();
-  for (const user of users) {
+  for (const user of Array.isArray(users) ? users : []) {
     if (!user || (!user.displayName && !user.username)) continue;
     const deptKey = user.departmentId ? String(user.departmentId) : "__none__";
     const deptName = user.departmentName || "未分配部门";

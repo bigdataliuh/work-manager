@@ -60,6 +60,8 @@ export function CollabDetailDrawer({
     setMetaDraft(null);
     setEditingMeta(false);
     setConflictTask(null);
+    setSavingTask(false);
+    setSending(false);
     setPlanDay(target?.day || todayKey);
 
     if (!open || !target?.workspaceUserId || !target?.taskId) {
@@ -123,9 +125,11 @@ export function CollabDetailDrawer({
     try {
       const res = await patchCollabTask(owner.id, task.id, patch, task.version ?? null);
       if (targetKeyRef.current !== reqKey) return false;
-      setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
-      setBlockerInput(res.task?.blockerReason || "");
-      onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
+      if (res?.task) {
+        setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
+        setBlockerInput(res.task?.blockerReason || "");
+        onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
+      }
       if (successMessage) onToast?.(successMessage);
       return true;
     } catch (err) {
@@ -198,8 +202,10 @@ export function CollabDetailDrawer({
     try {
       const res = await saveCollabTaskPlans(owner.id, task.id, day, nextItems, task.version ?? null);
       if (targetKeyRef.current !== reqKey) return;
-      setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
-      onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
+      if (res?.task) {
+        setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
+        onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
+      }
     } catch (err) {
       if (targetKeyRef.current !== reqKey) return;
       if (err?.status === 409 && err?.payload?.latestTask) {
@@ -226,9 +232,11 @@ export function CollabDetailDrawer({
     try {
       const res = await saveCollabTaskPlans(owner.id, task.id, targetDay, nextItems, task.version ?? null);
       if (targetKeyRef.current !== reqKey) return;
-      setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
+      if (res?.task) {
+        setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
+        onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
+      }
       setNewPlanText("");
-      onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
       onToast?.(`已协同排入 ${targetDay}`);
     } catch (err) {
       if (targetKeyRef.current !== reqKey) return;
@@ -252,7 +260,9 @@ export function CollabDetailDrawer({
     try {
       const created = await addTaskComment(detail.workspaceUser.id, detail.task.id, content);
       if (targetKeyRef.current !== reqKey) return;
-      setDetail((prev) => (prev ? { ...prev, comments: [...(prev.comments || []), created] } : prev));
+      if (created) {
+        setDetail((prev) => (prev ? { ...prev, comments: [...(prev.comments || []), created] } : prev));
+      }
       setCommentText("");
       onToast?.("评论已发送");
     } catch (err) {

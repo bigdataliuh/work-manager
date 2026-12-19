@@ -25,10 +25,12 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
   const [ready, setReady] = useState(false);
   const [initialLoading, setInitialLoading] = useState(false);
 
-  const metaRef = useRef({ key: "", userId: null, workspaceId: null, baseRevision: 0, dirty: false, editSeq: 0, pushing: false, pushAgain: false });
+  const metaRef = useRef({ key: "", userId: null, workspaceId: null, baseRevision: 0, dirty: false, editSeq: 0, syncEpoch: 0, pushing: false, pushAgain: false });
   const dataRef = useRef(data);
   const readyRef = useRef(false);
   const conflictRef = useRef(null);
+  const unmountedRef = useRef(false);
+  const pushPromiseRef = useRef(null);
   const pushTimerRef = useRef(null);
   const cacheTimerRef = useRef(null);
   const retryTimerRef = useRef(null);
@@ -96,6 +98,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
   }, [applyRemote, setConflictState, writeCacheNow]);
 
   const scheduleRetry = useCallback((fn) => {
+    if (unmountedRef.current) return;
     window.clearTimeout(retryTimerRef.current);
     const delay = RETRY_DELAYS_MS[Math.min(retryCountRef.current, RETRY_DELAYS_MS.length - 1)];
     retryCountRef.current += 1;
@@ -104,13 +107,14 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
 
   const push = useCallback(async () => {
     const meta = metaRef.current;
-    if (!readyRef.current || conflictRef.current || !meta.dirty || !meta.workspaceId) return;
+    if (unmountedRef.current || !readyRef.current || conflictRef.current || !meta.dirty || !meta.workspaceId) return;
     if (meta.pushing) {
       meta.pushAgain = true;
       return;
     }
 
     const key = meta.key;
+    const epoch = meta.syncEpoch;
     const savedUserId = meta.userId;
     const savedWorkspaceId = meta.workspaceId;
     const seq = meta.editSeq;
@@ -118,66 +122,78 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     meta.pushing = true;
     setStatus("syncing");
 
-    try {
-      const result = await saveWorkspaceState(savedWorkspaceId, snapshot, meta.baseRevision);
-      retryCountRef.current = 0;
-      window.clearTimeout(retryTimerRef.current);
-      if (metaRef.current.key !== key) {
-        // Workspace switched mid-flight: still mark the previous workspace's cache clean so it isn't stuck dirty
-        saveWorkspaceCache(savedUserId, savedWorkspaceId, {
-          data: result.merged && result.state ? normalizeData(result.state) : snapshot,
-          baseRevision: result.revision,
-          dirty: false
-        });
-        return;
-      }
-      if (result.merged && result.state) {
-        if (meta.editSeq === seq) {
-          applyRemote(result.state, result.revision);
-          callbacksRef.current.onNotice?.("已自动合并协作同事的最新修改");
+    const runPromise = (async () => {
+      try {
+        const result = await saveWorkspaceState(savedWorkspaceId, snapshot, meta.baseRevision);
+        retryCountRef.current = 0;
+        window.clearTimeout(retryTimerRef.current);
+        if (unmountedRef.current || metaRef.current.key !== key) {
+          // Workspace switched mid-flight: still mark the previous workspace's cache clean so it isn't stuck dirty
+          saveWorkspaceCache(savedUserId, savedWorkspaceId, {
+            data: result.merged && result.state ? normalizeData(result.state) : snapshot,
+            baseRevision: result.revision,
+            dirty: false
+          });
+          return;
+        }
+        // Snapshot was externally replaced (e.g. Time Machine restore / pullLatest) while push was in flight
+        if (metaRef.current.syncEpoch !== epoch) return;
+        if (result.merged && result.state) {
+          if (meta.editSeq === seq) {
+            applyRemote(result.state, result.revision);
+            callbacksRef.current.onNotice?.("已自动合并协作同事的最新修改");
+          } else {
+            // CRITICAL (BIZ-01): User kept editing while a 3-way merge was in flight.
+            // Do NOT advance baseRevision without adopting result.state — keep prior baseRevision and
+            // immediately schedule another push so the server cleanly 3-way merges against the new head!
+            meta.pushAgain = true;
+            writeCacheNow();
+          }
         } else {
-          // CRITICAL (BIZ-01): User kept editing while a 3-way merge was in flight.
-          // Do NOT advance baseRevision without adopting result.state — keep prior baseRevision and
-          // immediately schedule another push so the server cleanly 3-way merges against the new head!
-          meta.pushAgain = true;
+          meta.baseRevision = result.revision;
+          if (meta.editSeq === seq) meta.dirty = false;
           writeCacheNow();
         }
-      } else {
-        meta.baseRevision = result.revision;
-        if (meta.editSeq === seq) meta.dirty = false;
-        writeCacheNow();
-      }
-      setErrorMessage("");
-      setStatus(meta.dirty ? "pending" : "ok");
-    } catch (error) {
-      if (metaRef.current.key !== key) return;
-      if (error?.conflict) {
-        setConflictState(error.conflict);
-        setStatus("conflict");
-        return;
-      }
-      console.error(error);
-      const message = error?.status === 413
-        ? "数据量超过上限，暂时无法同步，请联系管理员"
-        : error?.status === 400
-          ? `数据校验失败：${error.message}`
-          : error?.status === 401
-            ? "登录已过期，请重新登录"
-            : error?.status >= 500
-              ? "服务器暂时开小差，修改已保存在本机，稍后自动重试"
-              : "网络异常，修改已保存在本机，稍后自动重试";
-      setErrorMessage(message);
-      setStatus("error");
-      if (error?.status !== 401) scheduleRetry(() => push());
-    } finally {
-      if (metaRef.current.key === key) {
-        meta.pushing = false;
-        if (meta.pushAgain) {
-          meta.pushAgain = false;
-          window.setTimeout(() => push(), 0);
+        setErrorMessage("");
+        setStatus(meta.dirty ? "pending" : "ok");
+      } catch (error) {
+        if (unmountedRef.current || metaRef.current.key !== key || metaRef.current.syncEpoch !== epoch) return;
+        if (error?.conflict) {
+          setConflictState(error.conflict);
+          setStatus("conflict");
+          return;
+        }
+        console.error(error);
+        const message = error?.status === 413
+          ? "数据量超过上限，暂时无法同步，请联系管理员"
+          : error?.status === 400
+            ? `数据校验失败：${error.message}`
+            : error?.status === 401
+              ? "登录已过期，请重新登录"
+              : error?.status >= 500
+                ? "服务器暂时开小差，修改已保存在本机，稍后自动重试"
+                : "网络异常，修改已保存在本机，稍后自动重试";
+        setErrorMessage(message);
+        setStatus("error");
+        const retryable = !error?.status || error.status === 408 || error.status === 429 || error.status >= 500;
+        if (retryable) scheduleRetry(() => push());
+      } finally {
+        if (pushPromiseRef.current === runPromise) {
+          pushPromiseRef.current = null;
+        }
+        if (metaRef.current.key === key && metaRef.current.syncEpoch === epoch) {
+          meta.pushing = false;
+          if (!unmountedRef.current && meta.pushAgain) {
+            meta.pushAgain = false;
+            window.clearTimeout(pushTimerRef.current);
+            pushTimerRef.current = window.setTimeout(() => push(), 0);
+          }
         }
       }
-    }
+    })();
+
+    pushPromiseRef.current = runPromise;
+    await runPromise;
   }, [applyRemote, scheduleRetry, setConflictState, writeCacheNow]);
 
   const fetchAndReconcile = useCallback(async (key) => {
@@ -213,7 +229,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
       retryTimerRef.current = null;
       cacheTimerRef.current = null;
       retryCountRef.current = 0;
-      metaRef.current = { key: "", userId: null, workspaceId: null, baseRevision: 0, dirty: false, editSeq: 0, pushing: false, pushAgain: false };
+      metaRef.current = { key: "", userId: null, workspaceId: null, baseRevision: 0, dirty: false, editSeq: 0, syncEpoch: 0, pushing: false, pushAgain: false };
       setReadyState(false);
       setConflictState(null);
       setErrorMessage("");
@@ -236,6 +252,7 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
       baseRevision: cache?.baseRevision || 0,
       dirty: Boolean(cache?.dirty),
       editSeq: 0,
+      syncEpoch: 0,
       pushing: false,
       pushAgain: false
     };
@@ -296,10 +313,12 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
       checking = true;
       try {
         const remoteMeta = await loadWorkspaceMeta(meta.workspaceId);
-        if (metaRef.current.key !== key || remoteMeta.revision === meta.baseRevision || meta.pushing) return;
+        if (unmountedRef.current || metaRef.current.key !== key || remoteMeta.revision <= meta.baseRevision || meta.pushing) return;
         const wasDirty = meta.dirty;
-        await fetchAndReconcile(key);
-        if (!wasDirty && !conflictRef.current) callbacksRef.current.onNotice?.("已同步其他设备上的最新修改");
+        const result = await fetchAndReconcile(key);
+        if (result.ok && !wasDirty && !conflictRef.current) {
+          callbacksRef.current.onNotice?.("已同步其他设备上的最新修改");
+        }
       } catch (error) {
         if (error?.status !== 401) console.error(error);
       } finally {
@@ -337,7 +356,9 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
       const meta = metaRef.current;
       if (!meta.key) return;
       writeCacheNow();
-      if (meta.dirty && readyRef.current && !conflictRef.current && !meta.pushing && lastExitSeq !== meta.editSeq) {
+      // Even if visibilitychange just kicked off a non-keepalive push() milliseconds earlier,
+      // send the keepalive exit save once per editSeq so closing the tab never drops the last edit.
+      if (meta.dirty && readyRef.current && !conflictRef.current && lastExitSeq !== meta.editSeq) {
         const sent = saveWorkspaceStateOnExit(meta.workspaceId, dataRef.current, meta.baseRevision);
         if (sent) {
           lastExitSeq = meta.editSeq;
@@ -374,10 +395,14 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     };
   }, [push, writeCacheNow]);
 
-  useEffect(() => () => {
-    window.clearTimeout(pushTimerRef.current);
-    window.clearTimeout(retryTimerRef.current);
-    window.clearTimeout(cacheTimerRef.current);
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      window.clearTimeout(pushTimerRef.current);
+      window.clearTimeout(retryTimerRef.current);
+      window.clearTimeout(cacheTimerRef.current);
+    };
   }, []);
 
   const markDirty = useCallback(() => {
@@ -395,7 +420,8 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
     meta.dirty = true;
     setConflictState(null);
     writeCacheNow();
-    window.setTimeout(() => push(), 0);
+    window.clearTimeout(pushTimerRef.current);
+    pushTimerRef.current = window.setTimeout(() => push(), 0);
   }, [push, setConflictState, writeCacheNow]);
 
   const useCloud = useCallback(() => {
@@ -411,11 +437,20 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
   const flushNow = useCallback(async () => {
     window.clearTimeout(pushTimerRef.current);
     writeCacheNow();
-    const meta = metaRef.current;
-    if (!meta.dirty) return true;
-    if (!readyRef.current || conflictRef.current) return false;
-    await push();
-    return !metaRef.current.dirty;
+    const key = metaRef.current.key;
+    if (!key) return true;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const meta = metaRef.current;
+      if (meta.key !== key) return false;
+      if (!meta.dirty && !meta.pushing) return true;
+      if (!readyRef.current || conflictRef.current) return false;
+      if (meta.pushing && pushPromiseRef.current) {
+        await pushPromiseRef.current;
+        continue;
+      }
+      await push();
+    }
+    return !metaRef.current.dirty && !metaRef.current.pushing;
   }, [push, writeCacheNow]);
 
   // Explicit "restore from cloud" or post-mutation refresh:
@@ -452,22 +487,33 @@ export function useWorkspaceSync({ userId, workspaceId, data, loadRemote, onBack
   }, [applyRemote, flushNow, setConflictState]);
 
   // Apply an already-returned server snapshot (e.g. from Time Machine restore) directly without extra round-trip
-  const applyServerSnapshot = useCallback((state, revision) => {
+  const applyServerSnapshot = useCallback((stateOrSnapshot, revision) => {
     const meta = metaRef.current;
-    if (!meta.key || !state) return;
+    const nextState = revision === undefined && stateOrSnapshot && typeof stateOrSnapshot === "object" && stateOrSnapshot.state
+      ? stateOrSnapshot.state
+      : stateOrSnapshot;
+    const nextRevision = revision === undefined && stateOrSnapshot && typeof stateOrSnapshot === "object" && stateOrSnapshot.revision !== undefined
+      ? stateOrSnapshot.revision
+      : revision;
+    if (!meta.key || !nextState) return;
     window.clearTimeout(pushTimerRef.current);
-    applyRemote(state, Number(revision || 0));
+    window.clearTimeout(retryTimerRef.current);
+    meta.syncEpoch += 1;
+    meta.pushing = false;
+    meta.pushAgain = false;
+    applyRemote(nextState, Number(nextRevision || 0));
     setConflictState(null);
     setErrorMessage("");
     setStatus("ok");
   }, [applyRemote, setConflictState]);
 
   const retry = useCallback(() => {
+    const key = metaRef.current.key;
+    if (!key || !metaRef.current.workspaceId) return;
     retryCountRef.current = 0;
     if (!readyRef.current) {
-      const key = metaRef.current.key;
       fetchAndReconcile(key).then((result) => {
-        if (result.ok && metaRef.current.key === key) {
+        if (!unmountedRef.current && result.ok && metaRef.current.key === key) {
           setReadyState(true);
           setInitialLoading(false);
           push();

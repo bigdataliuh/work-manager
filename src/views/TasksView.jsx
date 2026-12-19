@@ -1,4 +1,4 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, deadlineSortValue, getCellItems } from "../data.js";
 import { Checkbox, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
@@ -39,6 +39,12 @@ export function TasksView({
     () => new Map(projects.map((p) => [Number(p.id), p])),
     [projects]
   );
+
+  useEffect(() => {
+    if (projectFilter !== "全部" && !projects.some((p) => String(p.id) === projectFilter)) {
+      setProjectFilter("全部");
+    }
+  }, [projectFilter, projects]);
 
   const getWeekProgress = useCallback((task) => {
     let total = 0;

@@ -20,12 +20,14 @@ import {
 import { escapeDingTalkMarkdown, isWithinScheduleWindow } from "../server/dingtalk-service.js";
 import { buildUserMentionMap, resolveMentionedUsers } from "../server/notification-repository.js";
 import { mergeWorkspaceStatesThreeWay, taskFieldsFingerprint } from "../server/task-repository.js";
-import { buildWorkReport, normalizeData, sameContent } from "../src/data.js";
+import { buildWorkReport, formatDeadline, getCellItems, normalizeData, sameContent, sortTasks } from "../src/data.js";
 import {
   appendUserMention,
   findMentionedUsers,
   formatMentionToken,
+  groupUsersByDepartment,
   isDuplicateDisplayName,
+  rankMentionCandidates,
   removeUserMention
 } from "../src/mentions.js";
 
@@ -325,5 +327,43 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(multi.shouldSuggest, true);
     assert.equal(multi.multilineCount, 2);
     assert.deepEqual(splitCaptureLines("1. 整理合同\n- 约客户评审"), ["整理合同", "约客户评审"]);
+  });
+
+  test("defensive guards prevent crashes on malformed dates, null payloads, prototype keys, and incomplete plan items", () => {
+    // 1. Strict ISO day validation blocks untrimmed strings & 1-element arrays
+    assert.equal(isValidIsoDay(" 2026-04-01 "), false);
+    assert.equal(isValidIsoDay(["2026-04-01"]), false);
+    assert.equal(shiftIsoDay(["2026-04-01"], 1), "");
+    assert.equal(diffIsoDays(["2026-04-01"], "2026-04-02"), 0);
+
+    // 2. localPlanToday handles non-arrays and null elements safely
+    const planNulls = localPlanToday({
+      todayKey: "2026-12-19",
+      tasks: [null, undefined, { id: "t1", name: "有效任务", status: "进行中", priority: "高" }],
+      pastUnfinished: null
+    });
+    assert.equal(planNulls.recommendations.length, 1);
+    assert.equal(localPlanToday({ todayKey: "2026-12-19", tasks: "bad", pastUnfinished: 123 }).recommendations.length, 0);
+
+    // 3. Report polish prompt ignores Object.prototype keys
+    const protoPrompt = buildReportPolishSystemPrompt({ style: "constructor", scope: "personal" });
+    assert.equal(protoPrompt.includes("[native code]"), false);
+
+    // 4. getCellItems, formatDeadline, sortTasks, buildWorkReport tolerate null/incomplete inputs
+    assert.equal(getCellItems(null, "2026-12-19"), null);
+    const partialTask = { dailyActions: { "2026-12-19": [{ status: "pending", done: false, title: "有效" }, { status: "pending", done: false }] } };
+    const cell = getCellItems(partialTask, "2026-12-19");
+    assert.equal(cell.length, 1);
+    assert.equal(typeof cell[0].content, "string");
+    assert.equal(formatDeadline(null), "");
+    assert.deepEqual(sortTasks(null), []);
+    const fallbackReport = buildWorkReport(normalizeData({ tasks: [] }), { mode: "monthly", monthStart: "bad-date" });
+    assert.equal(fallbackReport.text.includes("NaN"), false);
+    assert.doesNotThrow(() => buildWorkReport(normalizeData({ tasks: [] })));
+
+    // 5. Mention helpers tolerate null arrays
+    assert.equal(formatMentionToken({ id: 1, displayName: "张三", username: "zs" }, null), "@张三");
+    assert.deepEqual(rankMentionCandidates(null, { recentIds: null }), []);
+    assert.deepEqual(groupUsersByDepartment(null), []);
   });
 });

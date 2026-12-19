@@ -45,9 +45,9 @@ export function SettingsView({
   workspaceId,
   isAdmin,
   isSuperAdmin,
-  adminUsers,
+  adminUsers = [],
   departments = [],
-  categories,
+  categories = [],
   categoryColors,
   tasks = [],
   archivedTasks = [],
@@ -134,8 +134,10 @@ export function SettingsView({
   useEffect(() => {
     if (initialTab && tabs.some((t) => t.key === initialTab)) {
       setTabState(initialTab);
+    } else if (!tabs.some((t) => t.key === tab)) {
+      setTabState("account");
     }
-  }, [initialTab, tabs]);
+  }, [initialTab, tabs, tab]);
 
   function selectTab(nextTab) {
     setTabState(nextTab);

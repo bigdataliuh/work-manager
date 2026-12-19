@@ -95,6 +95,7 @@ function maskWebhookUrl(url) {
 }
 
 function presentWebhook(row) {
+  if (!row) return null;
   return {
     id: Number(row.id),
     scopeType: row.scope_type,
@@ -155,6 +156,9 @@ export async function canManageWebhookScope(actor, scopeType, scopeId) {
   const sid = Number(scopeId || 0);
   // Personal webhooks are strictly private to their owner — even super admins cannot hijack another executive's personal webhook.
   if (scopeType === "personal") return sid === Number(actor.id);
+  if (scopeType === "department" || scopeType === "project") {
+    if (!Number.isInteger(sid) || sid <= 0 || sid > 4294967295) return false;
+  }
   if (isSuperAdmin(actor)) return true;
   if (scopeType === "company") return false;
   if (scopeType === "department") {
@@ -209,6 +213,9 @@ export async function listManageableWebhooks(actor) {
 export async function createWebhook(actor, payload = {}) {
   const scopeType = String(payload.scopeType || "personal");
   const scopeId = scopeType === "personal" ? actor.id : (scopeType === "company" ? 0 : Number(payload.scopeId || 0));
+  if ((scopeType === "department" || scopeType === "project") && (!Number.isInteger(scopeId) || scopeId <= 0 || scopeId > 4294967295)) {
+    throw Object.assign(new Error("请选择有效的部门或项目组范围"), { code: "INVALID_WEBHOOK" });
+  }
   if (!(await canManageWebhookScope(actor, scopeType, scopeId))) {
     throw Object.assign(new Error("你没有权限为该范围配置钉钉机器人"), { code: "FORBIDDEN" });
   }
@@ -331,6 +338,7 @@ export async function updateWebhook(actor, webhookId, payload = {}) {
   );
 
   const [updated] = await pool.query("SELECT * FROM dingtalk_webhooks WHERE id = ? LIMIT 1", [id]);
+  if (!updated.length) throw Object.assign(new Error("未找到该钉钉机器人配置"), { code: "WEBHOOK_NOT_FOUND" });
   return presentWebhook(updated[0]);
 }
 

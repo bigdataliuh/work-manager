@@ -98,7 +98,7 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
     });
   }
 
-  const deptNameById = (id) => departments.find((d) => d.id === id)?.name || "";
+  const deptNameById = (id) => departments.find((d) => Number(d.id) === Number(id))?.name || "";
 
   return (
     <>
@@ -197,7 +197,7 @@ export function SettingsOrgPanel({ departments = [], onRefreshDepartments, onRef
                         <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                           <strong style={{ fontSize: 13.5 }}>{dept.name}</strong>
                           <span className="badge badge-neutral tabular">{dept.memberCount || 0} 人</span>
-                          {dept.parentId ? <span className="badge badge-neutral">上级：{deptNameById(dept.parentId)}</span> : null}
+                          {dept.parentId && deptNameById(dept.parentId) ? <span className="badge badge-neutral">上级：{deptNameById(dept.parentId)}</span> : null}
                         </div>
                         {dept.description ? <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>{dept.description}</div> : null}
                       </div>

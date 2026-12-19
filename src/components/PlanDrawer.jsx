@@ -8,7 +8,7 @@ import { MentionPicker } from "./MentionPicker.jsx";
 import { Modal } from "./UI.jsx";
 
 function makeEditorItem(item = null) {
-  return { ...(item || createEmptyPlanItem()), _editorKey: genId() };
+  return { ...createEmptyPlanItem(), ...(item || {}), _editorKey: genId() };
 }
 
 function planHasMentions(item) {
@@ -257,7 +257,7 @@ export function PlanDrawer({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                disabled={!item.title.trim() && !item.content.trim()}
+                disabled={!String(item.title || "").trim() && !String(item.content || "").trim()}
                 onClick={() => triggerMove(index, shiftDayKey(day, 1), "deferred_tomorrow")}
               >
                 <Icon.ArrowRight size={13} /> 顺延明天
@@ -265,7 +265,7 @@ export function PlanDrawer({
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
-                disabled={!item.title.trim() && !item.content.trim()}
+                disabled={!String(item.title || "").trim() && !String(item.content || "").trim()}
                 onClick={() => {
                   setRescheduleIndex(rescheduleIndex === index ? null : index);
                   setRescheduleDate(shiftDayKey(day, 1));

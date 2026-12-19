@@ -369,20 +369,25 @@ export function TeamView({
     });
   }, [departments]);
 
+  const refreshReqIdRef = useRef(0);
+
   const refresh = useCallback(async () => {
+    const reqId = ++refreshReqIdRef.current;
     setLoading(true);
     setAnalyticsRefreshTick((t) => t + 1);
     try {
       const list = await getTeamOverview({ today: todayKey, weekStart, weekEnd });
+      if (reqId !== refreshReqIdRef.current) return;
       setMembers(list);
     } catch (error) {
+      if (reqId !== refreshReqIdRef.current) return;
       console.error(error);
       const detail = error?.status === 401
         ? "登录态已失效，请刷新页面重新登录"
         : (error?.message || "请点击刷新重试");
       onToast?.(`团队总览加载失败：${detail}`, "error");
     } finally {
-      setLoading(false);
+      if (reqId === refreshReqIdRef.current) setLoading(false);
     }
   }, [todayKey, weekStart, weekEnd, onToast]);
 
@@ -1062,9 +1067,9 @@ export function TeamView({
                   </div>
 
                   <div className="member-tasks-preview">
-                    {!item.topTasks.length ? (
+                    {!item.topTasks?.length ? (
                       <div style={{ fontSize: 12, color: "var(--ink-faint)" }}>当前无进行中任务</div>
-                    ) : item.topTasks.map((task) => (
+                    ) : (item.topTasks || []).map((task) => (
                       <div key={task.id} className="member-task-line">
                         <PriorityBadge priority={task.priority} />
                         {task.blocked ? <span className="badge badge-blocked" style={{ padding: "0 4px", fontSize: 10 }}>阻塞</span> : null}

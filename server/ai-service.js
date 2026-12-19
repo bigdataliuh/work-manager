@@ -232,7 +232,7 @@ export async function loadAiRuntimeConfig() {
 
 export async function saveAiConfig(actorUserId, payload = {}) {
   const current = await loadAiRuntimeConfig();
-  const provider = AI_PROVIDER_PRESETS[payload.provider] ? payload.provider : "dashscope";
+  const provider = Object.hasOwn(AI_PROVIDER_PRESETS, payload.provider) ? payload.provider : "dashscope";
   const preset = AI_PROVIDER_PRESETS[provider];
 
   // For preset providers, enforce preset baseUrl so callers cannot redirect preset keys to arbitrary hosts.
@@ -997,11 +997,12 @@ export function buildReportPolishSystemPrompt({ mode = "weekly", style = "execut
   const safeScopeLabel = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
   const isAggregate = scope === "department" || scope === "project" || (!scope && /部门|团队|项目/.test(safeScopeLabel));
 
-  const styleDesc = {
+  const styleMap = {
     executive: "向管理层/老板汇报：结论先行、突出核心交付成果与量化结果、风险与需要协调的事项清晰置顶，语言精炼专业。",
     team: "团队内部同步：结构清晰、分模块列出已完成/推进中/下阶段计划与配合节点，方便跨部门对齐。",
     dingtalk: "钉钉/微信群快报：言简意赅、每条控制在 1~2 行内，手机端一眼扫完重点，不啰嗦。"
-  }[style] || "结构清晰、语言精炼专业。";
+  };
+  const styleDesc = Object.hasOwn(styleMap, style) ? styleMap[style] : "结构清晰、语言精炼专业。";
 
   const formatRule = format === "formal"
     ? "排版要求：使用正式中文汇报结构（一、核心成果 / 二、推进中事项 / 三、下阶段计划 / 四、风险与需协调，子项用 1. 2. 编号），严禁出现 ###、##、** 等任何 Markdown 源码符号！"
@@ -1066,10 +1067,12 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
 
 // ---- 5. AI Today Planning Copilot ----
 
-export function localPlanToday({ todayKey, tasks = [], pastUnfinished = [] }) {
+export function localPlanToday({ todayKey, tasks = [], pastUnfinished = [] } = {}) {
   const safeToday = resolveSafeTodayKey(todayKey);
+  const safeTasks = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t === "object") : [];
+  const safePast = Array.isArray(pastUnfinished) ? pastUnfinished.filter((p) => p && typeof p === "object") : [];
   const pastByTaskId = new Map();
-  for (const entry of pastUnfinished || []) {
+  for (const entry of safePast) {
     const tid = String(entry?.taskId || "");
     if (!tid || pastByTaskId.has(tid)) continue;
     pastByTaskId.set(tid, {
@@ -1078,7 +1081,7 @@ export function localPlanToday({ todayKey, tasks = [], pastUnfinished = [] }) {
     });
   }
 
-  const activeTasks = (tasks || []).filter((t) => t && t.status !== "已完成" && String(t.id || "").trim());
+  const activeTasks = safeTasks.filter((t) => t.status !== "已完成" && String(t.id || "").trim());
   let overdueCount = 0;
   let blockedCount = 0;
   let dueSoonCount = 0;
@@ -1173,10 +1176,12 @@ export function localPlanToday({ todayKey, tasks = [], pastUnfinished = [] }) {
   };
 }
 
-export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished = [] }) {
+export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished = [] } = {}) {
   const safeToday = resolveSafeTodayKey(todayKey);
-  const activeBrief = (tasks || [])
-    .filter((t) => t?.status !== "已完成")
+  const safeTasks = Array.isArray(tasks) ? tasks.filter((t) => t && typeof t === "object") : [];
+  const safePast = Array.isArray(pastUnfinished) ? pastUnfinished.filter((p) => p && typeof p === "object") : [];
+  const activeBrief = safeTasks
+    .filter((t) => t.status !== "已完成" && String(t.id || "").trim())
     .slice(0, 30)
     .map((t) => ({
       id: String(t.id || "").slice(0, 80),
@@ -1190,16 +1195,16 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
       todayCount: Array.isArray(t.dailyActions?.[safeToday]) ? t.dailyActions[safeToday].length : 0
     }));
 
-  if (!activeBrief.length && !pastUnfinished.length) {
+  if (!activeBrief.length && !safePast.length) {
     throw Object.assign(new Error("当前没有待推进的活跃任务，请先创建任务后再安排今日重点"), { code: "INVALID_INPUT" });
   }
 
   const cfg = await loadAiRuntimeConfig();
   if (!cfg.configured || !cfg.enabled) {
-    return localPlanToday({ todayKey: safeToday, tasks, pastUnfinished });
+    return localPlanToday({ todayKey: safeToday, tasks: safeTasks, pastUnfinished: safePast });
   }
 
-  const pastBrief = (pastUnfinished || []).slice(0, 15).map((p) => ({
+  const pastBrief = safePast.slice(0, 15).map((p) => ({
     taskId: String(p.taskId || "").slice(0, 80),
     taskName: String(p.taskName || "").slice(0, 100),
     fromDay: String(p.day || "").slice(0, 20),

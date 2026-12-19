@@ -452,14 +452,17 @@ export function SettingsDingTalkPanel({ onAskConfirm, onToast }) {
                   placeholder="输入新 SECxxxx 覆盖"
                 />
                 {editingWh?.hasSecret ? (
-                  <label style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}>
+                  <div
+                    style={{ display: "inline-flex", alignItems: "center", gap: 6, marginTop: 6, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}
+                    onClick={() => setEditForm((f) => ({ ...f, clearSecret: !f.clearSecret, secret: !f.clearSecret ? "" : f.secret }))}
+                  >
                     <Checkbox
                       checked={editForm.clearSecret}
-                      onChange={(val) => setEditForm((f) => ({ ...f, clearSecret: val, secret: val ? "" : f.secret }))}
+                      readOnly
                       ariaLabel="清除加签密钥"
                     />
                     <span>清除已存加签密钥</span>
-                  </label>
+                  </div>
                 ) : null}
               </div>
               <div className="field">

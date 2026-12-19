@@ -170,7 +170,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
                 onClick={(event) => event.stopPropagation()}
                 onBlur={(event) => {
                   if (event.currentTarget.contains(event.relatedTarget)) return;
-                  if (document.querySelector(".mention-dropdown")) return;
+                  if (document.querySelector(".mention-popover")) return;
                   if (inlineText.trim()) submitInline(day);
                   else onCancelInlineAdd();
                 }}

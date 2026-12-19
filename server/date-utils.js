@@ -1,7 +1,8 @@
 const ISO_DAY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 
 export function isValidIsoDay(value) {
-  const m = ISO_DAY_RE.exec(String(value || "").trim());
+  if (typeof value !== "string") return false;
+  const m = ISO_DAY_RE.exec(value);
   if (!m) return false;
   const year = Number(m[1]);
   const month = Number(m[2]);
