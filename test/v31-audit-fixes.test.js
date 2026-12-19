@@ -374,16 +374,24 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
   });
 
   test("AI Agent tool definitions enforce RBAC, stream accumulator merges chunked tool calls, and proposal engine mutates state cleanly", () => {
-    // 1. Model presets updated to current Qwen lineup
-    assert.equal(AI_PROVIDER_PRESETS.dashscope.defaultModel, "qwen3.7-plus");
-    assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen4-max"), true);
-    assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.8-flash"), true);
+    // 1. Model presets updated to empirically verified Qwen lineup
+    assert.equal(AI_PROVIDER_PRESETS.dashscope.defaultModel, "qwen4-max");
+    assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.8-max"), true);
+    assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.7-plus"), true);
 
-    // 2. RBAC tool exposure
-    const memberTools = buildAgentToolDefinitions({ canAccessTeam: false }).map((t) => t.function.name);
-    const managerTools = buildAgentToolDefinitions({ canAccessTeam: true }).map((t) => t.function.name);
+    // 2. RBAC tool exposure (including report scope isolation)
+    const memberToolDefs = buildAgentToolDefinitions({ canAccessTeam: false });
+    const managerToolDefs = buildAgentToolDefinitions({ canAccessTeam: true });
+    const memberTools = memberToolDefs.map((t) => t.function.name);
+    const managerTools = managerToolDefs.map((t) => t.function.name);
     assert.equal(memberTools.includes("get_team_overview"), false);
     assert.equal(managerTools.includes("get_team_overview"), true);
+    const memberReportSchema = memberToolDefs.find((t) => t.function.name === "draft_work_report")?.function?.parameters?.properties;
+    const managerReportSchema = managerToolDefs.find((t) => t.function.name === "draft_work_report")?.function?.parameters?.properties;
+    assert.deepEqual(memberReportSchema?.scope?.enum, ["personal", "project"]);
+    assert.equal(memberReportSchema?.departmentId, undefined);
+    assert.deepEqual(managerReportSchema?.scope?.enum, ["personal", "department", "project"]);
+    assert.equal(Boolean(managerReportSchema?.departmentId), true);
     assert.equal(memberTools.includes("propose_create_items"), true);
     assert.equal(memberTools.includes("propose_update_workspace"), true);
     assert.equal(memberTools.includes("propose_push_dingtalk"), true);

@@ -93,6 +93,17 @@ function resolveDayOrDefault(raw, fallback) {
   return isValidIsoDay(clean) ? clean : fallback;
 }
 
+function pushOrReuseProposal(proposals, proposal, onProposal) {
+  const fp = JSON.stringify({ type: proposal.type, payload: proposal.payload });
+  const existing = proposals.find((p) => JSON.stringify({ type: p.type, payload: p.payload }) === fp);
+  if (existing) {
+    return { proposal: existing, reused: true };
+  }
+  proposals.push(proposal);
+  onProposal?.(proposal);
+  return { proposal, reused: false };
+}
+
 export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
   const tools = [
     {
@@ -115,7 +126,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       type: "function",
       function: {
         name: "search_tasks",
-        description: "按关键词、状态、优先级、分类、项目或是否逾期/阻塞检索用户本人的正式任务。",
+        description: "检索用户本人的正式任务。不传筛选参数 {} 可一次获取全部活跃任务（含优先级、截止日、阻塞原因与今日排期数）；涉及多个任务或综合规划时优先一次调用，不要重复多次拆分检索。",
         parameters: {
           type: "object",
           properties: {
@@ -161,16 +172,22 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       type: "function",
       function: {
         name: "draft_work_report",
-        description: "从真实系统记录汇总生成日报、周报或月报原始素材与统计数据（支持个人，或有权限时的部门/项目汇总）。",
+        description: canAccessTeam
+          ? "从真实系统记录汇总生成日报、周报或月报原始素材与统计数据（支持个人、部门或项目汇总）。"
+          : "从真实系统记录汇总生成个人或已加入项目的日报、周报、月报原始素材与统计数据。",
         parameters: {
           type: "object",
           properties: {
-            scope: { type: "string", enum: ["personal", "department", "project"], description: "汇总范围，默认 personal" },
+            scope: {
+              type: "string",
+              enum: canAccessTeam ? ["personal", "department", "project"] : ["personal", "project"],
+              description: "汇总范围，默认 personal"
+            },
             mode: { type: "string", enum: ["daily", "weekly", "monthly"], description: "日报/周报/月报，默认 daily" },
             dayKey: { type: "string", description: "日报日期 YYYY-MM-DD，默认今天" },
             weekStart: { type: "string", description: "周报起始周一 YYYY-MM-DD" },
             weekEnd: { type: "string", description: "周报结束周日 YYYY-MM-DD" },
-            departmentId: { type: "number", description: "scope=department 时可选指定部门 ID" },
+            ...(canAccessTeam ? { departmentId: { type: "number", description: "scope=department 时按系统提供的部门列表填入准确部门 ID" } } : {}),
             projectId: { type: "number", description: "scope=project 时必填项目 ID" }
           }
         }
@@ -213,7 +230,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
                   day: { type: "string", description: "mode=inbox 时归属日期 YYYY-MM-DD，默认今天" },
                   dailyPlans: {
                     type: "array",
-                    description: "mode=tasks 时的每日排期列表",
+                    description: "mode=tasks 时的每日排期列表（按实际推进节点安排 1~3 条即可，不要连续多天重复同一标题）",
                     items: {
                       type: "object",
                       properties: {
@@ -237,7 +254,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       type: "function",
       function: {
         name: "propose_update_workspace",
-        description: "当用户要求修改已有任务/排期（如勾选完成、顺延改期、排入今日聚焦、改优先级/截止日、标记阻塞、完结归档、勾选临时待办）时调用。调用前必须先用查询工具拿到真实 taskId 或 inboxId。本工具仅生成确认卡片，等待用户点击确认后执行。",
+        description: "当用户要求修改已有任务/排期（如勾选完成、顺延改期、排入今日聚焦、改优先级/截止日、标记或解除阻塞、完结归档、勾选临时待办）时直接调用。调用前先获取真实 taskId 或 inboxId；archive_task 会自动设为已完成并归档，无需重复搭配 update_task。本工具本身仅生成确认卡片，绝不静默写库。",
         parameters: {
           type: "object",
           properties: {
@@ -314,7 +331,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
   return tools;
 }
 
-export function buildAgentSystemPrompt({ actor, todayKey, weekdayName, hhmm, weekStart, weekEnd, currentView, isImpersonating, workspaceUserName, categories, activeProjects, canAccessTeam }) {
+export function buildAgentSystemPrompt({ actor, todayKey, weekdayName, hhmm, weekStart, weekEnd, currentView, isImpersonating, workspaceUserName, categories, activeProjects, visibleDepartments = [], canAccessTeam }) {
   const roleDesc = isSuperAdmin(actor)
     ? "公司管理层/管理员（可查看团队与全部项目）"
     : canAccessTeam
@@ -332,19 +349,23 @@ export function buildAgentSystemPrompt({ actor, todayKey, weekdayName, hhmm, wee
     settings: "设置中心"
   };
 
+  const deptLine = canAccessTeam
+    ? `可查看部门列表：${JSON.stringify((visibleDepartments || []).slice(0, 30).map((d) => ({ id: d.id, name: d.name })))}。\n`
+    : "权限边界：仅可查看本人工作台及已加入的项目空间，无权查看部门/团队成员负荷或其他同事个人工作台；如用户询问团队/部门负荷或他人进度，直接礼貌说明需部门负责人或管理员权限，绝不索要部门 ID。\n";
+
   return `你是「江苏文创 · 部门协作工作台」的专属工作智能体，直接对接用户的真实工作台数据。
 当前北京时间：${todayKey}（周${weekdayName}）${hhmm}；本周区间：${weekStart} ~ ${weekEnd}。
 当前用户：${actor.displayName || actor.username}（${actor.jobTitle || roleDesc}）。
 用户当前停留在：「${viewLabels[currentView] || "今日聚焦"}」页面${isImpersonating && workspaceUserName ? `（正在只读预览 ${workspaceUserName} 的工作台；写操作仅针对本人工作台）` : ""}。
 本人可用任务分类：${JSON.stringify((categories || []).slice(0, 15))}。
 当前活跃项目组：${JSON.stringify((activeProjects || []).slice(0, 20).map((p) => ({ id: p.id, name: p.name })))}。
-
+${deptLine}
 核心工作原则：
-1. 先查后答，严守事实：凡是问到任务、排期、待办、@提醒、项目、团队或总结汇报，必须先调用对应查询工具获取真实数据，绝不凭空编造不存在的任务、数字或人名。
-2. 高效调用：不要重复调用相同参数的查询工具；一次回答尽量在 1~3 次工具调用内完成。
-3. 写操作必经确认卡片：当用户要求建任务、记临时待办、勾选完成、顺延改期、规划今日排期、标记阻塞、归档或推钉钉群时，必须调用 \`propose_create_items\` / \`propose_update_workspace\` / \`propose_push_dingtalk\` 生成确认卡片，绝不能嘴上说“已经帮你改好了”而不调工具！生成卡片后简明告知用户核对并点击「确认执行」。
-4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，先调 \`get_my_schedule\` 和 \`search_tasks\` 了解已有排期、逾期、阻塞和近 14 天顺延项，挑出最值得聚焦的 3~5 件事，然后调用 \`propose_update_workspace\`（使用 \`add_daily_plan\` 操作）生成可直接勾选排入今天的确认卡片。
-5. 表达克制清晰：使用简洁自然的中文回复，重点清晰、少废话；输出给钉钉或汇报的内容禁止夹带 ###、** 等原始 Markdown 源码符号。`;
+1. 先查后答，严守事实：凡涉及任务、排期、临时待办、@提醒、项目、团队或汇报，必须先调工具读取真实数据；严格区分已完成（done:true）与未完成（done:false），改写或精简汇报时严禁把“推进中/待完成”事项写成“已完成/已处理”，绝不编造不存在的任务、数字或状态。
+2. 高效静默调用：需要调用工具时直接发出 tool_calls，不要在调工具前输出“我来帮你查 / 找到了，现在为你生成卡片”等过渡废话，等全部工具返回后再一次性给出最终清晰答复。查询多个任务优先一次调用 \`search_tasks({})\`，不要拆分多次重复调用；查团队成员进度优先只调 \`get_team_overview\`。
+3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、勾选完成、改字段、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
+4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，调 \`get_my_schedule\` 和 \`search_tasks({})\` 了解已有排期、逾期、阻塞和顺延项，选出最值得聚焦的 3~5 件事，并调用 \`propose_update_workspace\`（\`add_daily_plan\`）生成确认卡片。
+5. 排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现；提到用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。`;
 }
 
 // ---- Pure State Mutation Engine for Confirmed Proposals (also unit-tested) ----
@@ -983,11 +1004,10 @@ async function executeAgentTool(name, args, ctx) {
       status: "pending",
       payload: { mode, items: normalizedItems }
     };
-    proposals.push(proposal);
-    ctx.onProposal?.(proposal);
+    const { proposal: savedProp, reused } = pushOrReuseProposal(proposals, proposal, ctx.onProposal);
     return {
-      summary: `已生成确认卡片（${proposal.title}）`,
-      data: { status: "awaiting_user_confirmation", proposalId: proposal.id, itemCount: normalizedItems.length }
+      summary: reused ? `已复用确认卡片（${savedProp.title}）` : `已生成确认卡片（${savedProp.title}）`,
+      data: { status: "awaiting_user_confirmation", proposalId: savedProp.id, itemCount: normalizedItems.length, ...(reused ? { alreadyProposed: true } : {}) }
     };
   }
 
@@ -1124,14 +1144,14 @@ async function executeAgentTool(name, args, ctx) {
       status: "pending",
       payload: { operations: validatedOps }
     };
-    proposals.push(proposal);
-    ctx.onProposal?.(proposal);
+    const { proposal: savedProp, reused } = pushOrReuseProposal(proposals, proposal, ctx.onProposal);
     return {
-      summary: `已生成变更确认卡片（${validatedOps.length} 项）`,
+      summary: reused ? `已复用变更确认卡片（${validatedOps.length} 项）` : `已生成变更确认卡片（${validatedOps.length} 项）`,
       data: {
         status: "awaiting_user_confirmation",
-        proposalId: proposal.id,
+        proposalId: savedProp.id,
         operationCount: validatedOps.length,
+        ...(reused ? { alreadyProposed: true } : {}),
         ...(invalidErrors.length ? { skippedWarnings: invalidErrors } : {})
       }
     };
@@ -1167,11 +1187,10 @@ async function executeAgentTool(name, args, ctx) {
         text
       }
     };
-    proposals.push(proposal);
-    ctx.onProposal?.(proposal);
+    const { proposal: savedProp, reused } = pushOrReuseProposal(proposals, proposal, ctx.onProposal);
     return {
-      summary: `已生成钉钉推送确认卡片（${target.name}）`,
-      data: { status: "awaiting_user_confirmation", proposalId: proposal.id, webhookName: target.name }
+      summary: reused ? `已复用钉钉推送确认卡片（${target.name}）` : `已生成钉钉推送确认卡片（${target.name}）`,
+      data: { status: "awaiting_user_confirmation", proposalId: savedProp.id, webhookName: target.name, ...(reused ? { alreadyProposed: true } : {}) }
     };
   }
 
@@ -1238,7 +1257,9 @@ export function createStreamRoundAccumulator() {
 }
 
 async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, signal, onTextDelta }) {
-  async function doFetch(withStreamOptions) {
+  const isDashScope = /dashscope\.aliyuncs\.com/i.test(String(baseUrl || ""));
+
+  async function doFetch({ withStreamOptions, withDisableThinking }) {
     const body = {
       model,
       temperature: 0.25,
@@ -1246,7 +1267,8 @@ async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, sign
       stream: true,
       messages,
       ...(tools?.length ? { tools, tool_choice: "auto" } : {}),
-      ...(withStreamOptions ? { stream_options: { include_usage: true } } : {})
+      ...(withStreamOptions ? { stream_options: { include_usage: true } } : {}),
+      ...(withDisableThinking ? { enable_thinking: false } : {})
     };
     return fetch(`${baseUrl}/chat/completions`, {
       method: "POST",
@@ -1260,12 +1282,12 @@ async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, sign
     });
   }
 
-  let response = await doFetch(true);
+  let response = await doFetch({ withStreamOptions: true, withDisableThinking: isDashScope });
   if (response.status === 400) {
-    // Some OpenAI-compatible gateways reject stream_options; retry cleanly without it
+    // Some OpenAI-compatible gateways reject stream_options or enable_thinking; retry cleanly without optional fields
     const errText = await response.text().catch(() => "");
-    if (/stream_options|unknown|unsupported/i.test(errText)) {
-      response = await doFetch(false);
+    if (/stream_options|enable_thinking|unknown|unsupported|invalid/i.test(errText)) {
+      response = await doFetch({ withStreamOptions: false, withDisableThinking: false });
     } else {
       throw Object.assign(new Error(`AI 接口请求参数异常（HTTP 400）`), { code: "AI_UPSTREAM_ERROR" });
     }
@@ -1459,12 +1481,22 @@ export async function runAgentChatStream({
   const weekdayName = ["日", "一", "二", "三", "四", "五", "六"][clock.dow % 7] || "";
   const canAccessTeam = canAccessTeamOverview(actor);
 
-  const [stateRec, visibleProjects, allUsers] = await Promise.all([
+  const [stateRec, visibleProjects, allUsers, allDepartments] = await Promise.all([
     getStateRecord(actor.id, actor),
     listVisibleProjects(actor),
-    listUsers()
+    listUsers(),
+    canAccessTeam ? listDepartments() : Promise.resolve([])
   ]);
   const mentionUsers = allUsers.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+  let visibleDepartments = [];
+  if (canAccessTeam) {
+    if (isSuperAdmin(actor)) {
+      visibleDepartments = allDepartments;
+    } else if (actor.departmentId) {
+      const subtree = await getDepartmentSubtreeIds(actor.departmentId);
+      visibleDepartments = allDepartments.filter((d) => subtree.has(Number(d.id)));
+    }
+  }
 
   const systemPrompt = buildAgentSystemPrompt({
     actor,
@@ -1478,6 +1510,7 @@ export async function runAgentChatStream({
     workspaceUserName: String(context?.workspaceUserName || "").slice(0, 40),
     categories: stateRec.state?.categories || [],
     activeProjects: visibleProjects.filter((p) => p.status === "active"),
+    visibleDepartments,
     canAccessTeam
   });
 
@@ -1486,7 +1519,8 @@ export async function runAgentChatStream({
     { role: "system", content: systemPrompt },
     ...historyMessages.map((m) => {
       if (m.role === "assistant" && Array.isArray(m.proposals) && m.proposals.length) {
-        const propNotes = m.proposals.map((p) => `[卡片:${p.title} 状态:${p.status}]`).join(" ");
+        const statusZh = (st) => (st === "applied" ? "已确认执行" : st === "rejected" ? "用户已取消" : "待确认");
+        const propNotes = m.proposals.map((p) => `（先前卡片「${p.title}」：${statusZh(p.status)}）`).join(" ");
         return { role: "assistant", content: `${m.content || ""}\n${propNotes}`.trim() };
       }
       return { role: m.role === "assistant" ? "assistant" : "user", content: m.content || "" };
@@ -1609,6 +1643,9 @@ export async function runAgentChatStream({
 
     if (!finalAssistantText.trim() && proposals.length) {
       finalAssistantText = "已为你整理好操作方案，请核对下方卡片并点击「确认执行」。";
+      emit("delta", { text: finalAssistantText });
+    } else if (!finalAssistantText.trim()) {
+      finalAssistantText = "已完成查询，但未能整理出完整答复，请换一种更具体的说法再试一次。";
       emit("delta", { text: finalAssistantText });
     }
 

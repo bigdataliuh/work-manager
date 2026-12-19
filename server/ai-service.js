@@ -9,13 +9,14 @@ export const AI_PROVIDER_PRESETS = {
   dashscope: {
     label: "阿里云百炼（通义千问）",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    defaultModel: "qwen3.7-plus",
-    models: ["qwen3.7-plus", "qwen4-max", "qwen3.8-flash", "qwen3.8-max", "qwen3.5-plus", "qwen-plus", "qwen-max", "deepseek-v3"],
+    defaultModel: "qwen4-max",
+    models: ["qwen4-max", "qwen3.8-max", "qwen3.7-plus", "qwen4-35b-a3b", "qwen3.8-flash", "qwen3.5-plus", "qwen-plus", "qwen-max", "deepseek-v4-pro"],
     modelHints: {
-      "qwen3.7-plus": "推荐 · 智能体均衡主力",
-      "qwen4-max": "旗舰 · 复杂分析推理",
-      "qwen3.8-flash": "极速 · 低延迟轻量",
-      "qwen3.5-plus": "高性价比均衡版"
+      "qwen4-max": "首推 · 智能体实测 100% 稳定旗舰",
+      "qwen3.8-max": "旗舰 · 响应更快的多轮主力",
+      "qwen3.7-plus": "均衡 · 经典主力版",
+      "qwen4-35b-a3b": "极速轻量 · 适合简单单轮",
+      "qwen3.8-flash": "低成本极速 · 适合简单单轮"
     }
   },
   deepseek: {
@@ -39,7 +40,7 @@ export const AI_PROVIDER_PRESETS = {
   custom: {
     label: "自定义 OpenAI 兼容接口",
     baseUrl: "",
-    defaultModel: "qwen3.7-plus",
+    defaultModel: "qwen4-max",
     models: []
   }
 };
@@ -334,7 +335,7 @@ export async function listProviderModels() {
   const ids = [...new Set(
     rawList
       .map((item) => String(item?.id || item?.name || "").trim())
-      .filter((id) => id && !/embedding|rerank|tts|asr|audio|wanx|wan\d|image|video|vl-ocr|stable-diffusion|flux/i.test(id))
+      .filter((id) => id && !/embedding|rerank|tts|asr|audio|speech|livetranslate|realtime|s2s|character|ocr|gui|caption|deep-research|deep-search|wanx|wan\d|image|video|vl-ocr|stable-diffusion|flux/i.test(id))
   )].sort((a, b) => a.localeCompare(b));
   return { models: ids.slice(0, 80) };
 }
@@ -472,31 +473,42 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
   activeAiCallsByUser.set(userId, inFlight + 1);
   const started = Date.now();
   try {
-    const body = {
-      model: cfg.model,
-      temperature,
-      max_tokens: maxTokens,
-      messages: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: userPrompt }
-      ]
+    const isDashScope = /dashscope\.aliyuncs\.com/i.test(safeBaseUrl);
+    const buildBody = (withDisableThinking) => {
+      const payload = {
+        model: cfg.model,
+        temperature,
+        max_tokens: maxTokens,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: userPrompt }
+        ]
+      };
+      if (expectJson) payload.response_format = { type: "json_object" };
+      if (withDisableThinking) payload.enable_thinking = false;
+      return payload;
     };
-    if (expectJson) {
-      body.response_format = { type: "json_object" };
-    }
+
+    const doRequest = (withDisableThinking) => fetch(`${safeBaseUrl}/chat/completions`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${cfg.apiKey}`
+      },
+      body: JSON.stringify(buildBody(withDisableThinking)),
+      redirect: "error",
+      signal: AbortSignal.timeout(AI_TIMEOUT_MS)
+    });
 
     let response;
     try {
-      response = await fetch(`${safeBaseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.apiKey}`
-        },
-        body: JSON.stringify(body),
-        redirect: "error",
-        signal: AbortSignal.timeout(AI_TIMEOUT_MS)
-      });
+      response = await doRequest(isDashScope);
+      if (response.status === 400 && isDashScope) {
+        const probeData = await response.clone().text().catch(() => "");
+        if (/enable_thinking|unknown|unsupported/i.test(probeData)) {
+          response = await doRequest(false);
+        }
+      }
     } catch (error) {
       console.warn(`[ai] upstream network error feature=${feature}:`, error?.message || error);
       await recordAiUsage({ userId, feature, model: cfg.model, durationMs: Date.now() - started, status: "network_error" });

@@ -88,6 +88,20 @@ function renderInlineSegments(text, taskLookup, onOpenTask, keyPrefix) {
   });
 }
 
+function parseTableCells(line) {
+  return String(line || "")
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+}
+
+function isTableSeparatorLine(line) {
+  const cells = parseTableCells(line);
+  return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
+}
+
 function RichAgentText({ text, taskLookup, onOpenTask }) {
   const blocks = useMemo(() => {
     const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
@@ -101,23 +115,42 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
       }
     }
 
-    lines.forEach((rawLine, idx) => {
-      const line = rawLine.trimEnd();
+    for (let idx = 0; idx < lines.length; idx += 1) {
+      const line = lines[idx].trimEnd();
       const trimmed = line.trim();
       if (!trimmed) {
         flushList();
-        return;
+        continue;
       }
       if (/^-{3,}$/.test(trimmed)) {
         flushList();
         out.push({ type: "hr", key: `hr-${idx}` });
-        return;
+        continue;
+      }
+      if (trimmed.startsWith("|") && idx + 1 < lines.length && isTableSeparatorLine(lines[idx + 1])) {
+        flushList();
+        const headers = parseTableCells(trimmed);
+        const rows = [];
+        idx += 2;
+        while (idx < lines.length && lines[idx].trim().startsWith("|")) {
+          rows.push(parseTableCells(lines[idx]));
+          idx += 1;
+        }
+        idx -= 1;
+        out.push({ type: "table", headers, rows, key: `tbl-${idx}` });
+        continue;
+      }
+      const quoteMatch = trimmed.match(/^>\s?(.*)$/);
+      if (quoteMatch) {
+        flushList();
+        out.push({ type: "quote", text: quoteMatch[1], key: `q-${idx}` });
+        continue;
       }
       const headMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
       if (headMatch) {
         flushList();
         out.push({ type: "heading", text: headMatch[1], key: `h-${idx}` });
-        return;
+        continue;
       }
       const ulMatch = trimmed.match(/^[-*•]\s+(.+)$/);
       if (ulMatch) {
@@ -126,7 +159,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
           listBuf = { type: "ul", items: [], key: `ul-${idx}` };
         }
         listBuf.items.push(ulMatch[1]);
-        return;
+        continue;
       }
       const olMatch = trimmed.match(/^(\d+)[.、]\s+(.+)$/);
       if (olMatch) {
@@ -135,11 +168,11 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
           listBuf = { type: "ol", items: [], key: `ol-${idx}` };
         }
         listBuf.items.push({ num: olMatch[1], text: olMatch[2] });
-        return;
+        continue;
       }
       flushList();
       out.push({ type: "p", text: trimmed, key: `p-${idx}` });
-    });
+    }
 
     flushList();
     return out;
@@ -151,6 +184,39 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
     <div className="agent-rich-text">
       {blocks.map((b) => {
         if (b.type === "hr") return <hr key={b.key} className="agent-hr" />;
+        if (b.type === "quote") {
+          return (
+            <blockquote key={b.key} className="agent-quote">
+              {renderInlineSegments(b.text, taskLookup, onOpenTask, b.key)}
+            </blockquote>
+          );
+        }
+        if (b.type === "table") {
+          return (
+            <div key={b.key} className="agent-table-wrap">
+              <table className="agent-table">
+                <thead>
+                  <tr>
+                    {b.headers.map((h, i) => (
+                      <th key={`${b.key}-h-${i}`}>{renderInlineSegments(h, taskLookup, onOpenTask, `${b.key}-h-${i}`)}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody>
+                  {b.rows.map((row, rIdx) => (
+                    <tr key={`${b.key}-r-${rIdx}`}>
+                      {b.headers.map((_, cIdx) => (
+                        <td key={`${b.key}-c-${rIdx}-${cIdx}`}>
+                          {renderInlineSegments(row[cIdx] || "", taskLookup, onOpenTask, `${b.key}-c-${rIdx}-${cIdx}`)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          );
+        }
         if (b.type === "heading") {
           return (
             <div key={b.key} className="agent-heading">
