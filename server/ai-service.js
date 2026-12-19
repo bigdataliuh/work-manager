@@ -2,7 +2,7 @@ import dns from "node:dns/promises";
 import net from "node:net";
 
 import { decryptSecret, encryptSecret, maskSecret } from "./crypto-utils.js";
-import { beijingTodayKey, isValidIsoDay, shiftIsoDay } from "./date-utils.js";
+import { beijingTodayKey, diffIsoDays, isValidIsoDay, shiftIsoDay } from "./date-utils.js";
 import { getDbPool } from "./db.js";
 
 export const AI_PROVIDER_PRESETS = {
@@ -616,14 +616,7 @@ export function normalizeMentionTextToChinese(text, mentionUsers = []) {
   return out;
 }
 
-export function localParseNaturalInput({ text, todayKey, categories = ["日常任务"], projects = [], mentionUsers = [] }) {
-  const raw = String(text || "").trim();
-  const safeCategories = sanitizeCategories(categories);
-  const baseDay = resolveSafeTodayKey(todayKey);
-  const [by, bm, bd] = baseDay.split("-").map(Number);
-  const utcDow = new Date(Date.UTC(by, bm - 1, bd)).getUTCDay();
-  const baseDow = utcDow === 0 ? 7 : utcDow; // 1..7
-
+function parseSingleNaturalLine(raw, { baseDay, by, bm, baseDow, safeCategories, projects, mentionUsers, displayCounts }) {
   let deadlineDate = "";
   let planDay = baseDay;
 
@@ -688,11 +681,6 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
     }
   }
 
-  const displayCounts = new Map();
-  for (const u of mentionUsers || []) {
-    const d = String(u?.displayName || "").trim().toLowerCase();
-    if (d) displayCounts.set(d, (displayCounts.get(d) || 0) + 1);
-  }
   const mentioned = extractMentionMatches(raw, mentionUsers).map((u) => {
     const dname = String(u.displayName || "").trim();
     const uname = String(u.username || "").trim();
@@ -710,25 +698,55 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
     .slice(0, 80) || raw.slice(0, 80);
 
   return {
+    name: cleanedTitle,
+    category,
+    projectId,
+    priority,
+    status: "进行中",
+    deadlineMode: deadlineDate ? "date" : "none",
+    deadlineDate,
+    deadlineText: "",
+    responsible: "我",
+    participants: mentioned.join(" "),
+    description: raw.length > 60 ? raw : "",
+    checklist: [],
+    dailyPlans: [{ day: planDay, title: cleanedTitle, content: "" }]
+  };
+}
+
+export function localParseNaturalInput({ text, todayKey, categories = ["日常任务"], projects = [], mentionUsers = [] }) {
+  const raw = String(text || "").trim();
+  const safeCategories = sanitizeCategories(categories);
+  const baseDay = resolveSafeTodayKey(todayKey);
+  const [by, bm, bd] = baseDay.split("-").map(Number);
+  const utcDow = new Date(Date.UTC(by, bm - 1, bd)).getUTCDay();
+  const baseDow = utcDow === 0 ? 7 : utcDow; // 1..7
+
+  const displayCounts = new Map();
+  for (const u of mentionUsers || []) {
+    const d = String(u?.displayName || "").trim().toLowerCase();
+    if (d) displayCounts.set(d, (displayCounts.get(d) || 0) + 1);
+  }
+
+  const ctx = { baseDay, by, bm, baseDow, safeCategories, projects, mentionUsers, displayCounts };
+  const multiLines = raw
+    .split(/\r?\n+/)
+    .map((line) => line.replace(/^\s*(?:[-*•·☐☑✓]|\[\s?[xX]?\s?\]|\d+[.、)）])\s*/, "").trim())
+    .filter(Boolean);
+
+  if (multiLines.length >= 2) {
+    const tasks = multiLines.slice(0, 10).map((line) => parseSingleNaturalLine(line, ctx));
+    return {
+      engine: "rules",
+      summary: `已按规则拆分出 ${tasks.length} 项任务（配置大模型后可解锁更深度的语义拆解）`,
+      tasks
+    };
+  }
+
+  return {
     engine: "rules",
     summary: "已使用本地智能语义规则解析（配置大模型 API Key 后可解锁深度多任务拆解与语境理解）",
-    tasks: [
-      {
-        name: cleanedTitle,
-        category,
-        projectId,
-        priority,
-        status: "进行中",
-        deadlineMode: deadlineDate ? "date" : "none",
-        deadlineDate,
-        deadlineText: "",
-        responsible: "我",
-        participants: mentioned.join(" "),
-        description: raw.length > 60 ? raw : "",
-        checklist: [],
-        dailyPlans: [{ day: planDay, title: cleanedTitle, content: "" }]
-      }
-    ]
+    tasks: [parseSingleNaturalLine(raw, ctx)]
   };
 }
 
@@ -975,12 +993,9 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
 
 // ---- 4. AI Smart Daily/Weekly Report Polish & Review ----
 
-export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scopeLabel = "个人" }) {
-  const cleanRaw = String(rawReport || "").trim();
-  if (!cleanRaw || cleanRaw.length > 16000) {
-    throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
-  }
+export function buildReportPolishSystemPrompt({ mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人" } = {}) {
   const safeScopeLabel = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
+  const isAggregate = scope === "department" || scope === "project" || (!scope && /部门|团队|项目/.test(safeScopeLabel));
 
   const styleDesc = {
     executive: "向管理层/老板汇报：结论先行、突出核心交付成果与量化结果、风险与需要协调的事项清晰置顶，语言精炼专业。",
@@ -994,10 +1009,20 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
       ? "排版要求：使用精简清单体（用【模块名】+ 1. 2. 一行一条），严禁出现 ###、##、** 等任何 Markdown 源码符号！"
       : "排版要求：使用适合直接发钉钉/微信群聊的纯中文清爽排版（使用【模块名】、1. 2. 编号与 · 子项），严禁出现 ###、##、** 等任何 Markdown 源码符号！";
 
+  const scopeGuidance = isAggregate
+    ? `汇总专项要求（当前为多人/跨团队汇总，务必执行）：
+1. 跨人合并去重：多位成员围绕同一项目或同一事项的零散进度，必须合并成一条主线进展（可在句尾括号简注主要参与人），绝不按人头机械罗列流水账。
+2. 核心交付与卡点置顶：优先提炼整体交付结果；把所有阻塞卡点、逾期风险以及需要管理层拍板/跨部门协调的事项单独集中写清（注明涉及事项、责任人与卡点）。
+3. 便于管理层 30 秒速览：控制冗余细节，同类常规事务高度概括。`
+    : `个人汇报专项要求：
+1. 零散待办成果化：将零碎的临时待办与日常推进按项目或业务主题归类合并，提炼为清晰的阶段成果与推进结果，避免机械照抄流水账。
+2. 严守事实边界：严格基于原文记录润色，绝不虚构未完成的指标、数据或结论。`;
+
   const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
-  const systemPrompt = `你是资深企业运营与汇报顾问。
+  return `你是资深企业运营与汇报顾问。
 请基于用户提供的原始${safeScopeLabel}${modeLabel}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并给出复盘洞察与下阶段优先建议。
 风格要求：${styleDesc}
+${scopeGuidance}
 ${formatRule}
 JSON 格式要求：
 1. 严格输出合法 JSON 对象，字符串内的换行使用单个标准 JSON 换行转义，绝对不要双重转义成 "\\\\n"。
@@ -1008,6 +1033,15 @@ JSON 格式要求：
   "risks": ["值得关注的风险或卡点（无则空数组）"],
   "nextSuggestions": ["下阶段推进优先级建议1", "建议2"]
 }`;
+}
+
+export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人" }) {
+  const cleanRaw = String(rawReport || "").trim();
+  if (!cleanRaw || cleanRaw.length > 16000) {
+    throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
+  }
+
+  const systemPrompt = buildReportPolishSystemPrompt({ mode, style, format, scope, scopeLabel });
 
   const result = await callChatCompletion({
     userId: user.id,
@@ -1032,6 +1066,113 @@ JSON 格式要求：
 
 // ---- 5. AI Today Planning Copilot ----
 
+export function localPlanToday({ todayKey, tasks = [], pastUnfinished = [] }) {
+  const safeToday = resolveSafeTodayKey(todayKey);
+  const pastByTaskId = new Map();
+  for (const entry of pastUnfinished || []) {
+    const tid = String(entry?.taskId || "");
+    if (!tid || pastByTaskId.has(tid)) continue;
+    pastByTaskId.set(tid, {
+      day: String(entry?.day || ""),
+      title: String(entry?.title || "").trim()
+    });
+  }
+
+  const activeTasks = (tasks || []).filter((t) => t && t.status !== "已完成" && String(t.id || "").trim());
+  let overdueCount = 0;
+  let blockedCount = 0;
+  let dueSoonCount = 0;
+
+  const scored = activeTasks.map((t) => {
+    const tid = String(t.id);
+    const name = String(t.name || "").trim().slice(0, 100);
+    const deadlineDate = t.deadlineMode === "date" && isValidIsoDay(t.deadlineDate) ? String(t.deadlineDate).trim() : "";
+    const delta = deadlineDate ? diffIsoDays(safeToday, deadlineDate) : null;
+    const isOverdue = delta !== null && delta < 0;
+    const isDueSoon = delta !== null && delta >= 0 && delta <= 3;
+    const isDueWeek = delta !== null && delta > 3 && delta <= 7;
+    const isBlocked = Boolean(t.blocked);
+    const pastEntry = pastByTaskId.get(tid) || null;
+    const todayItems = Array.isArray(t.dailyActions?.[safeToday])
+      ? t.dailyActions[safeToday].filter((item) => item && item.status !== "canceled")
+      : [];
+    const alreadyScheduledToday = todayItems.length > 0;
+
+    if (isOverdue) overdueCount += 1;
+    if (isBlocked) blockedCount += 1;
+    if (isDueSoon) dueSoonCount += 1;
+
+    let score = 0;
+    if (isOverdue) score += 100 + Math.min(30, Math.abs(delta) * 3);
+    if (isBlocked) score += 85;
+    if (isDueSoon) score += 75 - delta * 6;
+    if (pastEntry) score += 60;
+    if (isDueWeek) score += 45 - delta * 2;
+    if (t.priority === "高") score += 40;
+    else if (t.priority === "中") score += 15;
+    if (t.status === "进行中") score += 10;
+    if (alreadyScheduledToday) score -= 65;
+
+    let priorityTag = "稳步推进";
+    let reason = "推进中的活跃任务";
+    if (isOverdue) {
+      priorityTag = "逾期必做";
+      reason = `已逾期 ${Math.abs(delta)} 天，优先收口`;
+    } else if (isBlocked) {
+      priorityTag = "解除阻塞";
+      const blockerText = String(t.blockerReason || "").trim();
+      reason = blockerText ? `阻塞：${blockerText.slice(0, 14)}` : "当前阻塞，优先推进解卡";
+    } else if (isDueSoon) {
+      priorityTag = "高优核心";
+      reason = delta === 0 ? "今日截止，务必完成" : `剩 ${delta} 天截止`;
+    } else if (pastEntry) {
+      priorityTag = "顺延收尾";
+      reason = pastEntry.day ? `原定 ${pastEntry.day.slice(5)} 未完成` : "近期顺延未完成";
+    } else if (t.priority === "高") {
+      priorityTag = "高优核心";
+      reason = isDueWeek ? `高优先级，剩 ${delta} 天截止` : "高优先级核心事项";
+    } else if (isDueWeek) {
+      priorityTag = "稳步推进";
+      reason = `剩 ${delta} 天截止，提前推进`;
+    }
+
+    const planTitle = (pastEntry?.title || (isBlocked ? `协调解除阻塞：${name}` : name)).slice(0, 100);
+
+    return {
+      score,
+      alreadyScheduledToday,
+      rec: {
+        taskId: tid,
+        taskName: name,
+        planTitle,
+        reason,
+        priorityTag
+      }
+    };
+  });
+
+  scored.sort((a, b) => b.score - a.score);
+  const unscheduled = scored.filter((item) => !item.alreadyScheduledToday);
+  const pool = unscheduled.length ? unscheduled : scored;
+  const recommendations = pool.slice(0, 5).map((item) => item.rec);
+
+  const highlights = [];
+  if (overdueCount > 0) highlights.push(`${overdueCount} 项已逾期`);
+  if (blockedCount > 0) highlights.push(`${blockedCount} 项阻塞中`);
+  if (dueSoonCount > 0) highlights.push(`${dueSoonCount} 项 3 天内截止`);
+
+  const greetingAdvice = highlights.length
+    ? `当前有 ${highlights.join("、")}，建议先集中推进前 ${Math.min(3, recommendations.length)} 项，避免今日过载。`
+    : `已按优先级与截止时间为你筛选出今日最值得推进的 ${recommendations.length} 项重点。`;
+
+  return {
+    engine: "rules",
+    model: "local-rules",
+    greetingAdvice,
+    recommendations
+  };
+}
+
 export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished = [] }) {
   const safeToday = resolveSafeTodayKey(todayKey);
   const activeBrief = (tasks || [])
@@ -1050,7 +1191,12 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
     }));
 
   if (!activeBrief.length && !pastUnfinished.length) {
-    throw Object.assign(new Error("当前没有待推进的活跃任务，请先创建任务后再让 AI 规划今天"), { code: "INVALID_INPUT" });
+    throw Object.assign(new Error("当前没有待推进的活跃任务，请先创建任务后再安排今日重点"), { code: "INVALID_INPUT" });
+  }
+
+  const cfg = await loadAiRuntimeConfig();
+  if (!cfg.configured || !cfg.enabled) {
+    return localPlanToday({ todayKey: safeToday, tasks, pastUnfinished });
   }
 
   const pastBrief = (pastUnfinished || []).slice(0, 15).map((p) => ({
@@ -1062,7 +1208,7 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
 
   const systemPrompt = `你是专业高效的个人今日排期规划师。
 当前日期：${safeToday}。
-请结合用户所有活跃任务（含优先级、截止时间、阻塞情况）和近期未完成顺延事项，筛选并规划今天最应该聚焦的 3~5 项具体行动（优先处理已逾期/临期/高优/解除阻塞事项，避免一天排过载）。
+请结合用户所有活跃任务（含优先级、截止时间、阻塞情况）和近期未完成顺延事项，筛选并规划今天最应该聚焦的 3~5 项具体行动（优先处理已逾期/临期/高优/解除阻塞/未排入今天的事项，避免一天排过载）。
 严格输出 JSON：
 {
   "greetingAdvice": "1~2句今日节奏建议与负荷提醒",
@@ -1088,7 +1234,7 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
 
   const parsed = extractJsonFromText(result.content);
   if (!parsed || !Array.isArray(parsed.recommendations)) {
-    throw Object.assign(new Error("AI 今日规划格式异常，请重试"), { code: "AI_PARSE_ERROR" });
+    return localPlanToday({ todayKey: safeToday, tasks, pastUnfinished });
   }
 
   const validTaskIds = new Set(activeBrief.map((t) => String(t.id)));
@@ -1103,7 +1249,12 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
       priorityTag: String(r.priorityTag || "重点推进").trim().slice(0, 20)
     }));
 
+  if (!recommendations.length) {
+    return localPlanToday({ todayKey: safeToday, tasks, pastUnfinished });
+  }
+
   return {
+    engine: "ai",
     model: result.model,
     greetingAdvice: String(parsed.greetingAdvice || "建议先集中攻克前 3 项核心事项。").trim(),
     recommendations

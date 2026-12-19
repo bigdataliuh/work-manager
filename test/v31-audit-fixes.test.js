@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { localParseNaturalInput, validateSafeAiBaseUrl } from "../server/ai-service.js";
+import {
+  buildReportPolishSystemPrompt,
+  localParseNaturalInput,
+  localPlanToday,
+  validateSafeAiBaseUrl
+} from "../server/ai-service.js";
+import { detectSmartCaptureIntent, splitCaptureLines } from "../src/smartCapture.js";
 import { getHierarchyRank, readSessionCookie } from "../server/auth-repository.js";
 import {
   beijingDateKeyFromValue,
@@ -249,5 +255,75 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     const weekly = buildWorkReport(data, { mode: "weekly", weekStart: "2026-12-14", weekEnd: "2026-12-20", includeRisks: false });
     assert.equal(weekly.stats.doneCount, 1);
     assert.match(weekly.text, /寄出南京文旅项目合同原件/);
+  });
+
+  test("localParseNaturalInput splits multi-line pasted lists cleanly while preserving single-line behavior", () => {
+    const multi = localParseNaturalInput({
+      text: "1. 明天上午核对预算表，高优\n2. 12月25日前找@张三确认合同\n- 报销单找财务盖章",
+      todayKey: "2026-12-19",
+      categories: ["项目推进", "商务行政", "日常事务"],
+      mentionUsers: [{ id: 1, username: "zhangsan", displayName: "张三" }]
+    });
+    assert.equal(multi.engine, "rules");
+    assert.equal(multi.tasks.length, 3);
+    assert.equal(multi.tasks[0].priority, "高");
+    assert.equal(multi.tasks[0].deadlineDate, "2026-12-20");
+    assert.equal(multi.tasks[1].deadlineDate, "2026-12-25");
+    assert.equal(multi.tasks[1].participants, "@张三");
+    assert.equal(multi.tasks[2].category, "商务行政");
+  });
+
+  test("localPlanToday prioritizes overdue, blocked, due-soon, and unscheduled tasks accurately", () => {
+    const res = localPlanToday({
+      todayKey: "2026-12-19",
+      tasks: [
+        { id: "t-done", name: "已完结任务", status: "已完成", priority: "高", dailyActions: {} },
+        { id: "t-scheduled", name: "今日已排期高优", status: "进行中", priority: "高", deadlineMode: "date", deadlineDate: "2026-12-20", dailyActions: { "2026-12-19": [{ title: "已排", status: "pending" }] } },
+        { id: "t-overdue", name: "逾期方案交付", status: "进行中", priority: "中", deadlineMode: "date", deadlineDate: "2026-12-17", dailyActions: {} },
+        { id: "t-blocked", name: "合同法务审批", status: "进行中", priority: "中", blocked: true, blockerReason: "等法务确认条款", dailyActions: {} },
+        { id: "t-past", name: "展陈素材整理", status: "进行中", priority: "低", dailyActions: {} }
+      ],
+      pastUnfinished: [
+        { taskId: "t-past", taskName: "展陈素材整理", day: "2026-12-17", title: "补齐三楼高清扫描图" }
+      ]
+    });
+
+    assert.equal(res.engine, "rules");
+    assert.equal(res.recommendations.some((r) => r.taskId === "t-done"), false);
+    assert.equal(res.recommendations[0].taskId, "t-overdue");
+    assert.equal(res.recommendations[0].priorityTag, "逾期必做");
+    assert.equal(res.recommendations[1].taskId, "t-blocked");
+    assert.equal(res.recommendations[1].priorityTag, "解除阻塞");
+    const pastRec = res.recommendations.find((r) => r.taskId === "t-past");
+    assert.equal(pastRec?.planTitle, "补齐三楼高清扫描图");
+    assert.equal(pastRec?.priorityTag, "顺延收尾");
+    assert.equal(res.recommendations.some((r) => r.taskId === "t-scheduled"), false);
+    assert.match(res.greetingAdvice, /1 项已逾期/);
+    assert.match(res.greetingAdvice, /1 项阻塞中/);
+  });
+
+  test("buildReportPolishSystemPrompt adapts to personal vs aggregate department/project scope", () => {
+    const deptPrompt = buildReportPolishSystemPrompt({ scope: "department", scopeLabel: "部门/团队", mode: "weekly" });
+    assert.match(deptPrompt, /跨人合并去重/);
+    assert.match(deptPrompt, /阻塞卡点/);
+
+    const personalPrompt = buildReportPolishSystemPrompt({ scope: "personal", scopeLabel: "个人", mode: "daily" });
+    assert.match(personalPrompt, /零散待办成果化/);
+    assert.equal(personalPrompt.includes("跨人合并去重"), false);
+  });
+
+  test("detectSmartCaptureIntent stays silent on simple todos and triggers on structured cues or multiline pastes", () => {
+    assert.equal(detectSmartCaptureIntent("寄合同给财务").shouldSuggest, false);
+    assert.equal(detectSmartCaptureIntent("回复王总邮件").shouldSuggest, false);
+    assert.equal(detectSmartCaptureIntent("发资料到 finance@jswc.cn").shouldSuggest, false);
+
+    const rich = detectSmartCaptureIntent("下周三前找@张三核对预算表，高优");
+    assert.equal(rich.shouldSuggest, true);
+    assert.deepEqual(rich.signals, ["时间/截止日", "@同事", "优先级"]);
+
+    const multi = detectSmartCaptureIntent("1. 整理合同\n2. 约客户评审");
+    assert.equal(multi.shouldSuggest, true);
+    assert.equal(multi.multilineCount, 2);
+    assert.deepEqual(splitCaptureLines("1. 整理合同\n- 约客户评审"), ["整理合同", "约客户评审"]);
   });
 });

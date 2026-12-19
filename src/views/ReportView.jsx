@@ -264,6 +264,7 @@ export function ReportView({
         mode,
         style: aiStyle,
         format,
+        scope,
         scopeLabel
       }, { signal: controller.signal });
       if (seq !== aiSeqRef.current) return;
@@ -526,6 +527,11 @@ export function ReportView({
               {/* AI Polish Control */}
               <div style={{ marginTop: 10, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
                 <span className="field-label">AI 智能润色与复盘</span>
+                <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginBottom: 8, lineHeight: 1.45 }}>
+                  {scope === "personal"
+                    ? "将零散待办与推进记录归类提炼为可直接汇报的成果表达"
+                    : "自动合并多人重复事项、提炼核心交付，并将阻塞与逾期卡点置顶"}
+                </div>
                 <div className="segmented full" style={{ marginBottom: 8 }}>
                   {[
                     { key: "executive", label: "管理层版" },

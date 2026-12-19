@@ -222,6 +222,16 @@ function dataReducer(state, action) {
       return updateTimestamp({ ...state, inbox: [item, ...(state.inbox || [])] });
     }
 
+    case "addInboxItemsBatch": {
+      const createdAt = new Date().toISOString();
+      const items = (Array.isArray(action.texts) ? action.texts : [])
+        .map((raw) => String(raw || "").trim())
+        .filter(Boolean)
+        .map((text) => ({ id: genId(), text, done: false, doneDay: "", day: action.day || "", createdAt }));
+      if (!items.length) return state;
+      return updateTimestamp({ ...state, inbox: [...items, ...(state.inbox || [])] });
+    }
+
     case "editInboxItem": {
       const text = String(action.text || "").trim();
       if (!text) return state;
@@ -2479,8 +2489,8 @@ function App() {
                 {!isReadOnlyWorkspace ? (
                   <button
                     type="button"
-                    className="btn btn-ai"
-                    title="唤起 AI 工作台助手 (Ctrl/⌘ + J)"
+                    className="btn btn-ai-subtle"
+                    title="长文 / 纪要提取与 AI 工具 (Ctrl/⌘ + J)"
                     onClick={() => setAiModal({ open: true, tab: "capture" })}
                   >
                     <Icon.Sparkles size={14} /> AI 助手
@@ -2508,6 +2518,7 @@ function App() {
                 readOnly={isReadOnlyWorkspace}
                 tasks={data.tasks}
                 inbox={data.inbox}
+                categories={data.categories}
                 categoryColors={data.categoryColors}
                 projects={projects}
                 mentionUsers={mentionUsers}
@@ -2519,6 +2530,11 @@ function App() {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "addInboxItem", text, day });
                   pushToast("已加入临时待办（勾选后自动计入汇报）", "success", { onUndo: makeBoundUndo() });
+                }}
+                onAddInboxItemsBatch={(texts, day) => {
+                  if (isReadOnlyWorkspace || !texts?.length) return;
+                  dispatch({ type: "addInboxItemsBatch", texts, day });
+                  pushToast(`已批量加入 ${texts.length} 条临时待办`, "success", { onUndo: makeBoundUndo() });
                 }}
                 onToggleInboxItem={(id) => {
                   if (isReadOnlyWorkspace) return;
@@ -2556,7 +2572,23 @@ function App() {
                 onJumpToNotification={handleJumpToNotification}
                 onCompleteNotification={handleCompleteNotification}
                 onGoToReport={() => { setReportTarget({ scope: "personal", mode: "daily", departmentId: null, projectId: null }); setView("report"); }}
-                onOpenAiAssistant={(tab) => setAiModal({ open: true, tab: tab || "capture" })}
+                onImportTasks={(parsedTasks) => {
+                  if (isReadOnlyWorkspace || !parsedTasks?.length) return;
+                  dispatch({ type: "addTasksBatch", tasks: parsedTasks });
+                  refreshAiStatus().catch(() => {});
+                  pushToast(`已智能创建 ${parsedTasks.length} 项任务并写入排期`, "success", { onUndo: makeBoundUndo() });
+                }}
+                onApplyTodayPlans={(recs, day) => {
+                  if (isReadOnlyWorkspace || !recs?.length) return;
+                  dispatch({
+                    type: "applyDailyPlansBatch",
+                    entries: recs.map((r) => ({ taskId: r.taskId, day, title: r.planTitle, content: r.reason ? `建议理由：${r.reason}` : "" }))
+                  });
+                  refreshAiStatus().catch(() => {});
+                  pushToast(`已将 ${recs.length} 项聚焦行动排入今日计划`, "success", { onUndo: makeBoundUndo() });
+                }}
+                onRefreshAiStatus={() => refreshAiStatus().catch(() => {})}
+                onToast={pushToast}
               />
             ) : null}
 
