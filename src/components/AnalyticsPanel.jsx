@@ -112,7 +112,6 @@ export function AnalyticsPanel({
   if (data.mode === "company") {
     const s = data.summary || {};
     const departments = Array.isArray(data.departments) ? data.departments : [];
-    const milestones = Array.isArray(data.nextWeekMilestones) ? data.nextWeekMilestones : [];
 
     return (
       <div className="leader-stack">
@@ -124,9 +123,6 @@ export function AnalyticsPanel({
             </span>
             <span>
               本月已完结 <strong>{Number(s.monthCompletedTasks || 0)}</strong> 项
-            </span>
-            <span>
-              下周关键节点 <strong>{Number(s.nextWeekMilestonesCount || 0)}</strong> 个
             </span>
           </div>
           <div className="leader-fact-right">
@@ -242,7 +238,6 @@ export function AnalyticsPanel({
                       <div className="leader-dept-counts">
                         <span>在推 <strong>{Number(dept.activeTasks || 0)}</strong></span>
                         <span>本月完结 <strong>{Number(dept.monthCompletedTasks || 0)}</strong></span>
-                        <span>下周节点 <strong>{Number(dept.nextWeekCount || 0)}</strong></span>
                       </div>
                       <span className="leader-drill-link">
                         查看本部门人员本周安排 <Icon.ArrowRight size={12} />
@@ -251,51 +246,6 @@ export function AnalyticsPanel({
                   </article>
                 );
               })}
-            </div>
-          )}
-        </section>
-
-        {/* Block 2: Next Week Company Milestones */}
-        <section className="card leader-milestones-card">
-          <div className="leader-section-head">
-            <h2 className="leader-section-title">
-              下周全公司关键节点预告（{fmtShortRange(data.nextWeek)}）
-            </h2>
-            <p className="leader-section-sub">提前掌握下周已排期的对外汇报、节点交付与重点推进事项</p>
-          </div>
-
-          {!milestones.length ? (
-            <div className="leader-dept-empty" style={{ padding: "12px 0 4px" }}>
-              下周暂未录入明确截止日或排期节点
-            </div>
-          ) : (
-            <div className="leader-milestone-grid">
-              {milestones.map((m, idx) => (
-                <div
-                  key={`${m.workspaceUserId}:${m.taskId}:${m.day}:${idx}`}
-                  className="leader-milestone-item"
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => onOpenCollabTask?.({ workspaceUserId: m.workspaceUserId, taskId: m.taskId, day: m.day })}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      onOpenCollabTask?.({ workspaceUserId: m.workspaceUserId, taskId: m.taskId, day: m.day });
-                    }
-                  }}
-                >
-                  <div className="leader-milestone-top tabular">
-                    <span className="leader-milestone-day">{fmtShortDay(m.day)} {m.weekday}</span>
-                    <span className={`badge ${m.kind === "deadline" ? "badge-active" : "badge-neutral"}`}>
-                      {m.kind === "deadline" ? "截止" : "排期"}
-                    </span>
-                  </div>
-                  <div className="leader-milestone-title" title={m.title}>{m.title}</div>
-                  <div className="leader-milestone-meta">
-                    {m.departmentName} · {m.ownerName}
-                  </div>
-                </div>
-              ))}
             </div>
           )}
         </section>
