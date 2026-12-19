@@ -738,12 +738,14 @@ export function AiAgentPanel({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, historyOpen, onClose]);
 
-  // Auto-resize composer textarea
+  // Auto-resize composer textarea without showing a scrollbar on short inputs
   useEffect(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 124)}px`;
+    const nextHeight = Math.min(el.scrollHeight, 124);
+    el.style.height = `${Math.max(30, nextHeight)}px`;
+    el.style.overflowY = el.scrollHeight > 124 ? "auto" : "hidden";
   }, [inputText, open]);
 
   const scrollToBottom = useCallback((behavior = "auto") => {
