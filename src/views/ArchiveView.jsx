@@ -263,16 +263,16 @@ export function ArchiveView({
               ) : null}
             </div>
 
-            {(detailTask.responsible || detailTask.participants) ? (
-              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 12, display: "flex", gap: 14, flexWrap: "wrap" }}>
-                {detailTask.responsible ? <span><strong>负责人：</strong>{detailTask.responsible}</span> : null}
-                {detailTask.participants ? <span><strong>参与人：</strong>{detailTask.participants}</span> : null}
-              </div>
-            ) : null}
-
             {detailTask.description ? (
               <div style={{ padding: "10px 12px", borderRadius: 10, background: "var(--surface-subtle)", border: "1px solid var(--border-subtle)", fontSize: 13, color: "var(--ink-primary)", whiteSpace: "pre-wrap", lineHeight: 1.6, marginBottom: 12 }}>
                 {detailTask.description}
+              </div>
+            ) : null}
+
+            {(detailTask.responsible || detailTask.participants) ? (
+              <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 12, display: "flex", gap: 14, flexWrap: "wrap" }}>
+                {detailTask.responsible ? <span><strong>负责人：</strong>{detailTask.responsible}</span> : null}
+                {detailTask.participants ? <span><strong>协作者：</strong>{detailTask.participants}</span> : null}
               </div>
             ) : null}
 
@@ -280,7 +280,7 @@ export function ArchiveView({
               <div className="drawer-section" style={{ marginTop: 10 }}>
                 <div className="drawer-section-head">
                   <span className="drawer-section-title">
-                    <Icon.CheckSquare size={14} /> 交付检查点 ({detailChecklist.filter((c) => c.done).length}/{detailChecklist.length})
+                    <Icon.CheckSquare size={14} /> 历史子清单 ({detailChecklist.filter((c) => c.done).length}/{detailChecklist.length})
                   </span>
                 </div>
                 {detailChecklist.map((item) => (
@@ -295,7 +295,7 @@ export function ArchiveView({
             {detailLinks.length > 0 ? (
               <div className="drawer-section" style={{ marginTop: 10 }}>
                 <div className="drawer-section-head">
-                  <span className="drawer-section-title"><Icon.Link size={14} /> 关联交付物 ({detailLinks.length})</span>
+                  <span className="drawer-section-title"><Icon.Link size={14} /> 历史关联链接 ({detailLinks.length})</span>
                 </div>
                 {detailLinks.map((lk) => {
                   const href = safeExternalUrl(lk.url);

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, formatDateInput, genId, getCellItems, isValidDayKey } from "../data.js";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, formatDateInput, getCellItems, isValidDayKey } from "../data.js";
 import { appendUserMention, findMentionedUsers, removeUserMention } from "../mentions.js";
 import { addTaskComment, getCollabItem, patchCollabTask, saveCollabTaskPlans } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
@@ -40,13 +40,9 @@ export function CollabDetailDrawer({
   // Co-edit inline controls
   const [editingMeta, setEditingMeta] = useState(false);
   const [metaDraft, setMetaDraft] = useState(null);
-  const [newCheckText, setNewCheckText] = useState("");
   const [newPlanText, setNewPlanText] = useState("");
   const [planDay, setPlanDay] = useState(todayKey);
   const [blockerInput, setBlockerInput] = useState("");
-  const [showLinkForm, setShowLinkForm] = useState(false);
-  const [newLinkTitle, setNewLinkTitle] = useState("");
-  const [newLinkUrl, setNewLinkUrl] = useState("");
 
   // Comments
   const [commentText, setCommentText] = useState("");
@@ -60,11 +56,7 @@ export function CollabDetailDrawer({
 
   const loadDetail = useCallback(() => {
     setCommentText("");
-    setNewCheckText("");
     setNewPlanText("");
-    setShowLinkForm(false);
-    setNewLinkTitle("");
-    setNewLinkUrl("");
     setMetaDraft(null);
     setEditingMeta(false);
     setConflictTask(null);
@@ -184,50 +176,6 @@ export function CollabDetailDrawer({
       deadlineText
     }, "任务属性已协同更新");
     if (ok) setEditingMeta(false);
-  }
-
-  async function handleToggleChecklist(itemId) {
-    if (!canCoEdit || coEditBlocked) return;
-    const next = (task.checklist || []).map((c) => (c.id === itemId ? { ...c, done: !c.done } : c));
-    await applyPatch({ checklist: next });
-  }
-
-  async function handleRemoveChecklist(itemId) {
-    if (!canCoEdit || coEditBlocked) return;
-    const next = (task.checklist || []).filter((c) => c.id !== itemId);
-    await applyPatch({ checklist: next }, "已移除子任务");
-  }
-
-  async function handleAddChecklist(event) {
-    event?.preventDefault();
-    const text = newCheckText.trim();
-    if (!text || !canCoEdit || coEditBlocked) return;
-    const next = [...(task.checklist || []), { id: genId(), text, done: false }];
-    const ok = await applyPatch({ checklist: next }, "已添加子任务");
-    if (ok) setNewCheckText("");
-  }
-
-  async function handleAddLink(event) {
-    event?.preventDefault();
-    if (!canCoEdit || coEditBlocked) return;
-    const safeUrl = safeExternalUrl(newLinkUrl);
-    if (!safeUrl) {
-      onToast?.("仅支持 http:// 或 https:// 链接地址", "warning");
-      return;
-    }
-    const next = [...(task.links || []), { id: genId(), title: newLinkTitle.trim() || safeUrl, url: safeUrl }];
-    const ok = await applyPatch({ links: next }, "已添加关联链接");
-    if (ok) {
-      setNewLinkTitle("");
-      setNewLinkUrl("");
-      setShowLinkForm(false);
-    }
-  }
-
-  async function handleRemoveLink(linkId) {
-    if (!canCoEdit || coEditBlocked) return;
-    const next = (task.links || []).filter((l) => l.id !== linkId);
-    await applyPatch({ links: next }, "已移除关联链接");
   }
 
   async function handleTogglePlanItem(day, rawIdx) {
@@ -576,6 +524,19 @@ export function CollabDetailDrawer({
                 />
               </div>
               <div className="field">
+                <span className="field-label">任务说明（选填）</span>
+                <MentionInput
+                  as="textarea"
+                  rows={3}
+                  className="field-textarea"
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={metaDraft.description}
+                  onChange={(val) => setMetaDraft((d) => ({ ...d, description: val }))}
+                  placeholder="补充任务背景、具体要求或相关文档链接（选填）"
+                />
+              </div>
+              <div className="field">
                 <span className="field-label">负责人</span>
                 <MentionInput
                   className="field-input"
@@ -650,18 +611,6 @@ export function CollabDetailDrawer({
                   onRemove={(u) => setMetaDraft((d) => ({ ...d, participants: removeUserMention(d.participants, u, mentionUsers) }))}
                 />
               </div>
-              <div className="field">
-                <span className="field-label">任务背景 / 说明</span>
-                <MentionInput
-                  as="textarea"
-                  rows={3}
-                  className="field-textarea"
-                  users={mentionUsers}
-                  currentUser={currentUser}
-                  value={metaDraft.description}
-                  onChange={(val) => setMetaDraft((d) => ({ ...d, description: val }))}
-                />
-              </div>
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
                 <button type="button" className="btn btn-ghost btn-sm" onClick={() => setEditingMeta(false)}>取消</button>
                 <button type="submit" className="btn btn-primary btn-sm" disabled={coEditBlocked || !metaDraft.name.trim()}>
@@ -671,89 +620,45 @@ export function CollabDetailDrawer({
             </form>
           ) : (
             <>
+              {task.description ? (
+                <div style={{ padding: "10px 12px", borderRadius: 10, background: "var(--surface-subtle)", border: "1px solid var(--border-subtle)", fontSize: 13, color: "var(--ink-primary)", whiteSpace: "pre-wrap", lineHeight: 1.6, marginBottom: 12 }}>
+                  {task.description}
+                </div>
+              ) : null}
+
               {(task.responsible || task.participants) ? (
                 <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 12, display: "flex", gap: 14, flexWrap: "wrap" }}>
                   {task.responsible ? <span><strong>负责人：</strong>{task.responsible}</span> : null}
                   {task.participants ? <span><strong>协作者：</strong>{task.participants}</span> : null}
                 </div>
               ) : null}
-
-              {task.description ? (
-                <div style={{ padding: "10px 12px", borderRadius: 10, background: "var(--surface-subtle)", border: "1px solid var(--border-subtle)", fontSize: 13, color: "var(--ink-primary)", whiteSpace: "pre-wrap", lineHeight: 1.6, marginBottom: 12 }}>
-                  {task.description}
-                </div>
-              ) : null}
             </>
           )}
 
-          {/* Checklist (Interactive when canCoEdit!) */}
-          {(checklist.length > 0 || canCoEdit) ? (
+          {/* Historical Checklist (read-only fallback ONLY if legacy data exists) */}
+          {checklist.length > 0 ? (
             <div className="drawer-section" style={{ marginTop: 12 }}>
               <div className="drawer-section-head">
                 <span className="drawer-section-title">
-                  <Icon.CheckSquare size={14} /> 交付检查点 ({checklist.filter((c) => c.done).length}/{checklist.length})
+                  <Icon.CheckSquare size={14} /> 历史子清单 ({checklist.filter((c) => c.done).length}/{checklist.length})
                 </span>
-                {canCoEdit ? <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>点击直接勾选</span> : null}
               </div>
               {checklist.map((item) => (
                 <div key={item.id} className="checklist-row">
-                  {canCoEdit ? (
-                    <button
-                      type="button"
-                      className={`check-circle sm ${item.done ? "done" : ""}`}
-                      disabled={coEditBlocked}
-                      aria-label={item.done ? "取消完成" : "完成子任务"}
-                      onClick={() => handleToggleChecklist(item.id)}
-                    >
-                      {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
-                    </button>
-                  ) : (
-                    <span style={{ color: item.done ? "var(--success)" : "var(--ink-muted)", fontWeight: 700 }}>
-                      {item.done ? "✓" : "○"}
-                    </span>
-                  )}
+                  <span style={{ color: item.done ? "var(--success)" : "var(--ink-muted)", fontWeight: 700 }}>
+                    {item.done ? "✓" : "○"}
+                  </span>
                   <span className={`checklist-text ${item.done ? "done" : ""}`}>{item.text}</span>
-                  {canCoEdit ? (
-                    <button
-                      type="button"
-                      className="btn btn-ghost btn-icon btn-sm"
-                      disabled={coEditBlocked}
-                      aria-label="移除子任务"
-                      onClick={() => handleRemoveChecklist(item.id)}
-                    >
-                      <Icon.X size={12} />
-                    </button>
-                  ) : null}
                 </div>
               ))}
-              {canCoEdit ? (
-                <form onSubmit={handleAddChecklist} style={{ display: "flex", gap: 6, marginTop: 6 }}>
-                  <input
-                    className="field-input"
-                    disabled={coEditBlocked}
-                    style={{ height: 30, fontSize: 12.5 }}
-                    value={newCheckText}
-                    onChange={(e) => setNewCheckText(e.target.value)}
-                    placeholder="协同新增一条子步骤，回车添加…"
-                  />
-                  <button type="submit" className="btn btn-secondary btn-sm" disabled={!newCheckText.trim() || coEditBlocked}>
-                    <Icon.Plus size={12} /> 添加
-                  </button>
-                </form>
-              ) : null}
             </div>
           ) : null}
 
-          {/* Links */}
-          {(links.length > 0 || canCoEdit) ? (
+          {/* Historical Links (read-only fallback ONLY if legacy data exists) */}
+          {links.length > 0 ? (
             <div className="drawer-section" style={{ marginTop: 12 }}>
               <div className="drawer-section-head">
-                <span className="drawer-section-title"><Icon.Link size={14} /> 关联链接与交付物 ({links.length})</span>
-                {canCoEdit ? (
-                  <button type="button" className="btn btn-ghost btn-sm" disabled={coEditBlocked} onClick={() => setShowLinkForm((v) => !v)}>
-                    <Icon.Plus size={12} /> 添加链接
-                  </button>
-                ) : null}
+                <span className="drawer-section-title"><Icon.Link size={14} /> 历史关联链接 ({links.length})</span>
               </div>
               {links.map((lk) => {
                 const href = safeExternalUrl(lk.url);
@@ -767,24 +672,9 @@ export function CollabDetailDrawer({
                     ) : (
                       <span className="link-chip-anchor" style={{ color: "var(--ink-muted)" }}>{lk.title || lk.url}</span>
                     )}
-                    {canCoEdit ? (
-                      <button type="button" className="btn btn-ghost btn-icon btn-sm" disabled={coEditBlocked} aria-label="移除链接" onClick={() => handleRemoveLink(lk.id)}>
-                        <Icon.X size={12} />
-                      </button>
-                    ) : null}
                   </div>
                 );
               })}
-              {canCoEdit && showLinkForm ? (
-                <form onSubmit={handleAddLink} style={{ display: "flex", flexDirection: "column", gap: 6, marginTop: 6, padding: 10, borderRadius: 8, background: "var(--surface-subtle)", border: "1px solid var(--border)" }}>
-                  <input className="field-input" style={{ height: 30, fontSize: 12.5 }} value={newLinkTitle} onChange={(e) => setNewLinkTitle(e.target.value)} placeholder="链接标题（可选）" />
-                  <input className="field-input" style={{ height: 30, fontSize: 12.5 }} value={newLinkUrl} onChange={(e) => setNewLinkUrl(e.target.value)} placeholder="https://..." />
-                  <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-                    <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowLinkForm(false)}>取消</button>
-                    <button type="submit" className="btn btn-primary btn-sm" disabled={!newLinkUrl.trim() || coEditBlocked}>确认添加</button>
-                  </div>
-                </form>
-              ) : null}
             </div>
           ) : null}
 

@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import { catColor, collectUnfinishedPastPlans, dateKey, dayLabel, getCellItems, getMonday } from "../data.js";
 import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
-import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing, StatusBadge } from "../components/UI.jsx";
+import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
 
 export function MobileShell({
   currentUser,
@@ -292,15 +292,12 @@ export function MobileShell({
           </div>
 
           <div className="mobile-content">
-            <div className="card" style={{ padding: "14px 16px", marginBottom: 12, display: "flex", alignItems: "center", gap: 14 }}>
-              <ProgressRing value={dayStat.done} total={dayStat.total} size={48} stroke={4.5} />
-              <div style={{ flex: 1 }}>
-                <div style={{ fontWeight: 700, fontSize: 15 }}>
-                  {mobileDayObj.toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "short" })}
-                </div>
-                <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-                  {dayStat.total ? `已完成 ${dayStat.done} / ${dayStat.total} 项计划` : `${isSelectedToday ? "今天" : "当日"}暂无计划安排`}
-                </div>
+            <div className="card" style={{ padding: "14px 16px", marginBottom: 12 }}>
+              <div style={{ fontWeight: 700, fontSize: 15 }}>
+                {mobileDayObj.toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "short" })}
+              </div>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 3 }}>
+                {dayStat.total ? `已完成 ${dayStat.done} / ${dayStat.total} 项计划` : `${isSelectedToday ? "今天" : "当日"}暂无计划安排`}
               </div>
             </div>
 

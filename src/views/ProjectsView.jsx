@@ -747,9 +747,6 @@ export function ProjectsView({
                                       {task.archived ? <span className="badge badge-done">已归档</span> : null}
                                       {!task.archived && task.status === "已搁置" ? <StatusBadge status="已搁置" /> : null}
                                       <DeadlineChip task={task} todayKey={todayKey} />
-                                      {task.checklistTotal > 0 ? (
-                                        <span className="badge badge-neutral tabular">清单 {task.checklistDone}/{task.checklistTotal}</span>
-                                      ) : null}
                                       {task.weekPlanTotal > 0 ? (
                                         <span className="badge badge-neutral tabular">本周 {task.weekPlanDone}/{task.weekPlanTotal}</span>
                                       ) : null}
@@ -820,9 +817,6 @@ export function ProjectsView({
                                 {task.workspaceUser?.displayName || task.workspaceUser?.username}
                                 {task.workspaceUser?.departmentName ? ` · ${task.workspaceUser.departmentName}` : ""}
                               </span>
-                              {task.checklistTotal > 0 ? (
-                                <span className="tabular">清单 {task.checklistDone}/{task.checklistTotal}</span>
-                              ) : null}
                               {task.weekPlanTotal > 0 ? (
                                 <span className="tabular">本周计划 {task.weekPlanDone}/{task.weekPlanTotal}</span>
                               ) : null}
@@ -1041,7 +1035,7 @@ export function ProjectsView({
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
                 <Icon.Sliders size={13} />
-                {newTaskMoreOpen ? "收起更多设置" : "更多设置（优先级、截止日、分类、协作者、说明）"}
+                {newTaskMoreOpen ? "收起更多设置" : "更多设置（任务说明、优先级、截止日、分类、协作者）"}
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-muted)" }}>
                 {!newTaskMoreOpen ? (
@@ -1054,6 +1048,19 @@ export function ProjectsView({
 
           {newTaskMoreOpen ? (
             <>
+              <div className="field">
+                <span className="field-label">任务说明（选填）</span>
+                <MentionInput
+                  as="textarea"
+                  rows={2}
+                  className="field-textarea"
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={newTaskForm.description}
+                  onChange={(val) => setNewTaskForm((f) => ({ ...f, description: val }))}
+                  placeholder="补充任务背景、具体要求或相关文档链接（选填）"
+                />
+              </div>
               <div className="field-row">
                 <div className="field">
                   <span className="field-label">优先级</span>
@@ -1124,19 +1131,6 @@ export function ProjectsView({
                   triggerLabel="选择协作者"
                   onAdd={(u) => setNewTaskForm((f) => ({ ...f, participants: appendUserMention(f.participants, u, mentionUsers) }))}
                   onRemove={(u) => setNewTaskForm((f) => ({ ...f, participants: removeUserMention(f.participants, u, mentionUsers) }))}
-                />
-              </div>
-              <div className="field">
-                <span className="field-label">任务说明（可选）</span>
-                <MentionInput
-                  as="textarea"
-                  rows={2}
-                  className="field-textarea"
-                  users={mentionUsers}
-                  currentUser={currentUser}
-                  value={newTaskForm.description}
-                  onChange={(val) => setNewTaskForm((f) => ({ ...f, description: val }))}
-                  placeholder="简述交付目标与协作要求…"
                 />
               </div>
             </>

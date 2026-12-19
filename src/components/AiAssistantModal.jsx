@@ -252,7 +252,9 @@ export function AiAssistantModal({
 
   function confirmImportCapture() {
     if (confirmingRef.current) return;
-    const picked = (captureResult?.tasks || []).filter((_, idx) => selectedCaptureIdx.has(idx));
+    const picked = (captureResult?.tasks || [])
+      .filter((_, idx) => selectedCaptureIdx.has(idx))
+      .map((t) => ({ ...t, checklist: [] }));
     if (!picked.length) return;
     confirmingRef.current = true;
     onImportTasks?.(picked);
@@ -263,7 +265,9 @@ export function AiAssistantModal({
 
   function confirmImportMeeting() {
     if (confirmingRef.current) return;
-    const picked = (meetingResult?.actionItems || []).filter((_, idx) => selectedMeetingIdx.has(idx));
+    const picked = (meetingResult?.actionItems || [])
+      .filter((_, idx) => selectedMeetingIdx.has(idx))
+      .map((t) => ({ ...t, checklist: [] }));
     if (!picked.length) return;
     confirmingRef.current = true;
     onImportTasks?.(picked);
@@ -414,11 +418,6 @@ export function AiAssistantModal({
                     </div>
                     {t.participants ? (
                       <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginBottom: 4 }}>协作者：{t.participants}</div>
-                    ) : null}
-                    {t.checklist?.length ? (
-                      <div style={{ fontSize: 12, color: "var(--ink-secondary)", marginBottom: 4 }}>
-                        子清单：{t.checklist.join(" · ")}
-                      </div>
                     ) : null}
                     {t.dailyPlans?.length ? (
                       <div style={{ fontSize: 12, color: "var(--accent)", display: "flex", flexDirection: "column", gap: 2 }}>

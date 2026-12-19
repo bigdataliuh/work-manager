@@ -352,10 +352,9 @@ export function TasksView({
                           <DeadlineChip task={task} todayKey={todayKey} />
                         </span>
                       </div>
-                      {task.responsible || task.participants || task.checklist?.length ? (
+                      {task.responsible || task.participants ? (
                         <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 2 }}>
                           {task.responsible}{task.participants ? ` · ${task.participants}` : ""}
-                          {task.checklist?.length ? ` · 清单 ${task.checklist.filter((c) => c.done).length}/${task.checklist.length}` : ""}
                         </div>
                       ) : null}
                     </div>

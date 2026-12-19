@@ -11,10 +11,13 @@ import {
 import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { MentionInput } from "../components/MentionInput.jsx";
-import { DeadlineChip, EmptyState, PriorityBadge, ProgressRing } from "../components/UI.jsx";
+import { DeadlineChip, EmptyState, PriorityBadge } from "../components/UI.jsx";
 
 const PRIO_WEIGHT = { 高: 0, 中: 1, 低: 2 };
 const ONBOARDING_KEY_PREFIX = "wm_onboarding_dismissed_v1";
+// Temporarily keep the 3-step onboarding card pinned for everyone during team rollout;
+// flip to false once colleagues are familiar to re-enable "我知道了" dismissal.
+const LOCK_ONBOARDING_GUIDE = true;
 
 function loadOnboardingDismissed(userId) {
   try {
@@ -222,7 +225,6 @@ export function TodayView({
         {/* Hero Pulse */}
         <div className="card today-hero">
           <div className="today-hero-left">
-            <ProgressRing value={stats.done} total={stats.total} size={58} stroke={5} />
             <div>
               <div className="today-greeting">{displayName}</div>
               <div className="today-date-sub">
@@ -264,17 +266,19 @@ export function TodayView({
           </div>
         </div>
 
-        {/* 10-Second Onboarding Guide Card (dismissible, shown to help newcomers grasp the 3-layer workflow) */}
-        {!readOnly && !isImpersonating && !guideDismissed ? (
+        {/* 10-Second Onboarding Guide Card (pinned during rollout via LOCK_ONBOARDING_GUIDE) */}
+        {!readOnly && !isImpersonating && (LOCK_ONBOARDING_GUIDE || !guideDismissed) ? (
           <div className="card onboarding-guide">
             <div className="onboarding-guide-head">
               <div style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 13, fontWeight: 700, color: "var(--ink-primary)" }}>
                 <Icon.Sparkles size={14} style={{ color: "var(--accent)" }} />
                 <span>3 步看懂怎么用工作台</span>
               </div>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={dismissGuide}>
-                我知道了
-              </button>
+              {!LOCK_ONBOARDING_GUIDE ? (
+                <button type="button" className="btn btn-ghost btn-sm" onClick={dismissGuide}>
+                  我知道了
+                </button>
+              ) : null}
             </div>
             <div className="onboarding-guide-grid">
               <div className="onboarding-step">

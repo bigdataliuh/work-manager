@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyTask, formatDateInput, genId, getCellItems, shiftDayKey } from "../data.js";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyTask, formatDateInput, getCellItems, shiftDayKey } from "../data.js";
 import { appendUserMention, findMentionedUsers, hasMentionSyntax, removeUserMention } from "../mentions.js";
 import { addTaskComment, aiBreakdownTask, listTaskComments } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
@@ -66,10 +66,6 @@ export function TaskDrawer({
   const [draft, setDraft] = useState(() => createEmptyTask(categories));
   const [createPlanTiming, setCreatePlanTiming] = useState("today"); // "today" | "tomorrow" | "none"
   const [showMoreFields, setShowMoreFields] = useState(false);
-  const [newCheckText, setNewCheckText] = useState("");
-  const [newLinkTitle, setNewLinkTitle] = useState("");
-  const [newLinkUrl, setNewLinkUrl] = useState("");
-  const [showLinkForm, setShowLinkForm] = useState(false);
 
   // AI Breakdown state
   const [aiBusy, setAiBusy] = useState(false);
@@ -103,10 +99,6 @@ export function TaskDrawer({
       aiAbortRef.current = null;
     }
     setAiBusy(false);
-    setNewCheckText("");
-    setNewLinkTitle("");
-    setNewLinkUrl("");
-    setShowLinkForm(false);
     setAiSuggestion(null);
     setCommentText("");
     setCreatePlanTiming("today");
@@ -150,8 +142,7 @@ export function TaskDrawer({
 
   function handleCloseAttempt() {
     if (!readOnly) {
-      const hasPendingInput = Boolean(newCheckText.trim() || newLinkUrl.trim());
-      if (hasPendingInput || draftComparableSnapshot(draft) !== initialSnapshotRef.current) {
+      if (draftComparableSnapshot(draft) !== initialSnapshotRef.current) {
         if (onRequestCloseWithDirty) {
           onRequestCloseWithDirty(() => onClose?.());
           return;
@@ -208,59 +199,6 @@ export function TaskDrawer({
     [draft.participants, mentionUsers]
   );
 
-  function addChecklistItem() {
-    if (readOnly) return;
-    const text = newCheckText.trim();
-    if (!text) return;
-    setDraft((cur) => ({
-      ...cur,
-      checklist: [...(cur.checklist || []), { id: genId(), text, done: false }]
-    }));
-    setNewCheckText("");
-  }
-
-  function toggleChecklistItem(id) {
-    if (readOnly) return;
-    setDraft((cur) => ({
-      ...cur,
-      checklist: (cur.checklist || []).map((item) => (item.id === id ? { ...item, done: !item.done } : item))
-    }));
-  }
-
-  function removeChecklistItem(id) {
-    if (readOnly) return;
-    setDraft((cur) => ({
-      ...cur,
-      checklist: (cur.checklist || []).filter((item) => item.id !== id)
-    }));
-  }
-
-  function addLinkItem() {
-    if (readOnly) return;
-    const rawUrl = newLinkUrl.trim();
-    if (!rawUrl) return;
-    const safeUrl = safeExternalUrl(rawUrl);
-    if (!safeUrl) {
-      onToast?.("仅支持 http:// 或 https:// 链接地址", "warning");
-      return;
-    }
-    setDraft((cur) => ({
-      ...cur,
-      links: [...(cur.links || []), { id: genId(), title: newLinkTitle.trim() || safeUrl, url: safeUrl }]
-    }));
-    setNewLinkTitle("");
-    setNewLinkUrl("");
-    setShowLinkForm(false);
-  }
-
-  function removeLinkItem(id) {
-    if (readOnly) return;
-    setDraft((cur) => ({
-      ...cur,
-      links: (cur.links || []).filter((item) => item.id !== id)
-    }));
-  }
-
   async function handleAiBreakdown() {
     if (readOnly || !draft.name?.trim() || aiBusy) return;
     if (aiAbortRef.current) aiAbortRef.current.abort();
@@ -286,19 +224,6 @@ export function TaskDrawer({
       if (token === openSessionRef.current) setAiBusy(false);
       onRefreshAiStatus?.();
     }
-  }
-
-  function applyAiChecklist() {
-    if (readOnly || !aiSuggestion?.checklist?.length || aiSuggestion.checklistApplied) return;
-    setDraft((cur) => ({
-      ...cur,
-      checklist: [
-        ...(cur.checklist || []),
-        ...aiSuggestion.checklist.map((text) => ({ id: genId(), text, done: false }))
-      ]
-    }));
-    setAiSuggestion((prev) => (prev ? { ...prev, checklistApplied: true } : prev));
-    onToast?.(`已加入 ${aiSuggestion.checklist.length} 条交付检查点`);
   }
 
   function applyAiDailyPlans() {
@@ -346,23 +271,8 @@ export function TaskDrawer({
   function handleSubmit(event) {
     event?.preventDefault();
     if (readOnly || !draft.name?.trim()) return;
-    let nextChecklist = Array.isArray(draft.checklist) ? [...draft.checklist] : [];
-    const pendingCheck = newCheckText.trim();
-    if (pendingCheck) {
-      nextChecklist.push({ id: genId(), text: pendingCheck, done: false });
-      setNewCheckText("");
-    }
-    let nextLinks = Array.isArray(draft.links) ? [...draft.links] : [];
-    const pendingUrl = newLinkUrl.trim();
-    if (pendingUrl) {
-      const safeUrl = safeExternalUrl(pendingUrl);
-      if (safeUrl) {
-        nextLinks.push({ id: genId(), title: newLinkTitle.trim() || safeUrl, url: safeUrl });
-        setNewLinkTitle("");
-        setNewLinkUrl("");
-        setShowLinkForm(false);
-      }
-    }
+    const nextChecklist = Array.isArray(draft.checklist) ? [...draft.checklist] : [];
+    const nextLinks = Array.isArray(draft.links) ? [...draft.links] : [];
 
     let deadlineMode = draft.deadlineMode || "none";
     let deadlineDate = draft.deadlineDate || "";
@@ -425,7 +335,7 @@ export function TaskDrawer({
       subtitle={
         readOnly
           ? "当前处于只读代管预览模式，如需编辑请在顶部横幅开启代管编辑"
-          : (mode === "edit" ? "编辑任务信息、交付检查点、推进排期或协作评论" : "写个标题即可快速创建，需要时再展开补充更多细节")
+          : (mode === "edit" ? "编辑任务信息、推进排期或协作评论" : "写个标题即可快速创建，需要时再展开补充更多细节")
       }
       width={500}
       footer={(
@@ -478,6 +388,24 @@ export function TaskDrawer({
             autoFocus={!readOnly}
           />
         </div>
+
+        {/* Task Description directly under Task Name in Edit Mode */}
+        {!isCreate ? (
+          <div className="field">
+            <span className="field-label">任务说明（选填）</span>
+            <MentionInput
+              as="textarea"
+              rows={3}
+              disabled={readOnly}
+              className="field-textarea"
+              users={mentionUsers}
+              currentUser={currentUser}
+              value={draft.description || ""}
+              onChange={(value) => update("description", value)}
+              placeholder="补充任务背景、具体要求或相关文档链接（选填）"
+            />
+          </div>
+        ) : null}
 
         {/* Simple schedule timing for Create Mode so new tasks immediately show up in Today */}
         {isCreate ? (
@@ -537,25 +465,6 @@ export function TaskDrawer({
               </button>
             </div>
             {aiSuggestion.advice ? <div style={{ fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 8 }}>{aiSuggestion.advice}</div> : null}
-            {aiSuggestion.checklist?.length ? (
-              <div style={{ marginBottom: 8 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
-                  <span style={{ fontSize: 12, fontWeight: 600 }}>建议交付检查点 ({aiSuggestion.checklist.length})</span>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    style={{ height: 24 }}
-                    disabled={aiSuggestion.checklistApplied}
-                    onClick={applyAiChecklist}
-                  >
-                    {aiSuggestion.checklistApplied ? "已写入清单" : "+ 写入清单"}
-                  </button>
-                </div>
-                <div style={{ fontSize: 12, color: "var(--ink-secondary)", lineHeight: 1.6 }}>
-                  {aiSuggestion.checklist.map((step, i) => <div key={i}>{i + 1}. {step}</div>)}
-                </div>
-              </div>
-            ) : null}
             {aiSuggestion.dailyPlans?.length ? (
               <div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}>
@@ -581,14 +490,14 @@ export function TaskDrawer({
         {/* Cross-department Project Selector (shown cleanly on first screen if user belongs to projects) */}
         {activeProjects.length > 0 ? (
           <div className="field">
-            <label className="field-label" htmlFor="task-project-select">关联项目（可选）</label>
+            <label className="field-label" htmlFor="task-project-select">所属项目（选填）</label>
             <CustomSelect
               id="task-project-select"
               disabled={readOnly}
               value={draft.projectId ? String(draft.projectId) : ""}
               onChange={(val) => update("projectId", val ? Number(val) : null)}
               options={[
-                { value: "", label: "仅个人日常（不关联项目）" },
+                { value: "", label: "不关联项目" },
                 ...activeProjects.map((p) => ({
                   value: String(p.id),
                   label: p.name,
@@ -596,7 +505,7 @@ export function TaskDrawer({
                   color: p.color
                 }))
               ]}
-              ariaLabel="关联项目"
+              ariaLabel="所属项目"
             />
           </div>
         ) : null}
@@ -612,13 +521,12 @@ export function TaskDrawer({
             >
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontWeight: 600 }}>
                 <Icon.Sliders size={13} />
-                {showMoreFields ? "收起更多设置" : "更多设置（分类、优先级、截止日、协作者、检查点）"}
+                {showMoreFields ? "收起更多设置" : "更多设置（任务说明、分类、优先级、截止日、协作者）"}
               </span>
               <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--ink-muted)" }}>
                 {!showMoreFields ? (
                   <span>
                     {draft.category} · {draft.priority}优{draft.deadlineMode !== "none" ? " · 已设截止" : ""}
-                    {draft.checklist?.length ? ` · ${draft.checklist.length}检查点` : ""}
                   </span>
                 ) : null}
                 <Icon.ChevronDown size={14} style={{ transform: showMoreFields ? "rotate(180deg)" : "none", transition: "transform 0.15s ease" }} />
@@ -629,6 +537,22 @@ export function TaskDrawer({
 
         {(!isCreate || showMoreFields) ? (
           <>
+            {isCreate ? (
+              <div className="field">
+                <span className="field-label">任务说明（选填）</span>
+                <MentionInput
+                  as="textarea"
+                  rows={3}
+                  disabled={readOnly}
+                  className="field-textarea"
+                  users={mentionUsers}
+                  currentUser={currentUser}
+                  value={draft.description || ""}
+                  onChange={(value) => update("description", value)}
+                  placeholder="补充任务背景、具体要求或相关文档链接（选填）"
+                />
+              </div>
+            ) : null}
             <div className="field">
               <span className="field-label">分类</span>
               <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
@@ -792,24 +716,8 @@ export function TaskDrawer({
               />
             ) : null}
 
-            {/* Description */}
-            <div className="field" style={{ marginTop: 12 }}>
-              <span className="field-label">背景说明 / 备注</span>
-              <MentionInput
-                as="textarea"
-                rows={3}
-                disabled={readOnly}
-                className="field-textarea"
-                users={mentionUsers}
-                currentUser={currentUser}
-                value={draft.description || ""}
-                onChange={(value) => update("description", value)}
-                placeholder="记录背景要求、验收标准、对接人信息等（可选）"
-              />
-            </div>
-
             {mode === "edit" && !readOnly && taskHasMentions(draft) ? (
-              <div style={{ marginTop: 6 }}>
+              <div style={{ marginTop: 10 }}>
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => onCompleteMentionTask?.(draft)}>
                   <Icon.CheckCircle size={14} /> 通知被 @ 成员：任务已完成
                 </button>
@@ -819,100 +727,44 @@ export function TaskDrawer({
         ) : null}
       </form>
 
-      {/* Checklist & Links Sections (hidden until expanded in Create Mode, always visible in Edit Mode) */}
-      {(!isCreate || showMoreFields) ? (
-        <>
-          <div className="drawer-section">
-            <div className="drawer-section-head">
-              <span className="drawer-section-title">
-                <Icon.CheckSquare size={14} /> 交付检查点 ({(draft.checklist || []).filter((i) => i.done).length}/{(draft.checklist || []).length})
-              </span>
-              <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>验收步骤，不占每日日程</span>
+      {/* Historical read-only display ONLY when legacy saved checklist/links already exist */}
+      {mode === "edit" && (draft.checklist || []).length > 0 ? (
+        <div className="drawer-section">
+          <div className="drawer-section-head">
+            <span className="drawer-section-title">
+              <Icon.CheckSquare size={14} /> 历史子清单 ({(draft.checklist || []).filter((i) => i.done).length}/{(draft.checklist || []).length})
+            </span>
+          </div>
+          {(draft.checklist || []).map((item) => (
+            <div key={item.id} className="checklist-row">
+              <span style={{ color: item.done ? "var(--success)" : "var(--ink-muted)", fontWeight: 700 }}>{item.done ? "✓" : "○"}</span>
+              <span className={`checklist-text ${item.done ? "done" : ""}`}>{item.text}</span>
             </div>
-        {(draft.checklist || []).map((item) => (
-          <div key={item.id} className="checklist-row">
-            <button
-              type="button"
-              disabled={readOnly}
-              className={`check-circle sm ${item.done ? "done" : ""}`}
-              aria-label={item.done ? "取消完成" : "完成步骤"}
-              onClick={() => toggleChecklistItem(item.id)}
-            >
-              {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
-            </button>
-            <span className={`checklist-text ${item.done ? "done" : ""}`}>{item.text}</span>
-            {!readOnly ? (
-              <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="删除步骤" onClick={() => removeChecklistItem(item.id)}>
-                <Icon.X size={13} />
-              </button>
-            ) : null}
-          </div>
-        ))}
-        {!readOnly ? (
-          <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-            <input
-              className="field-input"
-              style={{ height: 32 }}
-              value={newCheckText}
-              onChange={(e) => setNewCheckText(e.target.value)}
-              placeholder="新增一条子步骤，回车添加…"
-              onKeyDown={(e) => {
-                if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
-                if (e.key === "Enter") {
-                  e.preventDefault();
-                  addChecklistItem();
-                }
-              }}
-            />
-            <button type="button" className="btn btn-secondary btn-sm" disabled={!newCheckText.trim()} onClick={addChecklistItem}>
-              <Icon.Plus size={13} /> 添加
-            </button>
-          </div>
-        ) : null}
-      </div>
-
-      {/* Links Section */}
-      <div className="drawer-section">
-        <div className="drawer-section-head">
-          <span className="drawer-section-title"><Icon.Link size={14} /> 关联链接 / 交付物 ({(draft.links || []).length})</span>
-          {!readOnly ? (
-            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowLinkForm((v) => !v)}>
-              <Icon.Plus size={13} /> 添加链接
-            </button>
-          ) : null}
+          ))}
         </div>
-        {(draft.links || []).map((lk) => {
-          const href = safeExternalUrl(lk.url);
-          return (
-            <div key={lk.id} className="link-chip-row">
-              {href ? (
-                <a className="link-chip-anchor" href={href} target="_blank" rel="noopener noreferrer">
-                  <Icon.ExternalLink size={13} />
-                  <span>{lk.title || lk.url}</span>
-                </a>
-              ) : (
-                <span className="link-chip-anchor" style={{ color: "var(--ink-muted)" }}>{lk.title || lk.url}</span>
-              )}
-              {!readOnly ? (
-                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="移除链接" onClick={() => removeLinkItem(lk.id)}>
-                  <Icon.X size={13} />
-                </button>
-              ) : null}
-            </div>
-          );
-        })}
-        {!readOnly && showLinkForm ? (
-          <div style={{ display: "flex", flexDirection: "column", gap: 6, padding: 10, borderRadius: 8, background: "var(--surface-subtle)", border: "1px solid var(--border)" }}>
-            <input className="field-input" style={{ height: 32 }} value={newLinkTitle} onChange={(e) => setNewLinkTitle(e.target.value)} placeholder="链接标题（如：钉钉文档 - 活动方案V2）" />
-            <input className="field-input" style={{ height: 32 }} value={newLinkUrl} onChange={(e) => setNewLinkUrl(e.target.value)} placeholder="https://..." />
-            <div style={{ display: "flex", justifyContent: "flex-end", gap: 6 }}>
-              <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowLinkForm(false)}>取消</button>
-              <button type="button" className="btn btn-primary btn-sm" disabled={!newLinkUrl.trim()} onClick={addLinkItem}>确认添加</button>
-            </div>
+      ) : null}
+
+      {mode === "edit" && (draft.links || []).length > 0 ? (
+        <div className="drawer-section">
+          <div className="drawer-section-head">
+            <span className="drawer-section-title"><Icon.Link size={14} /> 历史关联链接 ({(draft.links || []).length})</span>
           </div>
-        ) : null}
-      </div>
-        </>
+          {(draft.links || []).map((lk) => {
+            const href = safeExternalUrl(lk.url);
+            return (
+              <div key={lk.id} className="link-chip-row">
+                {href ? (
+                  <a className="link-chip-anchor" href={href} target="_blank" rel="noopener noreferrer">
+                    <Icon.ExternalLink size={13} />
+                    <span>{lk.title || lk.url}</span>
+                  </a>
+                ) : (
+                  <span className="link-chip-anchor" style={{ color: "var(--ink-muted)" }}>{lk.title || lk.url}</span>
+                )}
+              </div>
+            );
+          })}
+        </div>
       ) : null}
 
       {/* Recent Plans */}
