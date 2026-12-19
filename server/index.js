@@ -34,9 +34,6 @@ import {
 import { diffIsoDays, isValidIsoDay } from "./date-utils.js";
 import {
   aiBreakdownTask,
-  aiExtractMeetingNotes,
-  aiParseNaturalInput,
-  aiPlanToday,
   aiPolishReport,
   ensureAiSchema,
   getAdminAiConfigView,
@@ -612,9 +609,9 @@ app.put("/api/state", requireAuth, async (request, response, next) => {
   }
 });
 
-// ---- Cloud Version History ("时光机") ----
+// ---- Cloud Version History (Super-Admin Disaster Recovery + Immediate 1-Step Undo) ----
 
-app.get("/api/state/history", requireAuth, async (request, response, next) => {
+app.get("/api/state/history", requireAuth, requireSuperAdmin, async (request, response, next) => {
   try {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
@@ -625,7 +622,7 @@ app.get("/api/state/history", requireAuth, async (request, response, next) => {
   }
 });
 
-app.get("/api/state/history/:revision", requireAuth, async (request, response, next) => {
+app.get("/api/state/history/:revision", requireAuth, requireSuperAdmin, async (request, response, next) => {
   try {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
@@ -644,6 +641,22 @@ app.post("/api/state/history/:revision/restore", requireAuth, async (request, re
   try {
     const userId = await resolveStateUserId(request, response);
     if (!userId) return;
+    if (!isSuperAdmin(request.user)) {
+      const targetRev = Number(request.params.revision);
+      const currentMeta = await getStateMeta(userId);
+      const updatedMs = currentMeta?.updatedAt ? new Date(currentMeta.updatedAt).getTime() : 0;
+      const withinUndoWindow = updatedMs > 0 && (Date.now() - updatedMs) <= 10 * 60 * 1000;
+      const isOwnImmediateUndo =
+        Number(userId) === Number(request.user.id) &&
+        Number.isInteger(targetRev) &&
+        targetRev > 0 &&
+        Number(currentMeta?.revision) === targetRev + 1 &&
+        withinUndoWindow;
+      if (!isOwnImmediateUndo) {
+        response.status(403).json({ message: "历史快照回滚仅限超级管理员用于数据容灾" });
+        return;
+      }
+    }
     const restored = await restoreStateFromHistory(userId, request.params.revision, {
       actorUserId: request.user.id,
       actor: request.user
@@ -1705,25 +1718,6 @@ app.post("/api/ai/agent/proposals/:messageId/:proposalId/reject", requireAuth, a
   }
 });
 
-app.post("/api/ai/parse-input", requireAuth, async (request, response, next) => {
-  try {
-    const [projects, mentionUsers] = await Promise.all([
-      listVisibleProjects(request.user),
-      listActiveUsers(request.user)
-    ]);
-    const result = await aiParseNaturalInput(request.user, {
-      text: request.body?.text,
-      todayKey: request.body?.todayKey,
-      categories: Array.isArray(request.body?.categories) ? request.body.categories : [],
-      projects: projects.filter((p) => p.status === "active"),
-      mentionUsers
-    });
-    response.json(result);
-  } catch (error) {
-    handleAiError(error, response, next);
-  }
-});
-
 app.post("/api/ai/breakdown", requireAuth, async (request, response, next) => {
   try {
     const result = await aiBreakdownTask(request.user, request.body || {});
@@ -1733,37 +1727,9 @@ app.post("/api/ai/breakdown", requireAuth, async (request, response, next) => {
   }
 });
 
-app.post("/api/ai/extract-meeting", requireAuth, async (request, response, next) => {
-  try {
-    const [projects, mentionUsers] = await Promise.all([
-      listVisibleProjects(request.user),
-      listActiveUsers(request.user)
-    ]);
-    const result = await aiExtractMeetingNotes(request.user, {
-      text: request.body?.text,
-      todayKey: request.body?.todayKey,
-      categories: Array.isArray(request.body?.categories) ? request.body.categories : [],
-      projects: projects.filter((p) => p.status === "active"),
-      mentionUsers
-    });
-    response.json(result);
-  } catch (error) {
-    handleAiError(error, response, next);
-  }
-});
-
 app.post("/api/ai/polish-report", requireAuth, async (request, response, next) => {
   try {
     const result = await aiPolishReport(request.user, request.body || {});
-    response.json(result);
-  } catch (error) {
-    handleAiError(error, response, next);
-  }
-});
-
-app.post("/api/ai/plan-today", requireAuth, async (request, response, next) => {
-  try {
-    const result = await aiPlanToday(request.user, request.body || {});
     response.json(result);
   } catch (error) {
     handleAiError(error, response, next);

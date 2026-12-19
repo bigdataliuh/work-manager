@@ -13,7 +13,6 @@ import {
   getCellItems,
   getMonday,
   isValidDayKey,
-  loadBackup,
   materializeRecurringTaskForWindow,
   materializeRecurringTasksForWindow,
   normalizeData,
@@ -193,20 +192,6 @@ function dataReducer(state, action) {
       });
     }
 
-    case "addTasksBatch": {
-      const additions = (action.tasks || []).map((raw) => {
-        const dailyActions = {};
-        for (const p of raw.dailyPlans || []) {
-          if (!p?.day || !(p.title || p.content)) continue;
-          if (!dailyActions[p.day]) dailyActions[p.day] = [];
-          dailyActions[p.day].push({ title: p.title || "", content: p.content || "", done: false, status: "pending" });
-        }
-        return normalizeTask({ ...raw, id: genId(), dailyActions: Object.keys(dailyActions).length ? dailyActions : (raw.dailyActions || {}) }, state.categories);
-      }).filter((t) => t.name);
-      if (!additions.length) return state;
-      return updateTimestamp({ ...state, tasks: [...state.tasks, ...additions] });
-    }
-
     case "applyDailyPlansBatch": {
       // entries: [{ taskId, day, title, content }]
       const byTask = new Map();
@@ -237,53 +222,6 @@ function dataReducer(state, action) {
       if (!text) return state;
       const item = { id: genId(), text, done: false, doneDay: "", day: action.day || "", createdAt: new Date().toISOString() };
       return updateTimestamp({ ...state, inbox: [item, ...(state.inbox || [])] });
-    }
-
-    case "addInboxItemsBatch": {
-      const createdAt = new Date().toISOString();
-      const rawEntries = Array.isArray(action.items) ? action.items : (Array.isArray(action.texts) ? action.texts : []);
-      const items = rawEntries
-        .map((raw) => {
-          if (raw && typeof raw === "object") {
-            const text = String(raw.text || raw.name || "").trim();
-            if (!text) return null;
-            return { id: genId(), text, done: false, doneDay: "", day: String(raw.day || action.day || "").trim(), createdAt };
-          }
-          const text = String(raw || "").trim();
-          if (!text) return null;
-          return { id: genId(), text, done: false, doneDay: "", day: action.day || "", createdAt };
-        })
-        .filter(Boolean);
-      if (!items.length) return state;
-      return updateTimestamp({ ...state, inbox: [...items, ...(state.inbox || [])] });
-    }
-
-    case "importCaptureItems": {
-      const createdAt = new Date().toISOString();
-      const defaultDay = String(action.defaultDay || "").trim();
-      const newTasks = (Array.isArray(action.tasks) ? action.tasks : []).map((raw) => {
-        const dailyActions = {};
-        for (const p of raw.dailyPlans || []) {
-          if (!p?.day || !(p.title || p.content)) continue;
-          if (!dailyActions[p.day]) dailyActions[p.day] = [];
-          dailyActions[p.day].push({ title: p.title || "", content: p.content || "", done: false, status: "pending" });
-        }
-        return normalizeTask({ ...raw, id: genId(), dailyActions: Object.keys(dailyActions).length ? dailyActions : (raw.dailyActions || {}) }, state.categories);
-      }).filter((t) => t.name);
-      const newInbox = (Array.isArray(action.inboxItems) ? action.inboxItems : [])
-        .map((raw) => {
-          const text = String(typeof raw === "string" ? raw : (raw?.text || raw?.name || "")).trim();
-          if (!text) return null;
-          const day = String(typeof raw === "object" ? (raw?.day || defaultDay) : defaultDay).trim();
-          return { id: genId(), text, done: false, doneDay: "", day, createdAt };
-        })
-        .filter(Boolean);
-      if (!newTasks.length && !newInbox.length) return state;
-      return updateTimestamp({
-        ...state,
-        tasks: newTasks.length ? [...state.tasks, ...newTasks] : state.tasks,
-        inbox: newInbox.length ? [...newInbox, ...(state.inbox || [])] : state.inbox
-      });
     }
 
     case "editInboxItem": {
@@ -728,7 +666,6 @@ function App() {
   const [highlightedTaskId, setHighlightedTaskId] = useState(null);
   const [confirmState, setConfirmState] = useState(null);
   const [toasts, setToasts] = useState([]);
-  const [backupInfo, setBackupInfo] = useState(null);
 
   const todayColRef = useRef(null);
   const undoStackRef = useRef([]);
@@ -793,7 +730,6 @@ function App() {
     onBackup: (snapshot, reason) => {
       if (!backupOwner) return;
       saveBackup(backupOwner, snapshot, reason);
-      setBackupInfo(loadBackup(backupOwner));
     },
     onNotice: (message) => pushToast(message, "success")
   });
@@ -848,7 +784,6 @@ function App() {
   function recordBackup(snapshot, reason) {
     if (!backupOwner) return;
     saveBackup(backupOwner, snapshot, reason);
-    setBackupInfo(loadBackup(backupOwner));
   }
 
   function askConfirm(config) {
@@ -876,7 +811,6 @@ function App() {
     setAgentLaunch(null);
     setConfirmState(null);
     setToasts([]);
-    setBackupInfo(null);
     setFilterCat("全部");
     setSearchQuery("");
     setDesktopVisibility("active");
@@ -1044,7 +978,6 @@ function App() {
   }, [activateUserSession, loadAuxiliaryData]);
 
   useEffect(() => {
-    setBackupInfo(backupOwner ? loadBackup(backupOwner) : null);
     undoStackRef.current = [];
     redoStackRef.current = [];
   }, [backupOwner]);
@@ -1647,7 +1580,7 @@ function App() {
       pushToast("已撤销智能体刚才的工作台修改", "success");
       return true;
     } catch (err) {
-      pushToast(err?.message || "撤销失败，可前往设置 → 历史版本手动恢复", "error");
+      pushToast(err?.message || "撤销失败，当前已有新的工作台变更", "error");
       return false;
     }
   }, [workspaceUser?.id, sync, pushToast]);
@@ -1968,76 +1901,6 @@ function App() {
     pushToast("备份文件已导出");
   }
 
-  function handleImportFile(event) {
-    const file = event.target.files?.[0];
-    event.target.value = "";
-    if (!file) return;
-    if (file.size > 2 * 1024 * 1024) {
-      pushToast("导入文件不能超过 2 MB", "error");
-      return;
-    }
-    const reader = new FileReader();
-    reader.onerror = () => pushToast("文件读取失败，请重试", "error");
-    reader.onload = (e) => {
-      try {
-        const parsed = JSON.parse(e.target.result);
-        if (!parsed || typeof parsed !== "object" || !Array.isArray(parsed.tasks)) {
-          pushToast("文件结构无效：缺少 tasks 数组，请确认这是本系统导出的 JSON 备份", "error");
-          return;
-        }
-        const imported = normalizeData(parsed);
-        askConfirm({
-          title: "确认覆盖导入工作台数据？",
-          message: `文件包含 ${imported.tasks.length} 项活跃任务、${imported.archivedTasks.length} 项归档记录。导入前系统会自动备份当前数据（并支持撤销）。`,
-          confirmLabel: "确认导入",
-          confirmTone: "danger",
-          onConfirm: () => {
-            recordBackup(dataRef.current, "导入前自动备份");
-            dispatch({ type: "replace", data: imported });
-            setConfirmState(null);
-            pushToast(`已导入 ${imported.tasks.length} 项活跃任务`, "success", { onUndo: makeBoundUndo() });
-          }
-        });
-      } catch {
-        pushToast("文件格式不正确或 JSON 解析失败", "error");
-      }
-    };
-    reader.readAsText(file);
-  }
-
-  function handleRestoreBackup() {
-    const backup = loadBackup(backupOwner);
-    if (!backup?.data) {
-      pushToast("没有可恢复的本机备份", "warning");
-      return;
-    }
-    askConfirm({
-      title: "恢复本机备份",
-      message: `将恢复 ${new Date(backup.savedAt).toLocaleString("zh-CN")} 保存的备份（${backup.reason}），当前数据会被替换。`,
-      confirmLabel: "恢复备份",
-      onConfirm: () => {
-        dispatch({ type: "replace", data: backup.data });
-        setConfirmState(null);
-        pushToast("本机备份已恢复", "success", { onUndo: makeBoundUndo() });
-      }
-    });
-  }
-
-  function handleResetData() {
-    askConfirm({
-      title: "清空当前工作台",
-      message: "所有活跃任务、归档记录和每日计划都会被清空。执行前系统会自动留存一份本机备份。",
-      confirmLabel: "确认清空",
-      confirmTone: "danger",
-      onConfirm: () => {
-        recordBackup(data, "重置前自动备份");
-        dispatch({ type: "replace", data: defaultData() });
-        setConfirmState(null);
-        pushToast("工作台已重置", "warning", { onUndo: makeBoundUndo() });
-      }
-    });
-  }
-
   // ---- Auth Gates ----
   if (authStatus === "loading") return <LoadingScreen />;
   if (authStatus === "unavailable") return <ServiceUnavailableScreen onRetry={() => window.location.reload()} />;
@@ -2292,7 +2155,6 @@ function App() {
       initialTab={settingsTab}
       onTabChange={setSettingsTab}
       sync={sync}
-      backupInfo={backupInfo}
       preferences={preferences}
       onChangePassword={handleChangePassword}
       onCreateAdminUser={handleCreateAdminUser}
@@ -2321,9 +2183,6 @@ function App() {
       }}
       onPullFromCloud={handlePullFromCloud}
       onExportData={handleExportData}
-      onImportFile={handleImportFile}
-      onRestoreBackup={handleRestoreBackup}
-      onResetData={handleResetData}
       onAskConfirm={(cfg) => askConfirm({ ...cfg, onConfirm: async () => { await cfg.onConfirm?.(); setConfirmState(null); } })}
       onToast={pushToast}
       onLogout={handleLogout}
@@ -2343,7 +2202,7 @@ function App() {
     report: { title: "工作汇报", sub: "日报 / 周报 / 月报 · 个人、部门与项目汇总 · AI 润色与钉钉直推" },
     team: { title: "团队总览", sub: isSuperAdmin ? "全公司成员负荷、阻塞与风险穿透" : `${currentUser.departmentName || "本部门"}成员负荷与进展` },
     archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
-    settings: { title: "设置中心", sub: "账号安全、钉钉推送、AI 助手与数据恢复" }
+    settings: { title: "设置中心", sub: isSuperAdmin ? "账号安全、钉钉推送、AI 助手与数据容灾" : "账号安全、钉钉推送与个人偏好" }
   };
 
   const syncMeta = {
@@ -2692,7 +2551,6 @@ function App() {
                 tasks={data.tasks}
                 collabTasks={collabTasks}
                 inbox={data.inbox}
-                categories={data.categories}
                 categoryColors={data.categoryColors}
                 projects={projects}
                 mentionUsers={mentionUsers}
@@ -2704,11 +2562,6 @@ function App() {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "addInboxItem", text, day });
                   pushToast("已加入临时待办（勾选后自动计入汇报）", "success", { onUndo: makeBoundUndo() });
-                }}
-                onAddInboxItemsBatch={(texts, day) => {
-                  if (isReadOnlyWorkspace || !texts?.length) return;
-                  dispatch({ type: "addInboxItemsBatch", texts, day });
-                  pushToast(`已批量加入 ${texts.length} 条临时待办`, "success", { onUndo: makeBoundUndo() });
                 }}
                 onToggleInboxItem={(id) => {
                   if (isReadOnlyWorkspace) return;
@@ -2748,34 +2601,6 @@ function App() {
                 onJumpToNotification={handleJumpToNotification}
                 onCompleteNotification={handleCompleteNotification}
                 onGoToReport={() => { setReportTarget({ scope: "personal", mode: "daily", departmentId: null, projectId: null }); setView("report"); }}
-                onImportTasks={(parsedTasks) => {
-                  if (isReadOnlyWorkspace || !parsedTasks?.length) return;
-                  dispatch({ type: "addTasksBatch", tasks: parsedTasks });
-                  refreshAiStatus().catch(() => {});
-                  pushToast(`已智能创建 ${parsedTasks.length} 项任务并写入排期`, "success", { onUndo: makeBoundUndo() });
-                }}
-                onImportCaptureItems={({ tasks: parsedTasks = [], inboxItems = [] }) => {
-                  if (isReadOnlyWorkspace || (!parsedTasks.length && !inboxItems.length)) return;
-                  dispatch({ type: "importCaptureItems", tasks: parsedTasks, inboxItems, defaultDay: todayKey });
-                  refreshAiStatus().catch(() => {});
-                  const parts = [];
-                  if (inboxItems.length) parts.push(`${inboxItems.length} 条临时待办`);
-                  if (parsedTasks.length) parts.push(`${parsedTasks.length} 项正式任务`);
-                  const suffix = inboxItems.length && !parsedTasks.length
-                    ? "（勾选后自动计入汇报）"
-                    : "并写入排期";
-                  pushToast(`已添加 ${parts.join("、")}${suffix}`, "success", { onUndo: makeBoundUndo() });
-                }}
-                onApplyTodayPlans={(recs, day) => {
-                  if (isReadOnlyWorkspace || !recs?.length) return;
-                  dispatch({
-                    type: "applyDailyPlansBatch",
-                    entries: recs.map((r) => ({ taskId: r.taskId, day, title: r.planTitle, content: r.reason ? `建议理由：${r.reason}` : "" }))
-                  });
-                  refreshAiStatus().catch(() => {});
-                  pushToast(`已将 ${recs.length} 项聚焦行动排入今日计划`, "success", { onUndo: makeBoundUndo() });
-                }}
-                onRefreshAiStatus={() => refreshAiStatus().catch(() => {})}
                 onToast={pushToast}
               />
             ) : null}

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 
-import { extractJsonFromText, localParseNaturalInput, normalizeAiText, normalizeMentionTextToChinese } from "../server/ai-service.js";
+import { extractJsonFromText, normalizeAiText, normalizeMentionTextToChinese } from "../server/ai-service.js";
 import {
   canAccessTeamOverview,
   canAccessUserWorkspace,
@@ -386,24 +386,6 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
     const md = normalizeAiText(qwenBug, { stripMarkdown: false });
     assert.equal(md.includes("\\n"), false);
     assert.ok(md.startsWith("### 工作周报（2026-07-06）\n\n**【本周核心成果】**\n1. **机器人任务**：顺利完成。"));
-  });
-
-  test("localParseNaturalInput resolves Chinese relative dates, priority, project, and @mentions", () => {
-    const res = localParseNaturalInput({
-      text: "下周三前完成朝天宫项目方案终稿，紧急，@zhangsan 一起确认",
-      todayKey: "2026-12-18", // Friday
-      categories: ["日常任务", "紧急任务", "行政商务流程"],
-      projects: [{ id: 7, name: "朝天宫项目" }],
-      mentionUsers: [{ id: 2, username: "zhangsan", displayName: "张三" }]
-    });
-    assert.equal(res.engine, "rules");
-    assert.equal(res.tasks.length, 1);
-    const task = res.tasks[0];
-    assert.equal(task.priority, "高");
-    assert.equal(task.category, "紧急任务");
-    assert.equal(task.projectId, 7);
-    assert.equal(task.deadlineDate, "2026-12-23"); // Next Wednesday
-    assert.equal(task.participants, "@张三");
   });
 
   test("Chinese @mentions insert displayName, resolve adjacent/no-space/legacy mentions, and ignore emails", () => {

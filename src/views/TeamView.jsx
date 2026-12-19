@@ -10,11 +10,11 @@ const TEAM_VIEW_MODE_KEY = "wm_team_view_mode_v1";
 function loadSavedViewMode() {
   try {
     const val = window.localStorage.getItem(TEAM_VIEW_MODE_KEY);
-    if (val === "tree" || val === "list" || val === "cards" || val === "analytics") return val;
+    if (val === "analytics" || val === "tree") return val;
   } catch {
     // ignore storage failures
   }
-  return "tree";
+  return "analytics";
 }
 
 function summarizeMembers(list) {
@@ -321,7 +321,11 @@ export function TeamView({
   const [members, setMembers] = useState([]);
   const [loading, setLoading] = useState(true);
   const [analyticsRefreshTick, setAnalyticsRefreshTick] = useState(0);
-  const [viewMode, setViewMode] = useState(() => initialSaved.viewMode || loadSavedViewMode()); // tree | list | cards | analytics
+  const [viewMode, setViewMode] = useState(() => (
+    initialSaved.viewMode === "analytics" || initialSaved.viewMode === "tree"
+      ? initialSaved.viewMode
+      : loadSavedViewMode()
+  )); // analytics | tree
   const [selectedNode, setSelectedNode] = useState(() => initialSaved.selectedNode || "all"); // all | dept:<id> | exec | unassigned
   const [expandedIds, setExpandedIds] = useState(() => new Set());
   const [collapsedSections, setCollapsedSections] = useState(() => new Set());
@@ -428,12 +432,6 @@ export function TeamView({
   }, [selectedNode, selectedDeptId, fullOrg, members]);
 
   const kpis = useMemo(() => summarizeMembers(scopedMembers), [scopedMembers]);
-
-  const filteredFlat = useMemo(() => {
-    return scopedMembers
-      .filter(matchesFilters)
-      .sort((a, b) => compareMembers(a, b, sortBy));
-  }, [scopedMembers, matchesFilters, sortBy]);
 
   const treeSections = useMemo(() => {
     const rawSections = [];
@@ -670,38 +668,20 @@ export function TeamView({
               <button
                 type="button"
                 role="tab"
-                aria-selected={viewMode === "tree"}
-                className={`segmented-item ${viewMode === "tree" ? "active" : ""}`}
-                onClick={() => changeViewMode("tree")}
-              >
-                <Icon.OrgTree size={13} /> 架构树
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "list"}
-                className={`segmented-item ${viewMode === "list" ? "active" : ""}`}
-                onClick={() => changeViewMode("list")}
-              >
-                <Icon.List size={13} /> 列表视图
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={viewMode === "cards"}
-                className={`segmented-item ${viewMode === "cards" ? "active" : ""}`}
-                onClick={() => changeViewMode("cards")}
-              >
-                <Icon.LayoutGrid size={13} /> 卡片视图
-              </button>
-              <button
-                type="button"
-                role="tab"
                 aria-selected={viewMode === "analytics"}
                 className={`segmented-item ${viewMode === "analytics" ? "active" : ""}`}
                 onClick={() => changeViewMode("analytics")}
               >
                 <Icon.BarChart size={13} /> 领导看板
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === "tree"}
+                className={`segmented-item ${viewMode === "tree" ? "active" : ""}`}
+                onClick={() => changeViewMode("tree")}
+              >
+                <Icon.OrgTree size={13} /> 架构成员树
               </button>
             </div>
 
@@ -795,8 +775,8 @@ export function TeamView({
           <div className="card" style={{ padding: 40, textAlign: "center", color: "var(--ink-muted)" }}>
             正在汇总团队进度…
           </div>
-        ) : viewMode === "tree" ? (
-          /* ===================== Mode 1: Interactive Org Tree + Grouped List ===================== */
+        ) : (
+          /* ===================== Mode 2: Interactive Org Tree + Grouped List ===================== */
           <div className={`org-split-layout ${hasOrgTree ? "" : "single-col"}`}>
             {hasOrgTree ? (
               <aside className="card org-tree-sidebar" aria-label="公司组织架构树">
@@ -929,12 +909,18 @@ export function TeamView({
                   icon={<Icon.Users size={22} />}
                   title="当前筛选下没有匹配的成员"
                   description={activityFilter !== "all" || query ? "试试切换回「全部」筛选或清空搜索关键词。" : "该部门下暂未分配成员。"}
+                  actions={selectedNode !== "all" && (query || activityFilter !== "all") ? (
+                    <button type="button" className="btn btn-secondary" onClick={() => setSelectedNode("all")}>
+                      {isSuperAdmin ? "在全公司成员中查找" : "在全部可见成员中查找"}
+                    </button>
+                  ) : null}
                 />
               ) : (
                 <div className="org-section-list">
                   {treeSections.map((section) => {
                     if (!section.matchedMembers.length) return null;
-                    const collapsed = collapsedSections.has(section.key);
+                    const isFiltering = Boolean(query.trim()) || activityFilter !== "all";
+                    const collapsed = !isFiltering && collapsedSections.has(section.key);
                     const secStats = section.stats;
                     return (
                       <section
@@ -991,105 +977,6 @@ export function TeamView({
                 </div>
               )}
             </div>
-          </div>
-        ) : !filteredFlat.length ? (
-          <EmptyState
-            icon={<Icon.Users size={22} />}
-            title="没有匹配的团队成员"
-            description="试试清空搜索词、切换筛选条件或选择其他部门。"
-          />
-        ) : viewMode === "list" ? (
-          /* ===================== Mode 2: Compact Global Table / List View ===================== */
-          <div className="card org-flat-list-card">
-            <div className="org-flat-list-head">
-              <span>成员与部门 ({filteredFlat.length})</span>
-              <span>当前重点任务</span>
-              <span>今日 / 活跃 / 本周进度 / 状态</span>
-              <span style={{ textAlign: "right" }}>操作</span>
-            </div>
-            <div className="org-member-list">
-              {filteredFlat.map((item) => (
-                <MemberRow
-                  key={item.user.id}
-                  item={item}
-                  currentUserId={currentUser?.id}
-                  showDept
-                  onSelectWorkspace={onSelectWorkspace}
-                />
-              ))}
-            </div>
-          </div>
-        ) : (
-          /* ===================== Mode 3: Rich Card Grid View ===================== */
-          <div className="member-grid">
-            {filteredFlat.map((item) => {
-              const weekPct = item.weekPlanTotal ? Math.round((item.weekPlanDone / item.weekPlanTotal) * 100) : 0;
-              const isSelf = item.user.id === currentUser?.id;
-              const roleTag = roleTagForMember(item.user);
-              return (
-                <div key={item.user.id} className="card member-card">
-                  <div className="member-head">
-                    <Avatar name={item.user.displayName || item.user.username} seed={item.user.username} size={38} />
-                    <div style={{ flex: 1, minWidth: 0 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                        <span style={{ fontWeight: 700, fontSize: 14.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                          {item.user.displayName || item.user.username}
-                        </span>
-                        {roleTag ? <span className={`badge ${roleTag.cls}`}>{roleTag.label}</span> : null}
-                        {isSelf ? <span className="badge badge-active">本人</span> : null}
-                        {item.user.departmentName ? <span className="badge badge-neutral">{item.user.departmentName}</span> : null}
-                        {item.blockedCount > 0 ? <span className="badge badge-blocked tabular">阻塞 {item.blockedCount}</span> : null}
-                        {item.overdueCount > 0 ? <span className="badge badge-high tabular">逾期 {item.overdueCount}</span> : null}
-                      </div>
-                      <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                        @{item.user.username} · {item.updatedAt ? `更新于 ${new Date(item.updatedAt).toLocaleDateString("zh-CN")}` : "尚未同步"}
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="member-metrics tabular">
-                    <div>
-                      <div className="member-metric-val">{item.todayPlanDone}/{item.todayPlanTotal}</div>
-                      <div className="member-metric-label">今日计划</div>
-                    </div>
-                    <div>
-                      <div className="member-metric-val">{item.activeTaskCount}</div>
-                      <div className="member-metric-label">活跃任务</div>
-                    </div>
-                    <div>
-                      <div className="member-metric-val">{item.highPriorityCount}</div>
-                      <div className="member-metric-label">高优先级</div>
-                    </div>
-                  </div>
-
-                  <div>
-                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--ink-muted)", marginBottom: 4 }}>
-                      <span>本周计划完成率</span>
-                      <span className="tabular">{item.weekPlanTotal ? `${item.weekPlanDone}/${item.weekPlanTotal} (${weekPct}%)` : "本周暂无排期"}</span>
-                    </div>
-                    <div className="progress-bar">
-                      <div className={`progress-bar-fill ${weekPct === 100 && item.weekPlanTotal > 0 ? "done" : ""}`} style={{ width: `${weekPct}%` }} />
-                    </div>
-                  </div>
-
-                  <div className="member-tasks-preview">
-                    {!item.topTasks?.length ? (
-                      <div style={{ fontSize: 12, color: "var(--ink-faint)" }}>当前无进行中任务</div>
-                    ) : (item.topTasks || []).map((task) => (
-                      <div key={task.id} className="member-task-line">
-                        <PriorityBadge priority={task.priority} />
-                        {task.blocked ? <span className="badge badge-blocked" style={{ padding: "0 4px", fontSize: 10 }}>阻塞</span> : null}
-                        <span>{task.name}</span>
-                      </div>
-                    ))}
-                  </div>
-
-                  <button type="button" className="btn btn-secondary btn-block" onClick={() => onSelectWorkspace(item.user)}>
-                    进入工作台 <Icon.ArrowRight size={14} />
-                  </button>
-                </div>
-              );
-            })}
           </div>
         )}
       </div>

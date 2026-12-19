@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { CATEGORY_PALETTE, catColor } from "../data.js";
 import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
@@ -54,7 +54,6 @@ export function SettingsView({
   initialTab = null,
   onTabChange,
   sync,
-  backupInfo,
   preferences,
   onChangePassword,
   onCreateAdminUser,
@@ -74,9 +73,6 @@ export function SettingsView({
   onHistoryRestored,
   onPullFromCloud,
   onExportData,
-  onImportFile,
-  onRestoreBackup,
-  onResetData,
   onAskConfirm,
   onToast,
   onLogout
@@ -118,8 +114,6 @@ export function SettingsView({
   const [showResetPw, setShowResetPw] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
 
-  const fileRef = useRef(null);
-
   const tabs = useMemo(() => [
     { key: "account", label: "账号与安全", icon: <Icon.Shield size={15} /> },
     { key: "appearance", label: "外观与快捷键", icon: <Icon.Sliders size={15} /> },
@@ -128,7 +122,7 @@ export function SettingsView({
     ...(isSuperAdmin ? [{ key: "ai", label: "AI 助手配置", icon: <Icon.Sparkles size={15} /> }] : []),
     ...(isSuperAdmin ? [{ key: "org", label: "部门架构", icon: <Icon.Building size={15} /> }] : []),
     ...(isAdmin ? [{ key: "users", label: "团队账号", icon: <Icon.Users size={15} /> }] : []),
-    { key: "data", label: "数据与历史恢复", icon: <Icon.History size={15} /> }
+    ...(isSuperAdmin ? [{ key: "data", label: "数据容灾", icon: <Icon.History size={15} /> }] : [])
   ], [isSuperAdmin, isAdmin]);
 
   useEffect(() => {
@@ -736,10 +730,10 @@ export function SettingsView({
               </>
             ) : null}
 
-            {tab === "data" ? (
+            {tab === "data" && isSuperAdmin ? (
               <>
                 <div className="card">
-                  <div className="card-header"><div className="card-title"><Icon.Cloud size={15} /> 云端同步状态</div></div>
+                  <div className="card-header"><div className="card-title"><Icon.Cloud size={15} /> 云端同步与只读导出（仅超级管理员可见）</div></div>
                   <div className="card-body">
                     <div className="setting-row">
                       <div>
@@ -752,57 +746,26 @@ export function SettingsView({
                         <Icon.Refresh size={14} /> 从服务端强制刷新
                       </button>
                     </div>
+
+                    <div className="setting-row">
+                      <div>
+                        <div className="setting-row-title">只读 JSON 数据导出</div>
+                        <div className="setting-row-desc">导出当前工作台完整 JSON 用于线下归档或排障（不支持覆写导入，避免破坏多人协作记录）</div>
+                      </div>
+                      <button type="button" className="btn btn-secondary" onClick={onExportData}>
+                        <Icon.Download size={14} /> 导出 JSON
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                {/* Cloud Version History ("时光机") */}
+                {/* Cloud Version History (Super-Admin Disaster Recovery) */}
                 <SettingsHistoryPanel
                   workspaceId={workspaceId}
                   onRestored={onHistoryRestored}
                   onAskConfirm={onAskConfirm}
                   onToast={onToast}
                 />
-
-                <div className="card">
-                  <div className="card-header"><div className="card-title"><Icon.Download size={15} /> 导入导出与本地安全备份</div></div>
-                  <div className="card-body">
-                    <div className="setting-row">
-                      <div>
-                        <div className="setting-row-title">JSON 数据导出 / 导入</div>
-                        <div className="setting-row-desc">随时导出完整个人数据作为离线归档；导入前会自动保留一份本机备份</div>
-                      </div>
-                      <div style={{ display: "flex", gap: 8 }}>
-                        <button type="button" className="btn btn-secondary" onClick={onExportData}><Icon.Download size={14} /> 导出</button>
-                        <button type="button" className="btn btn-secondary" onClick={() => fileRef.current?.click()}><Icon.Upload size={14} /> 导入</button>
-                        <input ref={fileRef} type="file" accept=".json" style={{ display: "none" }} onChange={onImportFile} />
-                      </div>
-                    </div>
-
-                    <div className="setting-row">
-                      <div>
-                        <div className="setting-row-title">最近本机自动备份</div>
-                        <div className="setting-row-desc">
-                          {backupInfo
-                            ? `${new Date(backupInfo.savedAt).toLocaleString("zh-CN")} · ${backupInfo.reason}`
-                            : "当前工作台暂无本机备份"}
-                        </div>
-                      </div>
-                      <button type="button" className="btn btn-secondary" disabled={!backupInfo} onClick={onRestoreBackup}>
-                        <Icon.RotateCcw size={14} /> 恢复备份
-                      </button>
-                    </div>
-
-                    <div className="setting-row">
-                      <div>
-                        <div className="setting-row-title" style={{ color: "var(--danger-text)" }}>清空当前工作台</div>
-                        <div className="setting-row-desc">清空所有活跃任务与归档记录（执行前会自动留存一份本机备份）</div>
-                      </div>
-                      <button type="button" className="btn btn-danger" onClick={onResetData}>
-                        <Icon.Trash size={14} /> 重置数据
-                      </button>
-                    </div>
-                  </div>
-                </div>
               </>
             ) : null}
           </div>

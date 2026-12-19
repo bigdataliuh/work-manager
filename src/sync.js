@@ -528,24 +528,12 @@ export async function streamAgentChat({ conversationId = "", message, context = 
   }
 }
 
-export async function aiParseInput(payload, { signal } = {}) {
-  return request("/ai/parse-input", { method: "POST", body: JSON.stringify(payload), signal });
-}
-
 export async function aiBreakdownTask(payload, { signal } = {}) {
   return request("/ai/breakdown", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
-export async function aiExtractMeeting(payload, { signal } = {}) {
-  return request("/ai/extract-meeting", { method: "POST", body: JSON.stringify(payload), signal });
-}
-
 export async function aiPolishReport(payload, { signal } = {}) {
   return request("/ai/polish-report", { method: "POST", body: JSON.stringify(payload), signal });
-}
-
-export async function aiPlanToday(payload, { signal } = {}) {
-  return request("/ai/plan-today", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
 export async function listMentionUsers() {

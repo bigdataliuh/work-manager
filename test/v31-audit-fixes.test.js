@@ -7,12 +7,6 @@ import {
   AI_PROVIDER_PRESETS,
   buildReportPolishSystemPrompt,
   extractJsonFromText,
-  extractParsedTaskArray,
-  filterGroundedParticipants,
-  inferCaptureKind,
-  localParseNaturalInput,
-  localPlanToday,
-  pickDefaultCategory,
   validateSafeAiBaseUrl
 } from "../server/ai-service.js";
 import {
@@ -20,7 +14,6 @@ import {
   buildAgentToolDefinitions,
   createStreamRoundAccumulator
 } from "../server/ai-agent.js";
-import { detectSmartCaptureIntent, splitCaptureLines } from "../src/smartCapture.js";
 import { getHierarchyRank, readSessionCookie } from "../server/auth-repository.js";
 import {
   beijingDateKeyFromValue,
@@ -214,26 +207,6 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.deepEqual([...resolveMentionedUsers("请@李四查看", serverIndex).keys()], []);
   });
 
-  test("localParseNaturalInput rejects invalid calendar dates and rolls over Dec->Jan year cleanly", () => {
-    const invalidDateRes = localParseNaturalInput({
-      text: "99月99日交付方案",
-      todayKey: "2026-12-18"
-    });
-    assert.equal(invalidDateRes.tasks[0].deadlineDate, "");
-
-    const feb30Res = localParseNaturalInput({
-      text: "2月30日前提交合同",
-      todayKey: "2026-02-10"
-    });
-    assert.equal(feb30Res.tasks[0].deadlineDate, "");
-
-    const rolloverRes = localParseNaturalInput({
-      text: "1月5日前完成年度预算",
-      todayKey: "2026-12-28"
-    });
-    assert.equal(rolloverRes.tasks[0].deadlineDate, "2027-01-05");
-  });
-
   test("date-utils validates strict calendar days, clamps ints, and clips Unicode/emoji without splitting surrogates", () => {
     assert.equal(isValidIsoDay("2026-02-28"), true);
     assert.equal(isValidIsoDay("2026-02-29"), false);
@@ -289,51 +262,6 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.match(weekly.text, /寄出南京文旅项目合同原件/);
   });
 
-  test("localParseNaturalInput splits multi-line pasted lists cleanly while preserving single-line behavior", () => {
-    const multi = localParseNaturalInput({
-      text: "1. 明天上午核对预算表，高优\n2. 12月25日前找@张三确认合同\n- 报销单找财务盖章",
-      todayKey: "2026-12-19",
-      categories: ["项目推进", "商务行政", "日常事务"],
-      mentionUsers: [{ id: 1, username: "zhangsan", displayName: "张三" }]
-    });
-    assert.equal(multi.engine, "rules");
-    assert.equal(multi.tasks.length, 3);
-    assert.equal(multi.tasks[0].priority, "高");
-    assert.equal(multi.tasks[0].deadlineDate, "2026-12-20");
-    assert.equal(multi.tasks[1].deadlineDate, "2026-12-25");
-    assert.equal(multi.tasks[1].participants, "@张三");
-    assert.equal(multi.tasks[2].category, "商务行政");
-  });
-
-  test("localPlanToday prioritizes overdue, blocked, due-soon, and unscheduled tasks accurately", () => {
-    const res = localPlanToday({
-      todayKey: "2026-12-19",
-      tasks: [
-        { id: "t-done", name: "已完结任务", status: "已完成", priority: "高", dailyActions: {} },
-        { id: "t-scheduled", name: "今日已排期高优", status: "进行中", priority: "高", deadlineMode: "date", deadlineDate: "2026-12-20", dailyActions: { "2026-12-19": [{ title: "已排", status: "pending" }] } },
-        { id: "t-overdue", name: "逾期方案交付", status: "进行中", priority: "中", deadlineMode: "date", deadlineDate: "2026-12-17", dailyActions: {} },
-        { id: "t-blocked", name: "合同法务审批", status: "进行中", priority: "中", blocked: true, blockerReason: "等法务确认条款", dailyActions: {} },
-        { id: "t-past", name: "展陈素材整理", status: "进行中", priority: "低", dailyActions: {} }
-      ],
-      pastUnfinished: [
-        { taskId: "t-past", taskName: "展陈素材整理", day: "2026-12-17", title: "补齐三楼高清扫描图" }
-      ]
-    });
-
-    assert.equal(res.engine, "rules");
-    assert.equal(res.recommendations.some((r) => r.taskId === "t-done"), false);
-    assert.equal(res.recommendations[0].taskId, "t-overdue");
-    assert.equal(res.recommendations[0].priorityTag, "逾期必做");
-    assert.equal(res.recommendations[1].taskId, "t-blocked");
-    assert.equal(res.recommendations[1].priorityTag, "解除阻塞");
-    const pastRec = res.recommendations.find((r) => r.taskId === "t-past");
-    assert.equal(pastRec?.planTitle, "补齐三楼高清扫描图");
-    assert.equal(pastRec?.priorityTag, "顺延收尾");
-    assert.equal(res.recommendations.some((r) => r.taskId === "t-scheduled"), false);
-    assert.match(res.greetingAdvice, /1 项已逾期/);
-    assert.match(res.greetingAdvice, /1 项阻塞中/);
-  });
-
   test("buildReportPolishSystemPrompt adapts to personal vs aggregate department/project scope", () => {
     const deptPrompt = buildReportPolishSystemPrompt({ scope: "department", scopeLabel: "部门/团队", mode: "weekly" });
     assert.match(deptPrompt, /跨人合并去重/);
@@ -344,21 +272,6 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(personalPrompt.includes("跨人合并去重"), false);
   });
 
-  test("detectSmartCaptureIntent stays silent on simple todos and triggers on structured cues or multiline pastes", () => {
-    assert.equal(detectSmartCaptureIntent("寄合同给财务").shouldSuggest, false);
-    assert.equal(detectSmartCaptureIntent("回复王总邮件").shouldSuggest, false);
-    assert.equal(detectSmartCaptureIntent("发资料到 finance@jswc.cn").shouldSuggest, false);
-
-    const rich = detectSmartCaptureIntent("下周三前找@张三核对预算表，高优");
-    assert.equal(rich.shouldSuggest, true);
-    assert.deepEqual(rich.signals, ["时间/截止日", "@同事", "优先级"]);
-
-    const multi = detectSmartCaptureIntent("1. 整理合同\n2. 约客户评审");
-    assert.equal(multi.shouldSuggest, true);
-    assert.equal(multi.multilineCount, 2);
-    assert.deepEqual(splitCaptureLines("1. 整理合同\n- 约客户评审"), ["整理合同", "约客户评审"]);
-  });
-
   test("defensive guards prevent crashes on malformed dates, null payloads, prototype keys, and incomplete plan items", () => {
     // 1. Strict ISO day validation blocks untrimmed strings & 1-element arrays
     assert.equal(isValidIsoDay(" 2026-04-01 "), false);
@@ -366,16 +279,7 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(shiftIsoDay(["2026-04-01"], 1), "");
     assert.equal(diffIsoDays(["2026-04-01"], "2026-04-02"), 0);
 
-    // 2. localPlanToday handles non-arrays and null elements safely
-    const planNulls = localPlanToday({
-      todayKey: "2026-12-19",
-      tasks: [null, undefined, { id: "t1", name: "有效任务", status: "进行中", priority: "高" }],
-      pastUnfinished: null
-    });
-    assert.equal(planNulls.recommendations.length, 1);
-    assert.equal(localPlanToday({ todayKey: "2026-12-19", tasks: "bad", pastUnfinished: 123 }).recommendations.length, 0);
-
-    // 3. Report polish prompt ignores Object.prototype keys
+    // 2. Report polish prompt ignores Object.prototype keys
     const protoPrompt = buildReportPolishSystemPrompt({ style: "constructor", scope: "personal" });
     assert.equal(protoPrompt.includes("[native code]"), false);
 
@@ -557,113 +461,35 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     }
   });
 
-  test("extractJsonFromText and extractParsedTaskArray handle think tags, prose braces, arrays, and alternate task shapes", () => {
+  test("extractJsonFromText handles think tags, prose braces, and JSON arrays cleanly", () => {
     const withThink = '<think>用户提到{文旅}，需要输出JSON</think>\n{"summary":"ok","tasks":[{"name":"跟文旅事业部开会"}]}';
     assert.deepEqual(extractJsonFromText(withThink), { summary: "ok", tasks: [{ name: "跟文旅事业部开会" }] });
 
     const proseArray = '解析结果如下：\n[{"name":"任务A"},{"title":"任务B"}]\n以上。';
     const parsedArr = extractJsonFromText(proseArray);
     assert.equal(Array.isArray(parsedArr), true);
-    assert.equal(extractParsedTaskArray(parsedArr).length, 2);
+    assert.equal(parsedArr.length, 2);
 
-    const proseBrace = '提示：字段名遵循 {tasks} 约定\n{"items":[{"name":"核对合同"}]}';
-    assert.deepEqual(extractParsedTaskArray(extractJsonFromText(proseBrace)), [{ name: "核对合同" }]);
-
-    assert.deepEqual(extractParsedTaskArray({ task: { name: "单条包装" } }), [{ name: "单条包装" }]);
-    assert.deepEqual(extractParsedTaskArray({ title: "单条根对象", priority: "中" }), [{ title: "单条根对象", priority: "中" }]);
-    assert.deepEqual(extractParsedTaskArray({ data: { tasks: [{ name: "嵌套data" }] } }), [{ name: "嵌套data" }]);
+    const proseBrace = '提示：字段名遵循 {items} 约定\n{"items":[{"name":"核对合同"}]}';
+    assert.deepEqual(extractJsonFromText(proseBrace), { items: [{ name: "核对合同" }] });
   });
 
-  test("localParseNaturalInput avoids urgent default category for normal tasks and distinguishes parse_failed fallback copy", () => {
-    const urgentFirstCats = ["紧急任务", "日常任务", "临时事项", "行政商务流程"];
-    assert.equal(pickDefaultCategory(urgentFirstCats, "中"), "日常任务");
-    assert.equal(pickDefaultCategory(urgentFirstCats, "高"), "紧急任务");
-    assert.equal(pickDefaultCategory(["紧急任务", "项目推进"], "中"), "项目推进");
+  test("streamlined architecture guards: legacy single-point AI routes removed and state history restricted to super-admin", () => {
+    const serverIndex = fs.readFileSync(path.resolve("server/index.js"), "utf8");
+    assert.equal(serverIndex.includes('"/api/ai/parse-input"'), false);
+    assert.equal(serverIndex.includes('"/api/ai/extract-meeting"'), false);
+    assert.equal(serverIndex.includes('"/api/ai/plan-today"'), false);
+    assert.equal(serverIndex.includes('"/api/ai/breakdown"'), true);
+    assert.equal(serverIndex.includes('"/api/ai/polish-report"'), true);
+    assert.equal(serverIndex.includes('"/api/ai/agent/chat"'), true);
+    assert.match(serverIndex, /app\.get\("\/api\/state\/history",\s*requireAuth,\s*requireSuperAdmin/);
+    assert.match(serverIndex, /app\.get\("\/api\/state\/history\/:revision",\s*requireAuth,\s*requireSuperAdmin/);
 
-    const normal = localParseNaturalInput({
-      text: "周二跟文旅事业部开会",
-      todayKey: "2026-12-19",
-      categories: urgentFirstCats,
-      fallbackReason: "parse_failed"
-    });
-    assert.equal(normal.engine, "rules");
-    assert.equal(normal.tasks[0].priority, "中");
-    assert.equal(normal.tasks[0].category, "日常任务");
-    assert.equal(normal.tasks[0].deadlineDate, "2026-12-22");
-    assert.equal(normal.summary.includes("API Key"), false);
-    assert.match(normal.summary, /格式异常.*兜底/);
-
-    const urgent = localParseNaturalInput({
-      text: "紧急：周二跟文旅事业部开会",
-      todayKey: "2026-12-19",
-      categories: urgentFirstCats
-    });
-    assert.equal(urgent.tasks[0].priority, "高");
-    assert.equal(urgent.tasks[0].category, "紧急任务");
-    assert.match(urgent.summary, /管理员在设置中心配置大模型/);
-
-    const multiFallback = localParseNaturalInput({
-      text: "1. 周二跟文旅事业部开会\n2. 周三核对预算",
-      todayKey: "2026-12-19",
-      categories: urgentFirstCats,
-      fallbackReason: "parse_failed"
-    });
-    assert.equal(multiFallback.tasks.length, 2);
-    assert.equal(multiFallback.tasks[0].category, "日常任务");
-    assert.equal(multiFallback.summary.includes("配置大模型"), false);
-    assert.match(multiFallback.summary, /格式异常.*兜底/);
-  });
-
-  test("filterGroundedParticipants strips phantom department-wide @mentions while keeping explicitly referenced colleagues", () => {
-    const users = [
-      { id: 1, username: "liuxiaojian", displayName: "刘晓剑", departmentName: "文旅事业部" },
-      { id: 2, username: "zhangchangjian", displayName: "张昌健", departmentName: "文旅事业部" },
-      { id: 3, username: "zhangxiaoyue", displayName: "张萧月", departmentName: "文旅事业部" },
-      { id: 4, username: "mipeng", displayName: "米鹏", departmentName: "文旅事业部" },
-      { id: 5, username: "admin", displayName: "刘昊", departmentName: "数智拓展" },
-      { id: 6, username: "zoukexuan", displayName: "邹可萱", departmentName: "数智拓展" }
-    ];
-
-    assert.equal(
-      filterGroundedParticipants("@刘晓剑 @张昌健 @张萧月 @米鹏", "周二跟文旅事业部开会", users),
-      ""
-    );
-    assert.equal(
-      filterGroundedParticipants("@刘昊 @米鹏", "周二找刘总开会", users),
-      "@刘昊"
-    );
-    assert.equal(
-      filterGroundedParticipants("@邹可萱 @米鹏", "周二找可萱核对数据", users),
-      "@邹可萱"
-    );
-    assert.equal(
-      filterGroundedParticipants("@邹可萱", "周二 @zoukexuan 一起确认", users),
-      "@邹可萱"
-    );
-  });
-
-  test("inferCaptureKind and localParseNaturalInput classify lightweight one-offs as inbox with scheduled day and complex work as task", () => {
-    const meeting = localParseNaturalInput({
-      text: "周二跟文旅事业部开会",
-      todayKey: "2026-12-19",
-      categories: ["紧急任务", "日常任务"]
-    });
-    assert.equal(meeting.tasks[0].kind, "inbox");
-    assert.equal(meeting.tasks[0].day, "2026-12-22");
-
-    const formal = localParseNaturalInput({
-      text: "下周三前完成朝天宫项目方案评审",
-      todayKey: "2026-12-19",
-      categories: ["紧急任务", "日常任务"],
-      projects: [{ id: 7, name: "朝天宫项目" }]
-    });
-    assert.equal(formal.tasks[0].kind, "task");
-    assert.equal(formal.tasks[0].day, "2026-12-23");
-
-    assert.equal(inferCaptureKind({ kind: "inbox", projectId: 7 }, "项目会"), "inbox");
-    assert.equal(inferCaptureKind({ kind: "task" }, "开个短会"), "task");
-    assert.equal(inferCaptureKind({ name: "下午寄快递", priority: "中", dailyPlans: [{ day: "2026-12-19", title: "寄快递" }] }), "inbox");
-    assert.equal(inferCaptureKind({ name: "多天推进", priority: "中", dailyPlans: [{ day: "2026-12-19", title: "第一步" }, { day: "2026-12-20", title: "第二步" }] }), "task");
+    const teamView = fs.readFileSync(path.resolve("src/views/TeamView.jsx"), "utf8");
+    assert.equal(teamView.includes('viewMode === "list"'), false);
+    assert.equal(teamView.includes('viewMode === "cards"'), false);
+    assert.equal(teamView.includes('viewMode === "analytics"'), true);
+    assert.equal(teamView.includes('viewMode === "tree"'), true);
   });
 
   test("buildLeadershipDashboardPayload aggregates company department highlights + next-week milestones and department per-member weekly schedules", () => {
