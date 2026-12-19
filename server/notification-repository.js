@@ -426,6 +426,28 @@ export async function createMentionNotifications(connection, { actorUserId, work
   return insertNotifications(connection, pending);
 }
 
+export async function createTaskAssignmentNotification(
+  connection,
+  { actorUserId, targetUserId, taskId, taskName, description = "", actorName = "" }
+) {
+  const recipientId = Number(targetUserId);
+  const senderId = Number(actorUserId);
+  if (!Number.isInteger(recipientId) || recipientId <= 0 || recipientId === senderId) return [];
+  const safeTitle = clip(taskName || "新指派任务", 255);
+  const prefix = actorName ? `${actorName} 指派给你：` : "新指派任务：";
+  const body = description ? `${prefix}${clip(description, 400)}` : `${actorName || "主管"} 指派了一项新任务给你`;
+  return insertNotifications(connection, [{
+    recipientUserId: recipientId,
+    actorUserId: senderId,
+    workspaceUserId: recipientId,
+    sourceType: "task",
+    sourceKey: `${recipientId}:task:${taskId}:assigned`,
+    sourceTitle: safeTitle,
+    sourceContent: body,
+    sourceMeta: "任务指派"
+  }]);
+}
+
 export async function createCommentNotifications(
   connection,
   { commentId, actorUserId, workspaceUserId, taskId, taskName, content, allowedRecipientIds = null }

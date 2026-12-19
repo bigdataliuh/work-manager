@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, formatDateInput, getCellItems, isValidDayKey } from "../data.js";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, formatDateInput, formatRecurrenceLabel, getCellItems, isValidDayKey } from "../data.js";
 import { appendUserMention, findMentionedUsers, removeUserMention } from "../mentions.js";
-import { addTaskComment, getCollabItem, patchCollabTask, saveCollabTaskPlans } from "../sync.js";
+import { addTaskComment, getCollabItem, joinCollabTask, patchCollabTask, saveCollabTaskPlans } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
@@ -24,7 +24,7 @@ export function CollabDetailDrawer({
   currentUser,
   projects,
   onClose,
-  onClaimToMyToday,
+  onCollabJoined,
   onCompleteNotification,
   onOpenOwnerWorkspace,
   onOpenFullEdit,
@@ -35,6 +35,7 @@ export function CollabDetailDrawer({
   const [error, setError] = useState("");
   const [detail, setDetail] = useState(null);
   const [savingTask, setSavingTask] = useState(false);
+  const [joiningCollab, setJoiningCollab] = useState(false);
   const [conflictTask, setConflictTask] = useState(null);
 
   // Co-edit inline controls
@@ -305,15 +306,45 @@ export function CollabDetailDrawer({
       width={640}
       footer={task ? (
         <>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
-            {!isOwnTask ? (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                onClick={() => onClaimToMyToday?.({ task, owner, day: target?.day })}
-              >
-                <Icon.Plus size={14} /> 认领到我的今日排期
-              </button>
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {!isOwnTask && !detail?.archived ? (
+              detail?.viaParticipant ? (
+                <span className="badge badge-done" style={{ height: 28, padding: "0 10px" }}>
+                  <Icon.Check size={12} /> 已在我的「同事协同」中同步
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-sm"
+                  disabled={joiningCollab}
+                  onClick={async () => {
+                    if (joiningCollab || !owner?.id || !task?.id) return;
+                    setJoiningCollab(true);
+                    try {
+                      const res = await joinCollabTask({
+                        workspaceUserId: owner.id,
+                        taskId: task.id,
+                        todayKey,
+                        addTodayPlan: false
+                      });
+                      setDetail((prev) => (prev ? {
+                        ...prev,
+                        task: res.task || prev.task,
+                        viaParticipant: true,
+                        canCoEdit: true
+                      } : prev));
+                      onCollabJoined?.({ workspaceUserId: owner.id, taskId: task.id });
+                      onToast?.("已加入协作者，该任务将实时同步到你的「同事协同」", "success");
+                    } catch (err) {
+                      onToast?.(err?.message || "加入协作失败", "error");
+                    } finally {
+                      setJoiningCollab(false);
+                    }
+                  }}
+                >
+                  <Icon.Users size={13} /> {joiningCollab ? "加入中…" : "加入协作（同步到我的工作台）"}
+                </button>
+              )
             ) : null}
             {notification && !notification.completedAt ? (
               <button
@@ -434,6 +465,7 @@ export function CollabDetailDrawer({
               </span>
             ) : null}
             {task.blocked ? <span className="badge badge-blocked"><Icon.AlertOctagon size={11} /> 阻塞中</span> : null}
+            {task.recurrence ? <span className="badge badge-neutral">↻ {formatRecurrenceLabel(task.recurrence)}</span> : null}
             <DeadlineChip task={task} todayKey={todayKey} />
             {canCoEdit && !editingMeta ? (
               <button

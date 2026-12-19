@@ -81,7 +81,8 @@ export function AnalyticsPanel({
       if (hideBlankMembers) {
         const items = weekTab === "nextWeek" ? (m.nextWeekItems || []) : (m.thisWeekItems || []);
         const ongoing = weekTab === "thisWeek" ? (m.ongoingTasks || []) : [];
-        if (!items.length && !ongoing.length) return false;
+        const collabs = weekTab === "thisWeek" ? (m.collabTasks || []) : [];
+        if (!items.length && !ongoing.length && !collabs.length) return false;
       }
       return true;
     });
@@ -353,8 +354,9 @@ export function AnalyticsPanel({
             const u = row.user || {};
             const items = isThisWeek ? (row.thisWeekItems || []) : (row.nextWeekItems || []);
             const ongoing = isThisWeek ? (row.ongoingTasks || []) : [];
+            const collabs = isThisWeek ? (row.collabTasks || []) : [];
             const doneCnt = items.filter((it) => it.done).length;
-            const isEmpty = !items.length && !ongoing.length;
+            const isEmpty = !items.length && !ongoing.length && !collabs.length;
 
             return (
               <div key={u.id} className={`card leader-member-row ${isEmpty ? "is-empty" : ""}`}>
@@ -373,7 +375,11 @@ export function AnalyticsPanel({
                   <div className="leader-member-status">
                     {!items.length ? (
                       <span className="badge badge-neutral">
-                        {ongoing.length > 0 ? `进行中 ${ongoing.length} 项` : (isThisWeek ? "本周暂无排期" : "下周暂未排期")}
+                        {ongoing.length > 0
+                          ? `进行中 ${ongoing.length} 项`
+                          : collabs.length > 0
+                            ? `参与协同 ${collabs.length} 项`
+                            : (isThisWeek ? "本周暂无排期" : "下周暂未排期")}
                       </span>
                     ) : isThisWeek ? (
                       <span className={`badge tabular ${doneCnt === items.length ? "badge-done" : "badge-active"}`}>
@@ -419,7 +425,9 @@ export function AnalyticsPanel({
                           >
                             <span className={`leader-item-mark ${it.done ? "done" : ""}`}>{it.done ? "✓" : "○"}</span>
                             <span className="leader-item-day tabular">{it.weekday || fmtShortDay(it.day)}</span>
-                            <span className={`leader-item-task ${it.isInbox ? "inbox" : ""}`}>{it.taskName}</span>
+                            <span className={`leader-item-task ${it.isInbox ? "inbox" : ""}`}>
+                              {it.isRecurring ? "↻ " : ""}{it.taskName}
+                            </span>
                             {showText ? <span className="leader-item-text">{it.text}</span> : null}
                           </div>
                         );
@@ -442,6 +450,25 @@ export function AnalyticsPanel({
                           >
                             <span>{ot.name}</span>
                             {ot.deadlineDate ? <small className="tabular">截止 {fmtShortDay(ot.deadlineDate)}</small> : null}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {collabs.length > 0 ? (
+                    <div className={`leader-ongoing-strip ${(items.length > 0 || ongoing.length > 0) ? "has-items" : ""}`}>
+                      <span className="leader-ongoing-label">参与协同：</span>
+                      <div className="leader-ongoing-chips">
+                        {collabs.map((ct) => (
+                          <button
+                            key={`${ct.workspaceUserId}:${ct.taskId}`}
+                            type="button"
+                            className="leader-ongoing-chip"
+                            onClick={() => onOpenCollabTask?.({ workspaceUserId: ct.workspaceUserId, taskId: ct.taskId, day: null })}
+                          >
+                            <span>{ct.name}</span>
+                            <small>发起：{ct.ownerName}</small>
                           </button>
                         ))}
                       </div>

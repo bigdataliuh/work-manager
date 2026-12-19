@@ -4,6 +4,7 @@ import {
   collectUnfinishedPastPlans,
   diffDays,
   formatDateInput,
+  formatRecurrenceLabel,
   getCellItems,
   getGreeting,
   shiftDayKey
@@ -59,6 +60,7 @@ export function TodayView({
   isImpersonating = false,
   readOnly = false,
   tasks,
+  collabTasks = [],
   inbox = [],
   categories = [],
   categoryColors,
@@ -80,6 +82,7 @@ export function TodayView({
   onCarryOverAll,
   onArchiveTask,
   onOpenTask,
+  onOpenCollabTask,
   onOpenPlanDrawer,
   onCreateTask,
   onLoadSample,
@@ -1332,6 +1335,7 @@ export function TodayView({
                             <span className="pill-dot" style={{ background: catColor(task.category, categoryColors) }} />
                             <span className="today-task-name">{task.name}</span>
                             <PriorityBadge priority={task.priority} />
+                            {task.recurrence ? <span className="badge badge-neutral">↻ {formatRecurrenceLabel(task.recurrence)}</span> : null}
                             {task.blocked ? <span className="badge badge-blocked"><Icon.AlertOctagon size={11} /> 阻塞</span> : null}
                             {project ? (
                               <span className="badge-project">
@@ -1425,6 +1429,52 @@ export function TodayView({
                 </div>
               ) : null}
             </div>
+
+            {/* True Single-Source Collaboration Reference Card (Zero Cloning!) */}
+            {Array.isArray(collabTasks) && collabTasks.length > 0 ? (
+              <div className="card" style={{ marginTop: 14 }}>
+                <div className="card-header">
+                  <div className="card-title">
+                    <Icon.Users size={15} style={{ color: "var(--accent)" }} />
+                    <span>我参与的同事协同</span>
+                  </div>
+                  <span className="badge badge-active tabular">{collabTasks.length}</span>
+                </div>
+                <div className="card-body" style={{ paddingTop: 6, paddingBottom: 6 }}>
+                  {collabTasks.map((ct) => {
+                    const ownerLabel = ct.workspaceUser?.displayName || ct.workspaceUser?.username || "同事";
+                    const todayList = Array.isArray(ct.todayItems) ? ct.todayItems : [];
+                    return (
+                      <div
+                        key={`${ct.workspaceUser?.id}:${ct.id}`}
+                        className="side-list-item"
+                        style={{ padding: "10px 6px" }}
+                        onClick={() => onOpenCollabTask?.({ workspaceUserId: ct.workspaceUser?.id, taskId: ct.id, day: todayList.length ? todayKey : null })}
+                      >
+                        <div style={{ minWidth: 0, flex: 1 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className="side-list-title" style={{ margin: 0 }}>{ct.name}</span>
+                            <PriorityBadge priority={ct.priority} />
+                            {ct.recurrence ? <span className="badge badge-neutral">↻ {formatRecurrenceLabel(ct.recurrence)}</span> : null}
+                            {ct.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
+                            <DeadlineChip task={ct} todayKey={todayKey} />
+                          </div>
+                          <div className="side-list-sub" style={{ marginTop: 3 }}>
+                            发起：{ownerLabel}
+                            {ct.status ? ` · ${ct.status}` : ""}
+                            {todayList.length > 0 ? ` · 今日 ${todayList.filter((i) => i.done).length}/${todayList.length} 项` : ""}
+                            {ct.checklistTotal > 0 ? ` · 清单 ${ct.checklistDone}/${ct.checklistTotal}` : ""}
+                          </div>
+                        </div>
+                        <span className="btn btn-ghost btn-sm" style={{ flexShrink: 0, height: 24, fontSize: 11.5 }}>
+                          共编 →
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            ) : null}
           </div>
 
           {/* Right rail: Open @ Mentions (own workspace only) + Deadline alerts */}

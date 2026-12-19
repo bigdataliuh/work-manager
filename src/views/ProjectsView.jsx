@@ -8,7 +8,7 @@ import {
   setProjectMembers,
   updateProject
 } from "../sync.js";
-import { CATEGORIES, PRIORITY_OPTIONS, shiftDayKey } from "../data.js";
+import { CATEGORIES, PRIORITY_OPTIONS, formatRecurrenceLabel, shiftDayKey } from "../data.js";
 import { Checkbox, CustomDatePicker, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { MentionInput } from "../components/MentionInput.jsx";
@@ -773,6 +773,9 @@ export function ProjectsView({
                                     <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap", marginBottom: 6 }}>
                                       {!task.archived && task.blocked && task.status !== "已完成" ? (
                                         <span className="badge badge-blocked"><Icon.AlertOctagon size={11} /> 阻塞</span>
+                                      ) : null}
+                                      {!task.archived && task.recurrence ? (
+                                        <span className="badge badge-neutral">↻ {formatRecurrenceLabel(task.recurrence)}</span>
                                       ) : null}
                                       {task.archived ? <span className="badge badge-done">已归档</span> : null}
                                       {!task.archived && task.status === "已搁置" ? <StatusBadge status="已搁置" /> : null}

@@ -58,6 +58,8 @@ import {
   ensureCollabSchema,
   getCollabTaskDetail,
   getProjectBoard,
+  joinCollabTaskParticipant,
+  listMyCollabTasks,
   listTaskComments,
   verifyCollabTaskAccess
 } from "./collab-repository.js";
@@ -115,6 +117,7 @@ import {
 } from "./state-repository.js";
 import { getLeadershipDashboard } from "./leadership-repository.js";
 import {
+  createAssignedTaskRelational,
   createProjectTaskRelational,
   ensureTaskSchema,
   getAnalyticsOverview,
@@ -1333,6 +1336,77 @@ app.get("/api/collab/item", requireAuth, async (request, response, next) => {
     if (error?.code === "INVALID_TARGET") { response.status(400).json({ message: error.message }); return; }
     if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
     if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.get("/api/collab/my-tasks", requireAuth, async (request, response, next) => {
+  try {
+    const result = await listMyCollabTasks(request.user, {
+      workspaceUserId: request.query.workspaceUserId || null,
+      todayKey: isValidIsoDay(request.query.today) ? String(request.query.today) : "",
+      weekStart: isValidIsoDay(request.query.weekStart) ? String(request.query.weekStart) : "",
+      weekEnd: isValidIsoDay(request.query.weekEnd) ? String(request.query.weekEnd) : ""
+    });
+    response.json(result);
+  } catch (error) {
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.post("/api/collab/item/:workspaceUserId/:taskId/join", requireAuth, async (request, response, next) => {
+  try {
+    const result = await joinCollabTaskParticipant(request.user, {
+      workspaceUserId: request.params.workspaceUserId,
+      taskId: request.params.taskId,
+      todayKey: isValidIsoDay(request.body?.todayKey) ? String(request.body.todayKey) : "",
+      addTodayPlan: Boolean(request.body?.addTodayPlan)
+    });
+    response.json(result);
+  } catch (error) {
+    if (error?.code === "INVALID_TARGET" || error?.code === "INVALID_TASK") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.post("/api/tasks/assign", requireAuth, async (request, response, next) => {
+  try {
+    const targetUserId = Number(request.body?.targetUserId || request.body?.assigneeUserId || 0);
+    const result = await createAssignedTaskRelational({
+      actor: request.user,
+      targetUserId,
+      payload: request.body?.task || request.body || {},
+      todayKey: isValidIsoDay(request.body?.todayKey) ? String(request.body.todayKey) : ""
+    });
+    if (result.events?.createdMentions?.length) {
+      dispatchMentionDingTalk({
+        actorUser: request.user,
+        mentions: result.events.createdMentions,
+        projectId: result.task?.projectId || null
+      }).catch(() => {});
+    }
+    if (result.events?.newlyBlocked?.length) {
+      const wsOwner = Number(result.workspaceUserId) === Number(request.user.id)
+        ? request.user
+        : await getUserById(result.workspaceUserId).catch(() => request.user);
+      dispatchBlockerDingTalk({
+        actorUser: request.user,
+        workspaceUser: wsOwner,
+        tasks: result.events.newlyBlocked
+      }).catch(() => {});
+    }
+    response.status(201).json({
+      task: result.task,
+      workspaceUserId: result.workspaceUserId,
+      assigneeName: result.assigneeName,
+      revision: result.revision
+    });
+  } catch (error) {
+    if (error?.code === "INVALID_TASK") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
     next(error);
   }
 });

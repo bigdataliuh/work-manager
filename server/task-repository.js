@@ -1,9 +1,25 @@
 import crypto from "node:crypto";
 
-import { isSuperAdmin, maskUsernameForActor } from "./auth-repository.js";
-import { beijingTodayKey, clampInt, isValidIsoDay, safeClipUnicode, shiftIsoDay } from "./date-utils.js";
+import {
+  canAccessUserWorkspace,
+  getUserById,
+  isSuperAdmin,
+  maskUsernameForActor,
+  resolveAllowedDepartmentIds
+} from "./auth-repository.js";
+import {
+  beijingTodayKey,
+  clampInt,
+  getWeekBoundsFromDay,
+  isValidIsoDay,
+  safeClipUnicode,
+  shiftIsoDay
+} from "./date-utils.js";
 import { getDbPool } from "./db.js";
-import { createMentionNotifications } from "./notification-repository.js";
+import {
+  createMentionNotifications,
+  createTaskAssignmentNotification
+} from "./notification-repository.js";
 
 const DEFAULT_CATEGORIES = [
   "项目推进",
@@ -15,6 +31,7 @@ const VALID_STATUSES = new Set(["进行中", "待启动", "已完成", "已搁�
 const VALID_PRIORITIES = new Set(["高", "中", "低"]);
 const VALID_DEADLINE_MODES = new Set(["none", "date", "text"]);
 const VALID_PLAN_STATUSES = new Set(["pending", "done", "waiting", "canceled"]);
+const VALID_RECURRENCE_TYPES = new Set(["weekdays", "weekly", "monthly"]);
 const DAY_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const STATE_HISTORY_KEEP = 50;
 
@@ -121,6 +138,86 @@ function normalizeLinksServer(items, { pure = false } = {}) {
     .slice(0, 50);
 }
 
+export function normalizeRecurrenceServer(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const type = String(raw.type || "").trim().toLowerCase();
+  if (!VALID_RECURRENCE_TYPES.has(type)) return null;
+  const out = { type };
+  if (type === "weekly") {
+    const wd = Number(raw.weekday);
+    out.weekday = Number.isInteger(wd) && wd >= 1 && wd <= 7 ? wd : 1;
+  } else if (type === "monthly") {
+    const md = Number(raw.monthDay);
+    out.monthDay = Number.isInteger(md) && md >= 1 && md <= 31 ? md : 1;
+  }
+  if (Array.isArray(raw.skippedDays) && raw.skippedDays.length) {
+    const cleanSkipped = [...new Set(raw.skippedDays.map((d) => String(d || "").trim()).filter((d) => isValidIsoDay(d)))].sort().slice(-30);
+    if (cleanSkipped.length) out.skippedDays = cleanSkipped;
+  }
+  return out;
+}
+
+export function doesRecurrenceMatchDayServer(recurrence, dayKey) {
+  const rec = normalizeRecurrenceServer(recurrence);
+  if (!rec || !isValidIsoDay(dayKey)) return false;
+  if (Array.isArray(rec.skippedDays) && rec.skippedDays.includes(dayKey)) return false;
+  const [y, m, d] = dayKey.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const jsDow = dt.getUTCDay(); // 0=Sun..6=Sat
+  const isoDow = jsDow === 0 ? 7 : jsDow; // 1=Mon..7=Sun
+  if (rec.type === "weekdays") return isoDow >= 1 && isoDow <= 5;
+  if (rec.type === "weekly") return isoDow === rec.weekday;
+  if (rec.type === "monthly") {
+    const lastDayOfMonth = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    const targetDay = Math.min(rec.monthDay, lastDayOfMonth);
+    return d === targetDay;
+  }
+  return false;
+}
+
+export function materializeRecurringPlansForTaskServer(task, { todayKey = "", windowStart = "", windowEnd = "" } = {}) {
+  if (!task || !task.recurrence || task.isArchived) return { task, changed: false, addedDays: [] };
+  if (task.status === "已完成" || task.status === "已搁置") return { task, changed: false, addedDays: [] };
+  const rec = normalizeRecurrenceServer(task.recurrence);
+  if (!rec) return { task, changed: false, addedDays: [] };
+  const safeToday = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+  const effStart = isValidIsoDay(windowStart) && windowStart > safeToday ? windowStart : safeToday;
+  const effEnd = isValidIsoDay(windowEnd) ? windowEnd : shiftIsoDay(safeToday, 13);
+  if (effStart > effEnd) return { task, changed: false, addedDays: [] };
+  const maxDay = task.deadlineMode === "date" && isValidIsoDay(task.deadlineDate) && task.deadlineDate < effEnd
+    ? task.deadlineDate
+    : effEnd;
+  if (effStart > maxDay) return { task, changed: false, addedDays: [] };
+
+  let nextDaily = null;
+  const addedDays = [];
+  let cursor = effStart;
+  for (let i = 0; i < 62 && cursor && cursor <= maxDay; i += 1) {
+    if (doesRecurrenceMatchDayServer(rec, cursor)) {
+      const existing = task.dailyActions?.[cursor];
+      if (!Array.isArray(existing) || existing.length === 0) {
+        if (!nextDaily) nextDaily = { ...(task.dailyActions || {}) };
+        nextDaily[cursor] = [{
+          title: clip(task.name || "周期事项", 500),
+          content: "",
+          done: false,
+          status: "pending",
+          handledReason: "auto_recur"
+        }];
+        addedDays.push(cursor);
+      }
+    }
+    cursor = shiftIsoDay(cursor, 1);
+  }
+
+  if (!addedDays.length) return { task, changed: false, addedDays: [] };
+  return {
+    task: { ...task, dailyActions: nextDaily },
+    changed: true,
+    addedDays
+  };
+}
+
 export function normalizeTaskServer(raw = {}, { isArchived = false, validProjectIds = null, preservedProjectId = null, pure = false } = {}) {
   const id = clip(String(raw?.id || (pure ? "" : genTaskId())).trim(), 64) || (pure ? "" : genTaskId());
   const name = clip(typeof raw?.name === "string" ? raw.name.trim() : "", 500);
@@ -149,6 +246,7 @@ export function normalizeTaskServer(raw = {}, { isArchived = false, validProject
   const description = clip(typeof raw?.description === "string" ? raw.description : "", 5000);
   const checklist = normalizeChecklistServer(raw?.checklist, { pure });
   const links = normalizeLinksServer(raw?.links, { pure });
+  const recurrence = normalizeRecurrenceServer(raw?.recurrence);
   // Completed or archived tasks can never remain in a contradictory blocked state
   const blocked = status === "已完成" || isArchived ? false : Boolean(raw?.blocked);
   const blockerReason = blocked ? clip(typeof raw?.blockerReason === "string" ? raw.blockerReason.trim() : "", 500) : "";
@@ -183,6 +281,7 @@ export function normalizeTaskServer(raw = {}, { isArchived = false, validProject
   if (description) task.description = description;
   if (checklist.length) task.checklist = checklist;
   if (links.length) task.links = links;
+  if (recurrence) task.recurrence = recurrence;
   if (blocked) {
     task.blocked = true;
     if (blockerReason) task.blockerReason = blockerReason;
@@ -213,6 +312,7 @@ export function taskFieldsFingerprint(task, isArchived = false) {
     description: norm.description || "",
     checklist: norm.checklist || [],
     links: norm.links || [],
+    recurrence: norm.recurrence || null,
     blocked: Boolean(norm.blocked),
     blockerReason: norm.blockerReason || "",
     deadlineMode: norm.deadlineMode,
@@ -257,7 +357,8 @@ const INDEPENDENT_MERGE_FIELDS = [
   "projectId",
   "description",
   "checklist",
-  "links"
+  "links",
+  "recurrence"
 ];
 
 const COUPLED_MERGE_GROUPS = [
@@ -514,6 +615,7 @@ export async function ensureTaskSchema() {
       description TEXT NULL,
       checklist_json MEDIUMTEXT NULL,
       links_json MEDIUMTEXT NULL,
+      recurrence_json VARCHAR(512) NULL DEFAULT NULL,
       blocked TINYINT(1) NOT NULL DEFAULT 0,
       blocker_reason VARCHAR(500) NOT NULL DEFAULT '',
       deadline_mode VARCHAR(16) NOT NULL DEFAULT 'none',
@@ -569,6 +671,17 @@ export async function ensureTaskSchema() {
   );
   if (!cols.length) {
     await pool.query("ALTER TABLE user_states ADD COLUMN tasks_migrated TINYINT(1) NOT NULL DEFAULT 0 AFTER revision");
+  }
+
+  const [recCols] = await pool.query(
+    `SELECT COLUMN_NAME
+       FROM INFORMATION_SCHEMA.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE()
+        AND TABLE_NAME = 'tasks'
+        AND COLUMN_NAME = 'recurrence_json'`
+  );
+  if (!recCols.length) {
+    await pool.query("ALTER TABLE tasks ADD COLUMN recurrence_json VARCHAR(512) NULL DEFAULT NULL AFTER links_json");
   }
 }
 
@@ -671,6 +784,7 @@ function buildTaskInsertTuple(workspaceUserId, task, { isArchived, sortOrder, ac
     task.description || null,
     task.checklist?.length ? JSON.stringify(task.checklist) : null,
     task.links?.length ? JSON.stringify(task.links) : null,
+    task.recurrence ? JSON.stringify(task.recurrence) : null,
     task.blocked ? 1 : 0,
     task.blockerReason || "",
     task.deadlineMode,
@@ -711,7 +825,7 @@ function buildDailyActionTuples(workspaceUserId, taskId, dailyActions = {}) {
 
 const TASK_INSERT_SQL = `INSERT INTO tasks (
   workspace_user_id, id, name, category, status, priority, responsible, participants,
-  project_id, description, checklist_json, links_json, blocked, blocker_reason,
+  project_id, description, checklist_json, links_json, recurrence_json, blocked, blocker_reason,
   deadline_mode, deadline_date, deadline_text, is_archived, archived_at, sort_order,
   version, updated_by_user_id
 ) VALUES ?`;
@@ -850,6 +964,8 @@ export function hydrateTaskRow(row, dailyActions = {}, actor = null) {
   if (row.description) task.description = row.description;
   if (Array.isArray(checklist) && checklist.length) task.checklist = checklist;
   if (Array.isArray(links) && links.length) task.links = links;
+  const recurrence = normalizeRecurrenceServer(parseJsonSafe(row.recurrence_json, null));
+  if (recurrence) task.recurrence = recurrence;
   if (row.blocked) {
     task.blocked = true;
     if (row.blocker_reason) task.blockerReason = row.blocker_reason;
@@ -1046,7 +1162,7 @@ export async function syncWorkspaceTasksDiff(
       await conn.query(
         `UPDATE tasks
             SET name = ?, category = ?, status = ?, priority = ?, responsible = ?, participants = ?,
-                project_id = ?, description = ?, checklist_json = ?, links_json = ?,
+                project_id = ?, description = ?, checklist_json = ?, links_json = ?, recurrence_json = ?,
                 blocked = ?, blocker_reason = ?, deadline_mode = ?, deadline_date = ?, deadline_text = ?,
                 is_archived = ?, archived_at = ?, sort_order = ?,
                 version = version + 1, updated_by_user_id = ?
@@ -1062,6 +1178,7 @@ export async function syncWorkspaceTasksDiff(
           task.description || null,
           task.checklist?.length ? JSON.stringify(task.checklist) : null,
           task.links?.length ? JSON.stringify(task.links) : null,
+          task.recurrence ? JSON.stringify(task.recurrence) : null,
           task.blocked ? 1 : 0,
           task.blockerReason || "",
           task.deadlineMode,
@@ -1301,6 +1418,7 @@ export async function patchTaskRelational({
       ...(patch.description !== undefined ? { description: patch.description } : {}),
       ...(patch.checklist !== undefined ? { checklist: patch.checklist } : {}),
       ...(patch.links !== undefined ? { links: patch.links } : {}),
+      ...(patch.recurrence !== undefined ? { recurrence: patch.recurrence } : {}),
       ...(patch.blocked !== undefined ? { blocked: patch.blocked } : {}),
       ...(patch.blockerReason !== undefined ? { blockerReason: patch.blockerReason } : {}),
       ...(patch.deadlineMode !== undefined ? { deadlineMode: patch.deadlineMode } : {}),
@@ -1338,7 +1456,7 @@ export async function patchTaskRelational({
     await conn.query(
       `UPDATE tasks
           SET name = ?, category = ?, status = ?, priority = ?, responsible = ?, participants = ?,
-              project_id = ?, description = ?, checklist_json = ?, links_json = ?,
+              project_id = ?, description = ?, checklist_json = ?, links_json = ?, recurrence_json = ?,
               blocked = ?, blocker_reason = ?, deadline_mode = ?, deadline_date = ?, deadline_text = ?,
               is_archived = ?, archived_at = ?, version = version + 1, updated_by_user_id = ?
         WHERE workspace_user_id = ? AND id = ?`,
@@ -1353,6 +1471,7 @@ export async function patchTaskRelational({
         nextTask.description || null,
         nextTask.checklist?.length ? JSON.stringify(nextTask.checklist) : null,
         nextTask.links?.length ? JSON.stringify(nextTask.links) : null,
+        nextTask.recurrence ? JSON.stringify(nextTask.recurrence) : null,
         nextTask.blocked ? 1 : 0,
         nextTask.blockerReason || "",
         nextTask.deadlineMode,
@@ -1645,6 +1764,147 @@ export async function createProjectTaskRelational({ actor, projectId, payload = 
       workspaceUserId: wsId,
       revision: nextRevision,
       events: { createdMentions, newlyBlocked }
+    };
+  } catch (error) {
+    await conn.rollback().catch(() => {});
+    throw error;
+  } finally {
+    conn.release();
+  }
+}
+
+/**
+ * Direct Task Assignment from Global "+ 新建任务":
+ * Allows a manager/super-admin (or active project member when projectId is set) to create a task
+ * directly inside a subordinate/teammate's workspace without switching workspaces, with full
+ * RBAC verification, history snapshot, initial recurring plan materialization, and notification.
+ */
+export async function createAssignedTaskRelational({ actor, targetUserId, payload = {}, todayKey = "" }) {
+  const wsId = Number(targetUserId);
+  if (!Number.isInteger(wsId) || wsId <= 0 || wsId > 4294967295) {
+    throw Object.assign(new Error("无效的目标成员 ID"), { code: "INVALID_TASK" });
+  }
+
+  const targetUser = await getUserById(wsId);
+  if (!targetUser || !targetUser.isActive) {
+    throw Object.assign(new Error("目标成员不存在或已停用"), { code: "INVALID_TASK" });
+  }
+
+  const allowedDeptIds = await resolveAllowedDepartmentIds(actor);
+  const canDirectManage = canAccessUserWorkspace(actor, targetUser, { allowedDeptIds });
+
+  const rawPid = payload.projectId !== undefined && payload.projectId !== null && payload.projectId !== ""
+    ? Number(payload.projectId)
+    : null;
+  const requestedPid = Number.isInteger(rawPid) && rawPid > 0 && rawPid <= 4294967295 ? rawPid : null;
+
+  const pool = getDbPool();
+  const conn = await pool.getConnection();
+
+  try {
+    await conn.beginTransaction();
+
+    let authorizedViaProject = false;
+    if (requestedPid) {
+      const [projRows] = await conn.query(
+        `SELECT p.id, p.status,
+                EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?) AS actor_member,
+                EXISTS(SELECT 1 FROM project_members pm WHERE pm.project_id = p.id AND pm.user_id = ?) AS target_member
+           FROM projects p
+          WHERE p.id = ?
+          LIMIT 1`,
+        [Number(actor.id), wsId, requestedPid]
+      );
+      if (projRows.length && projRows[0].status === "active" && projRows[0].target_member && (projRows[0].actor_member || isSuperAdmin(actor))) {
+        authorizedViaProject = true;
+      }
+    }
+
+    if (!canDirectManage && !authorizedViaProject) {
+      throw Object.assign(new Error("你没有权限直接向该成员指派任务"), { code: "FORBIDDEN" });
+    }
+
+    const allowedProjectIds = await loadAllowedProjectIdsForWorkspace(conn, wsId, actor);
+
+    await conn.query(
+      `INSERT IGNORE INTO user_states (user_id, revision, data_json, tasks_migrated)
+       VALUES (?, 0, '{}', 1)`,
+      [wsId]
+    );
+
+    const safeToday = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+    const { weekEnd } = getWeekBoundsFromDay(safeToday);
+    const nextWeekEnd = shiftIsoDay(weekEnd, 7);
+
+    const defaultResponsible = targetUser.displayName || targetUser.username || "我";
+    const baseTask = normalizeTaskServer(
+      {
+        ...payload,
+        id: genTaskId(),
+        version: 1,
+        responsible: String(payload.responsible || "").trim() || defaultResponsible
+      },
+      { isArchived: false, validProjectIds: allowedProjectIds }
+    );
+    baseTask.version = 1;
+    if (!baseTask.name) {
+      throw Object.assign(new Error("任务名称不能为空"), { code: "INVALID_TASK" });
+    }
+
+    const { task } = materializeRecurringPlansForTaskServer(baseTask, {
+      todayKey: safeToday,
+      windowStart: safeToday,
+      windowEnd: nextWeekEnd
+    });
+
+    const lockedWs = await lockAndEnsureWorkspaceInTx(conn, wsId);
+    const { nextRevision, fullBeforeState } = await commitWorkspaceHistorySnapshot(conn, wsId, lockedWs, actor.id);
+
+    const [orderRows] = await conn.query(
+      "SELECT COALESCE(MIN(sort_order), 0) - 1 AS next_sort FROM tasks WHERE workspace_user_id = ? AND is_archived = 0",
+      [wsId]
+    );
+    const sortOrder = Number(orderRows[0]?.next_sort ?? 0);
+
+    await conn.query(TASK_INSERT_SQL, [[buildTaskInsertTuple(wsId, task, { isArchived: false, sortOrder, actorUserId: actor.id })]]);
+    const actionTuples = buildDailyActionTuples(wsId, task.id, task.dailyActions);
+    if (actionTuples.length) {
+      await batchInsertDailyActions(conn, actionTuples);
+    }
+
+    const afterState = { ...fullBeforeState, tasks: [task, ...fullBeforeState.tasks] };
+    const createdMentions = await createMentionNotifications(conn, {
+      actorUserId: actor.id,
+      workspaceUserId: wsId,
+      beforeState: fullBeforeState,
+      afterState
+    });
+    const assignNotifs = await createTaskAssignmentNotification(conn, {
+      actorUserId: actor.id,
+      targetUserId: wsId,
+      taskId: task.id,
+      taskName: task.name,
+      description: task.description || "",
+      actorName: actor.displayName || actor.username || ""
+    });
+    const allCreatedMentions = [...assignNotifs, ...createdMentions];
+    const newlyBlocked = task.blocked && task.status !== "已完成" ? [task] : [];
+
+    const [inserted] = await conn.query(
+      `SELECT t.*, upd.username AS updated_by_username, upd.display_name AS updated_by_display_name
+         FROM tasks t
+         LEFT JOIN users upd ON upd.id = t.updated_by_user_id
+        WHERE t.workspace_user_id = ? AND t.id = ? LIMIT 1`,
+      [wsId, task.id]
+    );
+
+    await conn.commit();
+    return {
+      task: hydrateTaskRow(inserted[0], task.dailyActions, actor),
+      workspaceUserId: wsId,
+      assigneeName: targetUser.displayName || targetUser.username,
+      revision: nextRevision,
+      events: { createdMentions: allCreatedMentions, newlyBlocked }
     };
   } catch (error) {
     await conn.rollback().catch(() => {});

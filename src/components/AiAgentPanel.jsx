@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { formatRecurrenceLabel } from "../data.js";
 import {
   deleteAgentConversation,
   executeAgentProposal,
@@ -401,6 +402,7 @@ function ProposalCard({
                         {item.projectName ? <span>项目：{item.projectName}</span> : null}
                         {item.deadlineDate ? <span>截止 {item.deadlineDate}</span> : null}
                         {item.participants ? <span>{item.participants}</span> : null}
+                        {item.recurrence ? <span>↻ {formatRecurrenceLabel(item.recurrence)}</span> : null}
                         {Array.isArray(item.checklist) && item.checklist.length > 0 ? <span>清单 {item.checklist.length} 项</span> : null}
                       </>
                     )}

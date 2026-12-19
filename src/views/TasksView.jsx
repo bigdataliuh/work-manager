@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, deadlineSortValue, getCellItems } from "../data.js";
+import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, deadlineSortValue, formatRecurrenceLabel, getCellItems } from "../data.js";
 import { Checkbox, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
@@ -14,12 +14,14 @@ export function TasksView({
   projects = [],
   readOnly = false,
   filteredTasks,
+  collabTasks = [],
   todayKey,
   weekStart,
   weekEnd,
   filterCat,
   setFilterCat,
   onOpenTask,
+  onOpenCollabTask,
   onOpenPlanDrawer,
   onQuickUpdateTask,
   onBatchUpdateTasks,
@@ -347,6 +349,7 @@ export function TasksView({
                         <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                           {task.name}
                         </span>
+                        {task.recurrence ? <span className="badge badge-neutral">↻ {formatRecurrenceLabel(task.recurrence)}</span> : null}
                         {task.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
                         {task.projectId && projectById.get(Number(task.projectId)) ? (
                           <span className="badge-project">
@@ -450,6 +453,57 @@ export function TasksView({
               );
             })}
           </div>
+
+          {Array.isArray(collabTasks) && collabTasks.length > 0 ? (
+            <div className="card" style={{ marginTop: 14 }}>
+              <div className="card-header">
+                <div className="card-title">
+                  <Icon.Users size={15} style={{ color: "var(--accent)" }} />
+                  <span>同事协同任务（同步共编，无副本）</span>
+                </div>
+                <span className="badge badge-active tabular">{collabTasks.length}</span>
+              </div>
+              <div className="card-body" style={{ paddingTop: 4, paddingBottom: 4 }}>
+                {collabTasks.map((ct) => {
+                  const ownerLabel = ct.workspaceUser?.displayName || ct.workspaceUser?.username || "同事";
+                  const proj = ct.projectId ? projectById.get(Number(ct.projectId)) : null;
+                  return (
+                    <div
+                      key={`${ct.workspaceUser?.id}:${ct.id}`}
+                      className="side-list-item"
+                      style={{ padding: "10px 6px" }}
+                      onClick={() => onOpenCollabTask?.({ workspaceUserId: ct.workspaceUser?.id, taskId: ct.id })}
+                    >
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span style={{ fontWeight: 600, fontSize: 13.5, color: "var(--ink-primary)" }}>{ct.name}</span>
+                          <PriorityBadge priority={ct.priority} />
+                          <StatusBadge status={ct.status} />
+                          {ct.recurrence ? <span className="badge badge-neutral">↻ {formatRecurrenceLabel(ct.recurrence)}</span> : null}
+                          {ct.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
+                          {proj ? (
+                            <span className="badge-project">
+                              <span className="pill-dot" style={{ background: proj.color }} />
+                              {proj.name}
+                            </span>
+                          ) : null}
+                          <DeadlineChip task={ct} todayKey={todayKey} />
+                        </div>
+                        <div style={{ fontSize: 11.5, color: "var(--ink-muted)", marginTop: 3 }}>
+                          发起人：{ownerLabel}
+                          {ct.weekPlanTotal > 0 ? ` · 本周 ${ct.weekPlanDone}/${ct.weekPlanTotal}` : ""}
+                          {ct.checklistTotal > 0 ? ` · 清单 ${ct.checklistDone}/${ct.checklistTotal}` : ""}
+                        </div>
+                      </div>
+                      <span className="btn btn-secondary btn-sm" style={{ flexShrink: 0 }}>
+                        打开共编
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
         </div>
       </div>
     </>

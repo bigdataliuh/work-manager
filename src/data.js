@@ -9,6 +9,16 @@ export const STATUS_OPTIONS = ["待启动", "进行中", "已搁置", "已完成
 export const PRIORITY_OPTIONS = ["高", "中", "低"];
 export const DEADLINE_MODES = ["none", "date", "text"];
 export const PLAN_ITEM_STATUSES = ["pending", "done", "waiting", "canceled"];
+export const RECURRENCE_TYPES = ["none", "weekdays", "weekly", "monthly"];
+export const WEEKDAY_OPTIONS = [
+  { value: 1, label: "周一" },
+  { value: 2, label: "周二" },
+  { value: 3, label: "周三" },
+  { value: 4, label: "周四" },
+  { value: 5, label: "周五" },
+  { value: 6, label: "周六" },
+  { value: 7, label: "周日" }
+];
 
 export const CAT_COLORS = {
   项目推进: "#2563EB",
@@ -250,6 +260,101 @@ export function normalizeLinks(items) {
     .filter(Boolean);
 }
 
+export function normalizeRecurrence(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const type = String(raw.type || "").trim().toLowerCase();
+  if (type !== "weekdays" && type !== "weekly" && type !== "monthly") return null;
+  const out = { type };
+  if (type === "weekly") {
+    const wd = Number(raw.weekday);
+    out.weekday = Number.isInteger(wd) && wd >= 1 && wd <= 7 ? wd : 1;
+  } else if (type === "monthly") {
+    const md = Number(raw.monthDay);
+    out.monthDay = Number.isInteger(md) && md >= 1 && md <= 31 ? md : 1;
+  }
+  if (Array.isArray(raw.skippedDays) && raw.skippedDays.length) {
+    const clean = [...new Set(raw.skippedDays.map((d) => String(d || "").trim()).filter((d) => isValidDayKey(d)))].sort().slice(-30);
+    if (clean.length) out.skippedDays = clean;
+  }
+  return out;
+}
+
+export function formatRecurrenceLabel(recurrence) {
+  const rec = normalizeRecurrence(recurrence);
+  if (!rec) return "";
+  if (rec.type === "weekdays") return "每工作日";
+  if (rec.type === "weekly") {
+    const found = WEEKDAY_OPTIONS.find((w) => w.value === rec.weekday);
+    return found ? `每${found.label}` : "每周";
+  }
+  if (rec.type === "monthly") return `每月 ${rec.monthDay} 号`;
+  return "";
+}
+
+export function doesRecurrenceMatchDay(recurrence, dayKey) {
+  const rec = normalizeRecurrence(recurrence);
+  if (!rec || !isValidDayKey(dayKey)) return false;
+  if (Array.isArray(rec.skippedDays) && rec.skippedDays.includes(dayKey)) return false;
+  const [y, m, d] = dayKey.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const jsDow = dt.getUTCDay();
+  const isoDow = jsDow === 0 ? 7 : jsDow;
+  if (rec.type === "weekdays") return isoDow >= 1 && isoDow <= 5;
+  if (rec.type === "weekly") return isoDow === rec.weekday;
+  if (rec.type === "monthly") {
+    const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+    return d === Math.min(rec.monthDay, lastDay);
+  }
+  return false;
+}
+
+export function materializeRecurringTaskForWindow(task, { todayKey, windowStart, windowEnd }) {
+  if (!task || !task.recurrence || task.status === "已完成" || task.status === "已搁置") {
+    return { task, changed: false };
+  }
+  const rec = normalizeRecurrence(task.recurrence);
+  if (!rec || !isValidDayKey(todayKey) || !isValidDayKey(windowEnd)) {
+    return { task, changed: false };
+  }
+  const effStart = isValidDayKey(windowStart) && windowStart > todayKey ? windowStart : todayKey;
+  const maxDay = task.deadlineMode === "date" && isValidDayKey(task.deadlineDate) && task.deadlineDate < windowEnd
+    ? task.deadlineDate
+    : windowEnd;
+  if (effStart > maxDay) return { task, changed: false };
+
+  let nextDaily = null;
+  let cursor = effStart;
+  for (let i = 0; i < 62 && cursor && cursor <= maxDay; i += 1) {
+    if (doesRecurrenceMatchDay(rec, cursor)) {
+      const existing = task.dailyActions?.[cursor];
+      if (!Array.isArray(existing) || existing.length === 0) {
+        if (!nextDaily) nextDaily = { ...(task.dailyActions || {}) };
+        nextDaily[cursor] = [{
+          title: String(task.name || "周期事项").trim(),
+          content: "",
+          done: false,
+          status: "pending",
+          handledReason: "auto_recur"
+        }];
+      }
+    }
+    cursor = shiftDayKey(cursor, 1);
+  }
+  if (!nextDaily) return { task, changed: false };
+  return { task: { ...task, dailyActions: nextDaily }, changed: true };
+}
+
+export function materializeRecurringTasksForWindow(tasks = [], { todayKey, windowStart, windowEnd }) {
+  if (!Array.isArray(tasks) || !tasks.length) return { tasks, changed: false };
+  let anyChanged = false;
+  const nextTasks = tasks.map((t) => {
+    const res = materializeRecurringTaskForWindow(t, { todayKey, windowStart, windowEnd });
+    if (res.changed) anyChanged = true;
+    return res.task;
+  });
+  return { tasks: anyChanged ? nextTasks : tasks, changed: anyChanged };
+}
+
 export function normalizeInboxItems(items) {
   if (!Array.isArray(items)) return [];
   return items
@@ -277,6 +382,7 @@ export function normalizeTask(raw = {}, categories = CATEGORIES) {
   const description = typeof raw.description === "string" ? raw.description : "";
   const checklist = normalizeChecklist(raw.checklist);
   const links = normalizeLinks(raw.links);
+  const recurrence = normalizeRecurrence(raw.recurrence);
   const blocked = Boolean(raw.blocked);
   const blockerReason = typeof raw.blockerReason === "string" ? raw.blockerReason.trim() : "";
 
@@ -294,6 +400,7 @@ export function normalizeTask(raw = {}, categories = CATEGORIES) {
     ...(description ? { description } : {}),
     ...(checklist.length ? { checklist } : {}),
     ...(links.length ? { links } : {}),
+    ...(recurrence ? { recurrence } : {}),
     ...(blocked ? { blocked: true, ...(blockerReason ? { blockerReason } : {}) } : {}),
     ...(Number.isInteger(Number(raw.version)) && Number(raw.version) >= 1 ? { version: Number(raw.version) } : {}),
     ...(raw.updatedByUserId ? { updatedByUserId: Number(raw.updatedByUserId) } : {}),
@@ -314,6 +421,7 @@ export function createEmptyTask(categories = CATEGORIES) {
     description: "",
     checklist: [],
     links: [],
+    recurrence: null,
     blocked: false,
     blockerReason: "",
     deadlineMode: "none",

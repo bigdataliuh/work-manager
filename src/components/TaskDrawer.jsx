@@ -1,5 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { PRIORITY_OPTIONS, STATUS_OPTIONS, catColor, createEmptyTask, formatDateInput, getCellItems, shiftDayKey } from "../data.js";
+import {
+  PRIORITY_OPTIONS,
+  STATUS_OPTIONS,
+  WEEKDAY_OPTIONS,
+  catColor,
+  createEmptyTask,
+  formatDateInput,
+  formatRecurrenceLabel,
+  getCellItems,
+  normalizeRecurrence,
+  shiftDayKey
+} from "../data.js";
 import { appendUserMention, findMentionedUsers, hasMentionSyntax, removeUserMention } from "../mentions.js";
 import { addTaskComment, aiBreakdownTask, listTaskComments } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
@@ -36,7 +47,8 @@ function draftComparableSnapshot(draft) {
     participants: String(draft?.participants || "").trim(),
     description: String(draft?.description || "").trim(),
     checklist: Array.isArray(draft?.checklist) ? draft.checklist.map((c) => ({ id: c.id, text: c.text, done: Boolean(c.done) })) : [],
-    links: Array.isArray(draft?.links) ? draft.links.map((l) => ({ id: l.id, title: l.title, url: l.url })) : []
+    links: Array.isArray(draft?.links) ? draft.links.map((l) => ({ id: l.id, title: l.title, url: l.url })) : [],
+    recurrence: normalizeRecurrence(draft?.recurrence)
   });
 }
 
@@ -50,11 +62,14 @@ export function TaskDrawer({
   categoryColors,
   projects = [],
   mentionUsers,
+  assignableUsers = [],
+  isImpersonating = false,
   currentUser,
   readOnly = false,
   onClose,
   onRequestCloseWithDirty,
   onSave,
+  onAssignTask,
   onArchive,
   onDelete,
   onCompleteMentionTask,
@@ -65,6 +80,8 @@ export function TaskDrawer({
 }) {
   const [draft, setDraft] = useState(() => createEmptyTask(categories));
   const [createPlanTiming, setCreatePlanTiming] = useState("today"); // "today" | "tomorrow" | "none"
+  const [assigneeId, setAssigneeId] = useState("");
+  const [assignBusy, setAssignBusy] = useState(false);
   const [showMoreFields, setShowMoreFields] = useState(false);
 
   // AI Breakdown state
@@ -105,6 +122,8 @@ export function TaskDrawer({
     setAiSuggestion(null);
     setCommentText("");
     setCreatePlanTiming("today");
+    setAssigneeId(currentUser?.id ? String(currentUser.id) : "");
+    setAssignBusy(false);
     const defaultOwner = currentUser?.displayName || currentUser?.username || "";
     const nextDraft = initialTask
       ? {
@@ -289,11 +308,12 @@ export function TaskDrawer({
     }
   }
 
-  function handleSubmit(event) {
+  async function handleSubmit(event) {
     event?.preventDefault();
-    if (readOnly || !draft.name?.trim()) return;
+    if (readOnly || assignBusy || !draft.name?.trim()) return;
     const nextChecklist = Array.isArray(draft.checklist) ? [...draft.checklist] : [];
     const nextLinks = Array.isArray(draft.links) ? [...draft.links] : [];
+    const recurrence = normalizeRecurrence(draft.recurrence);
 
     let deadlineMode = draft.deadlineMode || "none";
     let deadlineDate = draft.deadlineDate || "";
@@ -310,6 +330,7 @@ export function TaskDrawer({
       name: draft.name.trim(),
       checklist: nextChecklist,
       links: nextLinks,
+      recurrence,
       deadlineMode,
       deadlineDate,
       deadlineText,
@@ -328,15 +349,69 @@ export function TaskDrawer({
           [targetDay]: [{ title: payload.name, content: "", done: false, status: "pending" }]
         };
       }
-      if (createPlanTiming === "none" && !existingPlanDays.length && !showMoreFields) {
+      if (createPlanTiming === "none" && !existingPlanDays.length && !recurrence && !showMoreFields) {
         payload.status = "待启动";
       }
     }
+
+    const isAssigningOther =
+      mode === "create" &&
+      !isImpersonating &&
+      Boolean(onAssignTask) &&
+      assigneeId &&
+      currentUser?.id &&
+      Number(assigneeId) !== Number(currentUser.id);
+
+    if (isAssigningOther) {
+      setAssignBusy(true);
+      try {
+        const targetUser = assignableUsers.find((u) => Number(u.id) === Number(assigneeId));
+        const assignPayload = {
+          ...payload,
+          responsible: payload.responsible && payload.responsible !== (currentUser?.displayName || currentUser?.username) && payload.responsible !== "我"
+            ? payload.responsible
+            : (targetUser?.displayName || targetUser?.username || "")
+        };
+        const ok = await onAssignTask({ targetUserId: Number(assigneeId), task: assignPayload });
+        if (ok) {
+          initialSnapshotRef.current = draftComparableSnapshot(payload);
+        }
+      } finally {
+        setAssignBusy(false);
+      }
+      return;
+    }
+
     initialSnapshotRef.current = draftComparableSnapshot(payload);
     onSave(payload);
   }
 
   const isCreate = mode === "create";
+  const canAssignOther = isCreate && !isImpersonating && !readOnly && Boolean(onAssignTask) && assignableUsers.length > 1;
+  const isAssigningOther = canAssignOther && assigneeId && currentUser?.id && Number(assigneeId) !== Number(currentUser.id);
+  const recurrenceType = draft.recurrence?.type || "none";
+
+  function handleRecurrenceTypeChange(nextType) {
+    if (nextType === "none") {
+      update("recurrence", null);
+      return;
+    }
+    if (nextType === "weekdays") {
+      update("recurrence", { type: "weekdays" });
+      return;
+    }
+    if (nextType === "weekly") {
+      const refDate = todayKey ? new Date(`${todayKey}T00:00:00`) : new Date();
+      const jsDow = refDate.getDay();
+      const defaultWd = jsDow === 0 ? 7 : jsDow;
+      update("recurrence", { type: "weekly", weekday: draft.recurrence?.weekday || defaultWd });
+      return;
+    }
+    if (nextType === "monthly") {
+      const defaultMd = todayKey ? Number(todayKey.slice(8, 10)) || 1 : 1;
+      update("recurrence", { type: "monthly", monthDay: draft.recurrence?.monthDay || defaultMd });
+    }
+  }
   const aiPrePlannedCount = isCreate ? Object.keys(draft.dailyActions || {}).length : 0;
   const activeProjects = projects.filter((p) => p.status === "active" || Number(p.id) === Number(draft.projectId));
 
@@ -376,8 +451,8 @@ export function TaskDrawer({
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" className="btn btn-secondary" onClick={handleCloseAttempt}>{readOnly ? "关闭" : "取消"}</button>
             {!readOnly ? (
-              <button type="submit" form="task-drawer-form" className="btn btn-primary" disabled={!draft.name?.trim()}>
-                <Icon.Check size={14} /> {mode === "edit" ? "保存更改" : "创建任务"}
+              <button type="submit" form="task-drawer-form" className="btn btn-primary" disabled={!draft.name?.trim() || assignBusy}>
+                <Icon.Check size={14} /> {assignBusy ? "指派中…" : (mode === "edit" ? "保存更改" : (isAssigningOther ? "指派任务" : "创建任务"))}
               </button>
             ) : null}
           </div>
@@ -507,6 +582,76 @@ export function TaskDrawer({
             ) : null}
           </div>
         ) : null}
+
+        {/* Direct Assignment for Managers/Super-Admins (1-step dispatch without switching workspace) */}
+        {canAssignOther ? (
+          <div className="field">
+            <label className="field-label" htmlFor="task-assignee-select">指派给（默认自己）</label>
+            <CustomSelect
+              id="task-assignee-select"
+              value={assigneeId}
+              onChange={(val) => setAssigneeId(val)}
+              options={assignableUsers.map((u) => {
+                const isSelf = Number(u.id) === Number(currentUser?.id);
+                const name = u.displayName || u.username;
+                return {
+                  value: String(u.id),
+                  label: isSelf ? `我自己（${name}）` : name,
+                  sub: isSelf ? "写入本人工作台" : [u.departmentName, u.jobTitle].filter(Boolean).join(" · ") || "下属成员"
+                };
+              })}
+              ariaLabel="指派给成员"
+            />
+          </div>
+        ) : null}
+
+        {/* Minimal Periodic Recurrence Selector */}
+        <div className="field">
+          <span className="field-label">周期重复（到点自动在周历生成排期）</span>
+          <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+            <div style={{ flex: 1, minWidth: 165 }}>
+              <CustomSelect
+                disabled={readOnly}
+                value={recurrenceType}
+                onChange={handleRecurrenceTypeChange}
+                options={[
+                  { value: "none", label: "不重复" },
+                  { value: "weekdays", label: "每工作日（周一至周五）" },
+                  { value: "weekly", label: "每周固定一天" },
+                  { value: "monthly", label: "每月固定日期" }
+                ]}
+                ariaLabel="周期重复规则"
+              />
+            </div>
+            {recurrenceType === "weekly" ? (
+              <div style={{ width: 120 }}>
+                <CustomSelect
+                  disabled={readOnly}
+                  value={String(draft.recurrence?.weekday || 1)}
+                  onChange={(val) => update("recurrence", { ...(draft.recurrence || {}), type: "weekly", weekday: Number(val) || 1 })}
+                  options={WEEKDAY_OPTIONS.map((w) => ({ value: String(w.value), label: `每${w.label}` }))}
+                  ariaLabel="选择每周重复星期"
+                />
+              </div>
+            ) : null}
+            {recurrenceType === "monthly" ? (
+              <div style={{ width: 124 }}>
+                <CustomSelect
+                  disabled={readOnly}
+                  value={String(draft.recurrence?.monthDay || 1)}
+                  onChange={(val) => update("recurrence", { ...(draft.recurrence || {}), type: "monthly", monthDay: Number(val) || 1 })}
+                  options={Array.from({ length: 31 }, (_, i) => ({ value: String(i + 1), label: `每月 ${i + 1} 号` }))}
+                  ariaLabel="选择每月重复日期"
+                />
+              </div>
+            ) : null}
+          </div>
+          {draft.recurrence ? (
+            <div style={{ fontSize: 11.5, color: "var(--accent)", marginTop: 4 }}>
+              已开启「{formatRecurrenceLabel(draft.recurrence)}」，周历将自动为当期及下周生成待办排期；完结或搁置任务后自动停止
+            </div>
+          ) : null}
+        </div>
 
         {/* Cross-department Project Selector (shown cleanly on first screen if user belongs to projects) */}
         {activeProjects.length > 0 ? (

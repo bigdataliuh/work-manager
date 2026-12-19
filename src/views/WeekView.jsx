@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from "react";
-import { catColor, dateKey, dayLabel, getCellItems } from "../data.js";
+import { catColor, dateKey, dayLabel, formatRecurrenceLabel, getCellItems } from "../data.js";
 import { Icon } from "../components/Icons.jsx";
 import { MentionInput } from "../components/MentionInput.jsx";
 import { DeadlineChip, EmptyState, PriorityBadge, StatusBadge } from "../components/UI.jsx";
@@ -63,6 +63,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
         <div className="week-task-meta">
           <PriorityBadge priority={task.priority} />
           <StatusBadge status={task.status} />
+          {task.recurrence ? <span className="badge badge-neutral">↻ {formatRecurrenceLabel(task.recurrence)}</span> : null}
           {task.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
           {project ? (
             <span className="badge-project">

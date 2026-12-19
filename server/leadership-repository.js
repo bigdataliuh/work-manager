@@ -9,6 +9,8 @@ import {
   shiftIsoDay
 } from "./date-utils.js";
 import { getDbPool } from "./db.js";
+import { buildUserMentionMap, resolveMentionedUsers } from "./notification-repository.js";
+import { doesRecurrenceMatchDayServer, normalizeRecurrenceServer } from "./task-repository.js";
 
 const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
 
@@ -435,6 +437,34 @@ export function buildLeadershipDashboardPayload({
   }
   const subTeams = subTeamSet.size >= 2 ? [...subTeamSet] : [];
 
+  // Map active tasks where a scoped user is explicitly @mentioned as a collaborator
+  const mentionMap = buildUserMentionMap(users || []);
+  const collabByUser = new Map();
+  for (const t of tasks || []) {
+    if (t.isArchived || t.status === "已完成" || !t.participants || !t.participants.includes("@")) continue;
+    const ownerUid = Number(t.workspaceUserId);
+    const owner = userMap.get(ownerUid);
+    if (!owner) continue;
+    const matched = resolveMentionedUsers(t.participants, mentionMap);
+    for (const [collabUid] of matched.entries()) {
+      if (collabUid === ownerUid) continue;
+      let list = collabByUser.get(collabUid);
+      if (!list) {
+        list = [];
+        collabByUser.set(collabUid, list);
+      }
+      if (list.length < 6) {
+        list.push({
+          workspaceUserId: ownerUid,
+          ownerName: owner.displayName || owner.username || "",
+          taskId: t.id,
+          name: safeClipUnicode(t.name, 70),
+          deadlineDate: t.deadlineMode === "date" && isValidIsoDay(t.deadlineDate) ? t.deadlineDate : ""
+        });
+      }
+    }
+  }
+
   let thisWeekActiveMembers = 0;
   let nextWeekActiveMembers = 0;
   let thisWeekTotal = 0;
@@ -446,14 +476,17 @@ export function buildLeadershipDashboardPayload({
     const uTasks = tasksByUser.get(uid) || [];
     const uActions = actionsByUser.get(uid) || [];
     const uInbox = getInboxForUser(uid);
+    const uCollabTasks = collabByUser.get(uid) || [];
 
     const collectWindowItems = (startDay, endDay) => {
       const items = [];
+      const coveredTaskDays = new Set();
       for (const a of uActions) {
         if (a.dayKey < startDay || a.dayKey > endDay) continue;
         const t = taskByKey.get(`${uid}:${a.taskId}`);
         const taskName = safeClipUnicode(t?.name || "任务事项", 60);
         const text = formatActionText(a, taskName);
+        coveredTaskDays.add(`${a.taskId}:${a.dayKey}`);
         items.push({
           day: a.dayKey,
           weekday: weekdayShortLabel(a.dayKey),
@@ -463,6 +496,33 @@ export function buildLeadershipDashboardPayload({
           done: Boolean(a.done || a.status === "done"),
           isInbox: false
         });
+      }
+      // Read-only projection for recurring tasks on upcoming days >= todayKey not yet materialized
+      const projStart = startDay > safeToday ? startDay : safeToday;
+      if (projStart <= endDay) {
+        for (const t of uTasks) {
+          if (t.isArchived || t.status === "已完成" || t.status === "已搁置" || !t.recurrence) continue;
+          const maxDay = t.deadlineMode === "date" && isValidIsoDay(t.deadlineDate) && t.deadlineDate < endDay
+            ? t.deadlineDate
+            : endDay;
+          let cur = projStart;
+          for (let step = 0; step < 14 && cur && cur <= maxDay; step += 1) {
+            if (!coveredTaskDays.has(`${t.id}:${cur}`) && doesRecurrenceMatchDayServer(t.recurrence, cur)) {
+              const taskName = safeClipUnicode(t.name || "周期任务", 60);
+              items.push({
+                day: cur,
+                weekday: weekdayShortLabel(cur),
+                taskId: t.id,
+                taskName,
+                text: taskName,
+                done: false,
+                isInbox: false,
+                isRecurring: true
+              });
+            }
+            cur = shiftIsoDay(cur, 1);
+          }
+        }
       }
       for (const ib of uInbox) {
         if (!ib || !isValidIsoDay(ib.day) || ib.day < startDay || ib.day > endDay) continue;
@@ -496,7 +556,7 @@ export function buildLeadershipDashboardPayload({
         deadlineDate: t.deadlineMode === "date" && isValidIsoDay(t.deadlineDate) ? t.deadlineDate : ""
       }));
 
-    if (thisWeekItems.length > 0 || ongoingTasks.length > 0) thisWeekActiveMembers += 1;
+    if (thisWeekItems.length > 0 || ongoingTasks.length > 0 || uCollabTasks.length > 0) thisWeekActiveMembers += 1;
     if (nextWeekItems.length > 0) nextWeekActiveMembers += 1;
     thisWeekTotal += thisWeekItems.length;
     thisWeekDone += thisWeekItems.filter((i) => i.done).length;
@@ -514,14 +574,15 @@ export function buildLeadershipDashboardPayload({
       },
       thisWeekItems,
       nextWeekItems,
-      ongoingTasks
+      ongoingTasks,
+      collabTasks: uCollabTasks
     };
   });
 
-  // Sort: members with scheduled items or ongoing tasks first (managers first within active), empty members at bottom
+  // Sort: members with scheduled items, ongoing tasks, or collab tasks first
   memberRows.sort((a, b) => {
-    const aHas = (a.thisWeekItems.length > 0 || a.nextWeekItems.length > 0 || a.ongoingTasks.length > 0) ? 1 : 0;
-    const bHas = (b.thisWeekItems.length > 0 || b.nextWeekItems.length > 0 || b.ongoingTasks.length > 0) ? 1 : 0;
+    const aHas = (a.thisWeekItems.length > 0 || a.nextWeekItems.length > 0 || a.ongoingTasks.length > 0 || a.collabTasks.length > 0) ? 1 : 0;
+    const bHas = (b.thisWeekItems.length > 0 || b.nextWeekItems.length > 0 || b.ongoingTasks.length > 0 || b.collabTasks.length > 0) ? 1 : 0;
     if (bHas !== aHas) return bHas - aHas;
     const rankDiff = managerSortRank(a.user) - managerSortRank(b.user);
     if (rankDiff !== 0) return rankDiff;
@@ -589,7 +650,7 @@ export async function getLeadershipDashboard({
   const [[taskRows], [actionRows], [stateRows]] = await Promise.all([
     pool.query(
       `SELECT t.workspace_user_id, t.id, t.name, t.description, t.priority, t.status,
-              t.responsible, t.participants, t.project_id, t.blocked, t.blocker_reason,
+              t.responsible, t.participants, t.project_id, t.recurrence_json, t.blocked, t.blocker_reason,
               t.deadline_mode, t.deadline_date, t.is_archived, t.archived_at, t.updated_at,
               p.name AS project_name
          FROM tasks t
@@ -625,6 +686,10 @@ export async function getLeadershipDashboard({
     participants: r.participants || "",
     projectId: r.project_id ? Number(r.project_id) : null,
     projectName: r.project_name || "",
+    recurrence: (() => {
+      if (!r.recurrence_json) return null;
+      try { return normalizeRecurrenceServer(JSON.parse(r.recurrence_json)); } catch { return null; }
+    })(),
     blocked: Boolean(r.blocked),
     blockerReason: r.blocker_reason || "",
     deadlineMode: r.deadline_mode || "none",

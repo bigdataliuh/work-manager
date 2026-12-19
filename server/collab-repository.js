@@ -1,14 +1,27 @@
 import {
   canAccessUserWorkspace,
   getUserById,
+  listUsers,
   maskUsernameForActor,
   resolveAllowedDepartmentIds
 } from "./auth-repository.js";
 import { beijingTodayKey, getWeekBoundsFromDay, isValidIsoDay } from "./date-utils.js";
 import { getDbPool } from "./db.js";
-import { createCommentNotifications, hasNotificationForTask, listExistingTaskCollaboratorIds } from "./notification-repository.js";
-import { canViewProject, getProjectById } from "./org-repository.js";
-import { getSingleRelationalTask, hydrateActionRow, hydrateTaskRow } from "./task-repository.js";
+import {
+  buildUserMentionMap,
+  createCommentNotifications,
+  hasNotificationForTask,
+  listExistingTaskCollaboratorIds,
+  resolveMentionedUsers
+} from "./notification-repository.js";
+import { canViewProject, getProjectById, listVisibleProjects } from "./org-repository.js";
+import {
+  getSingleRelationalTask,
+  hydrateActionRow,
+  hydrateTaskRow,
+  patchTaskRelational,
+  saveTaskDayPlansRelational
+} from "./task-repository.js";
 
 function normalizeComment(row, actor = null) {
   if (!row) return null;
@@ -77,18 +90,26 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
     projectActive = project?.status === "active";
   }
 
-  if (!canEditWorkspace && !viaProject) {
+  let viaParticipant = false;
+  if (task.participants && task.participants.includes("@") && Number(actor?.id) > 0) {
+    const allActive = (await listUsers()).filter((u) => u.isActive);
+    const mentionMap = buildUserMentionMap(allActive);
+    const matched = resolveMentionedUsers(task.participants, mentionMap);
+    viaParticipant = matched.has(Number(actor.id));
+  }
+
+  if (!canEditWorkspace && !viaProject && !viaParticipant) {
     const viaMention = await hasNotificationForTask(actor.id, wsId, safeTaskId);
     if (!viaMention) {
       throw Object.assign(new Error("你没有权限查看该任务"), { code: "FORBIDDEN" });
     }
   }
 
-  // Active project members and workspace owners/managers can co-edit non-archived tasks in active projects
+  // Workspace owners/managers, active project members, and explicitly tagged @participants can co-edit non-archived tasks
   const canCoEdit = Boolean(
     targetUser.isActive &&
     !archived &&
-    (canEditWorkspace || (viaProject && projectActive))
+    (canEditWorkspace || (viaProject && projectActive) || viaParticipant)
   );
 
   return {
@@ -97,6 +118,7 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
     canEditWorkspace,
     canCoEdit,
     viaProject,
+    viaParticipant,
     workspaceUser: {
       id: targetUser.id,
       username: maskUsernameForActor(actor, targetUser.username),
@@ -105,6 +127,217 @@ export async function verifyCollabTaskAccess(actor, workspaceUserId, taskId) {
       departmentName: targetUser.departmentName
     }
   };
+}
+
+/**
+ * Lists active non-archived tasks owned by OTHER users where `targetUser` is explicitly listed
+ * in `participants` (@mention). Enables true single-source collaboration without cloning tasks!
+ */
+export async function listMyCollabTasks(actor, { workspaceUserId = null, todayKey = "", weekStart = "", weekEnd = "" } = {}) {
+  const safeToday = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+  const defaultWeek = getWeekBoundsFromDay(safeToday);
+  const safeWeekStart = isValidIsoDay(weekStart) ? weekStart : defaultWeek.weekStart;
+  const safeWeekEnd = isValidIsoDay(weekEnd) ? weekEnd : defaultWeek.weekEnd;
+
+  const targetWsId = workspaceUserId && Number.isInteger(Number(workspaceUserId)) && Number(workspaceUserId) > 0
+    ? Number(workspaceUserId)
+    : Number(actor.id);
+
+  if (targetWsId !== Number(actor.id)) {
+    const targetUser = await getUserById(targetWsId);
+    const allowedDeptIds = await resolveAllowedDepartmentIds(actor);
+    if (!targetUser || !canAccessUserWorkspace(actor, targetUser, { allowedDeptIds })) {
+      throw Object.assign(new Error("你没有权限查看该成员的协同任务"), { code: "FORBIDDEN" });
+    }
+  }
+
+  const [allUsers, visibleProjects] = await Promise.all([
+    listUsers(),
+    listVisibleProjects(actor)
+  ]);
+  const activeUsers = allUsers.filter((u) => u.isActive);
+  const mentionMap = buildUserMentionMap(activeUsers);
+  const visibleProjectSet = new Set((visibleProjects || []).map((p) => Number(p.id)));
+
+  const pool = getDbPool();
+  const [taskRows] = await pool.query(
+    `SELECT t.*,
+            u.username AS owner_username,
+            u.display_name AS owner_display_name,
+            u.department_id AS owner_department_id,
+            d.name AS owner_department_name,
+            upd.username AS updated_by_username,
+            upd.display_name AS updated_by_display_name
+       FROM tasks t
+       JOIN users u ON u.id = t.workspace_user_id AND u.is_active = 1
+       LEFT JOIN departments d ON d.id = u.department_id
+       LEFT JOIN users upd ON upd.id = t.updated_by_user_id
+      WHERE t.workspace_user_id <> ?
+        AND t.is_archived = 0
+        AND t.participants LIKE '%@%'
+      ORDER BY t.updated_at DESC
+      LIMIT 500`,
+    [targetWsId]
+  );
+
+  const matchedRows = taskRows.filter((row) => {
+    const matched = resolveMentionedUsers(row.participants || "", mentionMap);
+    return matched.has(targetWsId);
+  });
+
+  if (!matchedRows.length) {
+    return { tasks: [] };
+  }
+
+  // Batch fetch daily actions for matched tasks only
+  const ownerIds = [...new Set(matchedRows.map((r) => Number(r.workspace_user_id)))];
+  const taskIds = [...new Set(matchedRows.map((r) => String(r.id)))];
+  const [actionRows] = await pool.query(
+    `SELECT workspace_user_id, task_id, day_key, sort_order,
+            title, content, status, done, handled_at, handled_reason, deferred_from
+       FROM task_daily_actions
+      WHERE workspace_user_id IN (?)
+        AND task_id IN (?)
+      ORDER BY day_key ASC, sort_order ASC, id ASC`,
+    [ownerIds, taskIds]
+  );
+
+  const actionsByKey = new Map();
+  for (const r of actionRows) {
+    const key = `${r.workspace_user_id}:${r.task_id}`;
+    let map = actionsByKey.get(key);
+    if (!map) {
+      map = {};
+      actionsByKey.set(key, map);
+    }
+    if (!map[r.day_key]) map[r.day_key] = [];
+    map[r.day_key].push(hydrateActionRow(r));
+  }
+
+  const pRank = { 高: 0, 中: 1, 低: 2 };
+  const results = matchedRows.map((row) => {
+    const key = `${row.workspace_user_id}:${row.id}`;
+    const dailyActions = actionsByKey.get(key) || {};
+    const hydrated = hydrateTaskRow(row, dailyActions, actor);
+    // Mask confidential projectId if actor is not a member of that project
+    if (hydrated.projectId && !visibleProjectSet.has(Number(hydrated.projectId))) {
+      delete hydrated.projectId;
+    }
+
+    let weekPlanTotal = 0;
+    let weekPlanDone = 0;
+    const todayItems = [];
+    for (const [day, items] of Object.entries(dailyActions)) {
+      for (const item of items) {
+        if (!item || item.status === "canceled") continue;
+        const itemDone = item.status === "done" || Boolean(item.done);
+        if (day >= safeWeekStart && day <= safeWeekEnd) {
+          weekPlanTotal += 1;
+          if (itemDone) weekPlanDone += 1;
+        }
+        if (day === safeToday) {
+          todayItems.push({ title: item.title || item.content || "", done: itemDone, status: item.status });
+        }
+      }
+    }
+
+    const checklist = Array.isArray(hydrated.checklist) ? hydrated.checklist : [];
+    const isDone = hydrated.status === "已完成";
+    const isOverdue = !isDone && hydrated.deadlineMode === "date" && Boolean(hydrated.deadlineDate) && hydrated.deadlineDate < safeToday;
+
+    return {
+      ...hydrated,
+      isCollabRef: true,
+      canCoEdit: targetWsId === Number(actor.id),
+      isOverdue,
+      todayItems,
+      weekPlanTotal,
+      weekPlanDone,
+      checklistTotal: checklist.length,
+      checklistDone: checklist.filter((c) => c?.done).length,
+      workspaceUser: {
+        id: Number(row.workspace_user_id),
+        username: maskUsernameForActor(actor, row.owner_username || ""),
+        displayName: row.owner_display_name || "",
+        departmentId: row.owner_department_id ? Number(row.owner_department_id) : null,
+        departmentName: row.owner_department_name || ""
+      }
+    };
+  });
+
+  results.sort((a, b) => {
+    const aDone = a.status === "已完成" ? 1 : 0;
+    const bDone = b.status === "已完成" ? 1 : 0;
+    if (aDone !== bDone) return aDone - bDone;
+    const aToday = a.todayItems.length > 0 ? 0 : 1;
+    const bToday = b.todayItems.length > 0 ? 0 : 1;
+    if (aToday !== bToday) return aToday - bToday;
+    if (Boolean(b.blocked) !== Boolean(a.blocked)) return b.blocked ? 1 : -1;
+    return (pRank[a.priority] ?? 9) - (pRank[b.priority] ?? 9);
+  });
+
+  return { tasks: results };
+}
+
+/**
+ * Joins an authorized viewer (e.g. mentioned in comment/plan or project member) into the canonical task's
+ * `participants` list (and optionally appends a today plan item) WITHOUT cloning a duplicate task.
+ */
+export async function joinCollabTaskParticipant(actor, { workspaceUserId, taskId, todayKey = "", addTodayPlan = false } = {}) {
+  const access = await verifyCollabTaskAccess(actor, workspaceUserId, taskId);
+  if (access.archived) {
+    throw Object.assign(new Error("已归档任务无法加入协作"), { code: "INVALID_TASK" });
+  }
+  const canonicalWsId = access.workspaceUser.id;
+  const canonicalTaskId = access.task.id;
+  if (Number(canonicalWsId) === Number(actor.id)) {
+    return { task: access.task, joined: false, addedPlan: false };
+  }
+
+  let latestTask = access.task;
+  let joined = false;
+  if (!access.viaParticipant) {
+    const handle = String(actor.displayName || actor.username || "").trim();
+    const token = handle ? `@${handle}` : "";
+    if (token) {
+      const nextParticipants = [String(latestTask.participants || "").trim(), token].filter(Boolean).join(" ").trim();
+      const patched = await patchTaskRelational({
+        workspaceUserId: canonicalWsId,
+        taskId: canonicalTaskId,
+        patch: { participants: nextParticipants },
+        baseVersion: null,
+        actorUserId: actor.id,
+        actor,
+        allowProjectChange: false
+      });
+      latestTask = patched.task;
+      joined = true;
+    }
+  }
+
+  let addedPlan = false;
+  const safeToday = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
+  if (addTodayPlan) {
+    const existingDay = Array.isArray(latestTask.dailyActions?.[safeToday]) ? latestTask.dailyActions[safeToday] : [];
+    const actorLabel = actor.displayName || actor.username || "协作";
+    const planTitle = `${actorLabel}协同推进：${latestTask.name || "协作事项"}`;
+    const alreadyHas = existingDay.some((it) => it && it.status !== "canceled" && (it.title === planTitle || it.content === planTitle));
+    if (!alreadyHas) {
+      const saved = await saveTaskDayPlansRelational({
+        workspaceUserId: canonicalWsId,
+        taskId: canonicalTaskId,
+        day: safeToday,
+        items: [...existingDay, { title: planTitle, content: "", done: false, status: "pending" }],
+        baseVersion: null,
+        actorUserId: actor.id,
+        actor
+      });
+      latestTask = saved.task;
+      addedPlan = true;
+    }
+  }
+
+  return { task: latestTask, workspaceUser: access.workspaceUser, joined, addedPlan };
 }
 
 export async function listTaskComments(workspaceUserId, taskId, actor = null) {

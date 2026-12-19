@@ -6,6 +6,7 @@ import {
   dateKey,
   defaultData,
   diffDays,
+  doesRecurrenceMatchDay,
   fmtDate,
   formatDeadline,
   genId,
@@ -13,6 +14,8 @@ import {
   getMonday,
   isValidDayKey,
   loadBackup,
+  materializeRecurringTaskForWindow,
+  materializeRecurringTasksForWindow,
   normalizeData,
   normalizePlanItems,
   normalizeTask,
@@ -22,8 +25,9 @@ import {
   sortTasks,
   updateTimestamp
 } from "./data.js";
-import { clearRecentMentions, formatMentionToken, setRecentMentionsScope } from "./mentions.js";
+import { clearRecentMentions, setRecentMentionsScope } from "./mentions.js";
 import {
+  assignTaskToUser,
   changePassword,
   completeMentionPlan,
   completeMentionTask,
@@ -32,6 +36,7 @@ import {
   deleteAdminUser,
   getAiStatus,
   getCurrentUser,
+  getMyCollabTasks,
   listAdminUsers,
   listDepartments,
   listMentionUsers,
@@ -172,11 +177,21 @@ function dataReducer(state, action) {
     case "replace":
       return updateTimestamp(normalizeData(action.data));
 
-    case "addTask":
+    case "addTask": {
+      const todayRef = action.todayKey || dateKey(new Date());
+      let created = normalizeTask({ dailyActions: {}, ...action.task, id: genId() }, state.categories);
+      if (created.recurrence) {
+        created = materializeRecurringTaskForWindow(created, {
+          todayKey: todayRef,
+          windowStart: todayRef,
+          windowEnd: shiftDayKey(todayRef, 13)
+        }).task;
+      }
       return updateTimestamp({
         ...state,
-        tasks: [...state.tasks, normalizeTask({ dailyActions: {}, ...action.task, id: genId() }, state.categories)]
+        tasks: [...state.tasks, created]
       });
+    }
 
     case "addTasksBatch": {
       const additions = (action.tasks || []).map((raw) => {
@@ -336,7 +351,8 @@ function dataReducer(state, action) {
         categoryColors: { ...(state.categoryColors || {}), [action.category]: action.color }
       });
 
-    case "updateTask":
+    case "updateTask": {
+      const todayRef = action.todayKey || dateKey(new Date());
       return updateTimestamp({
         ...state,
         tasks: state.tasks.map((task) => {
@@ -350,9 +366,28 @@ function dataReducer(state, action) {
             merged.blocked = false;
             merged.blockerReason = "";
           }
-          return normalizeTask(merged, state.categories);
+          let normalized = normalizeTask(merged, state.categories);
+          if (normalized.recurrence) {
+            normalized = materializeRecurringTaskForWindow(normalized, {
+              todayKey: todayRef,
+              windowStart: todayRef,
+              windowEnd: shiftDayKey(todayRef, 13)
+            }).task;
+          }
+          return normalized;
         })
       });
+    }
+
+    case "materializeRecurring": {
+      const { tasks: nextTasks, changed } = materializeRecurringTasksForWindow(state.tasks, {
+        todayKey: action.todayKey,
+        windowStart: action.windowStart,
+        windowEnd: action.windowEnd
+      });
+      if (!changed) return state;
+      return updateTimestamp({ ...state, tasks: nextTasks });
+    }
 
     case "batchUpdateTasks": {
       const idSet = new Set(action.ids || []);
@@ -434,9 +469,19 @@ function dataReducer(state, action) {
         tasks: state.tasks.map((task) => {
           if (task.id !== action.taskId) return task;
           const nextDaily = { ...task.dailyActions };
-          if (normalized.length) nextDaily[action.day] = normalized;
-          else delete nextDaily[action.day];
-          return { ...task, dailyActions: nextDaily };
+          let nextRecurrence = task.recurrence;
+          if (normalized.length) {
+            nextDaily[action.day] = normalized;
+          } else {
+            delete nextDaily[action.day];
+            if (task.recurrence && action.day && doesRecurrenceMatchDay(task.recurrence, action.day)) {
+              const prevSkipped = Array.isArray(task.recurrence.skippedDays) ? task.recurrence.skippedDays : [];
+              if (!prevSkipped.includes(action.day)) {
+                nextRecurrence = { ...task.recurrence, skippedDays: [...prevSkipped, action.day].sort().slice(-30) };
+              }
+            }
+          }
+          return { ...task, dailyActions: nextDaily, ...(nextRecurrence ? { recurrence: nextRecurrence } : {}) };
         })
       });
     }
@@ -672,6 +717,8 @@ function App() {
   const [taskDrawer, setTaskDrawer] = useState({ open: false, mode: "create", taskId: null, task: null });
   const [planDrawer, setPlanDrawer] = useState({ open: false, taskId: null, day: null });
   const [collabDrawer, setCollabDrawer] = useState({ open: false, target: null });
+  const [collabTasks, setCollabTasks] = useState([]);
+  const collabReqIdRef = useRef(0);
   const [projectBoardRefreshKey, setProjectBoardRefreshKey] = useState(0);
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentLaunch, setAgentLaunch] = useState(null);
@@ -1112,6 +1159,53 @@ function App() {
     return count;
   }, [data.tasks, todayKey]);
 
+  const assignableUsers = useMemo(() => {
+    if (!currentUser || !canAccessTeam) return [];
+    const activeSubs = (adminUsers || []).filter((u) => u && u.isActive && Number(u.id) !== Number(currentUser.id));
+    if (!activeSubs.length) return [];
+    return [currentUser, ...activeSubs];
+  }, [currentUser, canAccessTeam, adminUsers]);
+
+  const refreshCollabTasks = useCallback(async () => {
+    if (authStatus !== "authenticated" || !workspaceUser?.id || mustChangePassword) {
+      setCollabTasks([]);
+      return;
+    }
+    const reqId = ++collabReqIdRef.current;
+    try {
+      const list = await getMyCollabTasks({
+        workspaceUserId: workspaceUser.id,
+        today: todayKey,
+        weekStart: currentWeekStart,
+        weekEnd: currentWeekEnd
+      });
+      if (reqId === collabReqIdRef.current) setCollabTasks(list);
+    } catch {
+      if (reqId === collabReqIdRef.current) setCollabTasks([]);
+    }
+  }, [authStatus, workspaceUser?.id, mustChangePassword, todayKey, currentWeekStart, currentWeekEnd]);
+
+  useEffect(() => {
+    refreshCollabTasks();
+  }, [refreshCollabTasks]);
+
+  // Auto-materialize recurring tasks for [todayKey .. visibleWeekEnd] once cloud state is synced
+  useEffect(() => {
+    if (authStatus !== "authenticated" || mustChangePassword || isReadOnlyWorkspace || sync.status !== "synced") return;
+    if (!data.tasks.some((t) => Boolean(t.recurrence))) return;
+    const visibleEnd = weekOffset > 0 && weekOffset <= 6 && days[6] ? dateKey(days[6]) : "";
+    const defaultEnd = shiftDayKey(currentWeekEnd, 7);
+    const windowEnd = visibleEnd && visibleEnd > defaultEnd ? visibleEnd : defaultEnd;
+    const check = materializeRecurringTasksForWindow(data.tasks, {
+      todayKey,
+      windowStart: todayKey,
+      windowEnd
+    });
+    if (check.changed) {
+      dispatch({ type: "materializeRecurring", todayKey, windowStart: todayKey, windowEnd });
+    }
+  }, [authStatus, mustChangePassword, isReadOnlyWorkspace, sync.status, data.tasks, todayKey, currentWeekEnd, weekOffset, days, dispatch]);
+
   // ---- Handlers ----
 
   async function handleLogin(username, password) {
@@ -1402,45 +1496,19 @@ function App() {
     pushToast("该通知缺少任务定位信息", "warning");
   }, [todayKey, workspaceUser?.id, isReadOnlyWorkspace, pushToast]);
 
-  const handleClaimCollabToToday = useCallback(({ task, owner, day }) => {
-    if (isImpersonating) {
-      pushToast("当前正在查看他人工作台，请先返回「我的工作台」再认领到今日排期", "warning");
-      return;
+  const handleAssignTask = useCallback(async ({ targetUserId, task }) => {
+    try {
+      const res = await assignTaskToUser({ targetUserId, task, todayKey });
+      setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
+      setProjectBoardRefreshKey((k) => k + 1);
+      refreshCollabTasks();
+      pushToast(`已指派给「${res.assigneeName || "成员"}」，并通知对方工作台`, "success");
+      return true;
+    } catch (err) {
+      pushToast(err?.message || "指派任务失败", "error");
+      return false;
     }
-    const ownerName = owner?.displayName || owner?.username || "同事";
-    const ownerMention = owner ? formatMentionToken(owner, mentionUsers) : "";
-    const taskTitle = `[协作·${ownerName}] ${task.name}`;
-    const existing = dataRef.current.tasks.find((t) => t.name === taskTitle);
-    const planTitle = day
-      ? `跟进 ${ownerName} 在 ${day} 提及的协作事项`
-      : `协同处理：${task.name}`;
-    if (existing) {
-      dispatch({ type: "quickAddPlan", taskId: existing.id, day: todayKey, title: planTitle });
-    } else {
-      dispatch({
-        type: "addTask",
-        task: {
-          name: taskTitle,
-          category: dataRef.current.categories.includes(task.category) ? task.category : (dataRef.current.categories[0] || "日常任务"),
-          projectId: task.projectId || null,
-          priority: task.priority || "高",
-          status: "进行中",
-          responsible: "我",
-          participants: ownerMention,
-          description: task.description || "",
-          deadlineMode: task.deadlineMode || "none",
-          deadlineDate: task.deadlineDate || "",
-          deadlineText: task.deadlineText || "",
-          dailyActions: {
-            [todayKey]: [{ title: planTitle, content: "", done: false, status: "pending" }]
-          }
-        }
-      });
-    }
-    setCollabDrawer({ open: false, target: null });
-    setView("today");
-    pushToast("已认领并加入你的今日排期", "success", { onUndo: makeBoundUndo() });
-  }, [isImpersonating, mentionUsers, dispatch, todayKey, pushToast, makeBoundUndo]);
+  }, [todayKey, refreshCollabTasks, pushToast]);
 
   async function handleOpenNotifications() {
     setShowNotifications(true);
@@ -2622,6 +2690,7 @@ function App() {
                 isImpersonating={isImpersonating}
                 readOnly={isReadOnlyWorkspace}
                 tasks={data.tasks}
+                collabTasks={collabTasks}
                 inbox={data.inbox}
                 categories={data.categories}
                 categoryColors={data.categoryColors}
@@ -2670,6 +2739,7 @@ function App() {
                 onCarryOverAll={handleCarryOverAll}
                 onArchiveTask={handleArchiveTask}
                 onOpenTask={handleOpenTask}
+                onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
                 onOpenPlanDrawer={handleOpenPlanDrawer}
                 onCreateTask={() => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null })}
                 onLoadSample={handleLoadSample}
@@ -2733,6 +2803,7 @@ function App() {
                 highlightedTaskId={highlightedTaskId}
                 todayColRef={todayColRef}
                 onOpenTask={handleOpenTask}
+                onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
                 onOpenPlanDrawer={handleOpenPlanDrawer}
                 onToggleItemDone={handleToggleItemDone}
                 onToggleInboxItem={(id) => {
@@ -2753,12 +2824,14 @@ function App() {
                 projects={projects}
                 readOnly={isReadOnlyWorkspace}
                 filteredTasks={filteredTasks}
+                collabTasks={collabTasks}
                 todayKey={todayKey}
                 weekStart={currentWeekStart}
                 weekEnd={currentWeekEnd}
                 filterCat={filterCat}
                 setFilterCat={setFilterCat}
                 onOpenTask={handleOpenTask}
+                onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
                 onOpenPlanDrawer={handleOpenPlanDrawer}
                 onQuickUpdateTask={(updated, toastMsg) => {
                   if (isReadOnlyWorkspace) return;
@@ -2791,6 +2864,8 @@ function App() {
         categoryColors={data.categoryColors}
         projects={projects}
         mentionUsers={mentionUsers}
+        assignableUsers={assignableUsers}
+        isImpersonating={isImpersonating}
         currentUser={currentUser}
         readOnly={isReadOnlyWorkspace}
         onClose={() => setTaskDrawer({ open: false, mode: "create", taskId: null, task: null })}
@@ -2807,14 +2882,15 @@ function App() {
         onSave={(draft) => {
           if (isReadOnlyWorkspace) return;
           if (taskDrawer.mode === "edit") {
-            dispatch({ type: "updateTask", task: draft });
+            dispatch({ type: "updateTask", task: draft, todayKey });
             pushToast("任务已更新", "success", { onUndo: makeBoundUndo() });
           } else {
-            dispatch({ type: "addTask", task: draft });
+            dispatch({ type: "addTask", task: draft, todayKey });
             pushToast("任务已创建", "success", { onUndo: makeBoundUndo() });
           }
           setTaskDrawer({ open: false, mode: "create", taskId: null, task: null });
         }}
+        onAssignTask={handleAssignTask}
         onArchive={handleArchiveTask}
         onDelete={handleDeleteTask}
         onCompleteMentionTask={handleCompleteMentionTask}
@@ -2842,7 +2918,10 @@ function App() {
         currentUser={currentUser}
         projects={projects}
         onClose={() => setCollabDrawer({ open: false, target: null })}
-        onClaimToMyToday={handleClaimCollabToToday}
+        onCollabJoined={() => {
+          refreshCollabTasks();
+          setProjectBoardRefreshKey((k) => k + 1);
+        }}
         onCompleteNotification={handleCompleteNotification}
         onOpenOwnerWorkspace={async (owner, task, day) => {
           setCollabDrawer({ open: false, target: null });
@@ -2869,6 +2948,7 @@ function App() {
         }}
         onTaskMutated={({ workspaceUserId }) => {
           setProjectBoardRefreshKey((k) => k + 1);
+          refreshCollabTasks();
           if (workspaceUserId && workspaceUser?.id === workspaceUserId) {
             sync.pullLatest({ flushFirst: true }).catch(() => {});
           }

@@ -33,8 +33,24 @@ import {
 import { escapeDingTalkMarkdown, isWithinScheduleWindow } from "../server/dingtalk-service.js";
 import { buildLeadershipDashboardPayload } from "../server/leadership-repository.js";
 import { buildUserMentionMap, resolveMentionedUsers } from "../server/notification-repository.js";
-import { mergeWorkspaceStatesThreeWay, taskFieldsFingerprint } from "../server/task-repository.js";
-import { buildWorkReport, formatDeadline, getCellItems, normalizeData, sameContent, sortTasks } from "../src/data.js";
+import {
+  doesRecurrenceMatchDayServer,
+  materializeRecurringPlansForTaskServer,
+  mergeWorkspaceStatesThreeWay,
+  normalizeRecurrenceServer,
+  taskFieldsFingerprint
+} from "../server/task-repository.js";
+import {
+  buildWorkReport,
+  doesRecurrenceMatchDay,
+  formatDeadline,
+  formatRecurrenceLabel,
+  getCellItems,
+  materializeRecurringTaskForWindow,
+  normalizeData,
+  sameContent,
+  sortTasks
+} from "../src/data.js";
 import {
   appendUserMention,
   findMentionedUsers,
@@ -746,9 +762,106 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(zhao.thisWeekItems[0].isInbox, true);
     assert.equal(zhao.nextWeekItems.length, 1);
     assert.equal(zhao.ongoingTasks.length, 1); // t2 has no this-week daily item, preserved as ongoing
+    assert.equal(zhao.collabTasks.length, 1); // explicitly @mentioned in t1 participants (owned by 刘昊)
+    assert.equal(zhao.collabTasks[0].taskId, "t1");
+    assert.equal(zhao.collabTasks[0].ownerName, "刘昊");
     const tang = dept.members.find((m) => m.user.id === 10);
     assert.equal(tang.thisWeekItems.length, 0);
     // Empty member sorted after active members
     assert.equal(dept.members[dept.members.length - 1].user.id, 10);
+  });
+
+  test("recurring task engine handles weekdays, weekly, monthly (incl. Feb clamp), skippedDays, deadline cap, and agent proposals", () => {
+    // Normalization & labels
+    assert.equal(normalizeRecurrenceServer({ type: "none" }), null);
+    assert.deepEqual(normalizeRecurrenceServer({ type: "weekdays" }), { type: "weekdays" });
+    assert.deepEqual(normalizeRecurrenceServer({ type: "weekly", weekday: 1 }), { type: "weekly", weekday: 1 });
+    assert.equal(formatRecurrenceLabel({ type: "weekdays" }), "每工作日");
+    assert.equal(formatRecurrenceLabel({ type: "weekly", weekday: 5 }), "每周五");
+    assert.equal(formatRecurrenceLabel({ type: "monthly", monthDay: 25 }), "每月 25 号");
+
+    // Matching rules (2026-12-19 is Saturday, 2026-12-21 is Monday)
+    assert.equal(doesRecurrenceMatchDay({ type: "weekdays" }, "2026-12-19"), false);
+    assert.equal(doesRecurrenceMatchDay({ type: "weekdays" }, "2026-12-20"), false);
+    assert.equal(doesRecurrenceMatchDay({ type: "weekdays" }, "2026-12-21"), true);
+    assert.equal(doesRecurrenceMatchDayServer({ type: "weekly", weekday: 1 }, "2026-12-21"), true);
+    assert.equal(doesRecurrenceMatchDayServer({ type: "weekly", weekday: 1 }, "2026-12-22"), false);
+    // Monthly 31st clamps to Feb 28 (non-leap 2026) and Feb 29 (leap 2028)
+    assert.equal(doesRecurrenceMatchDayServer({ type: "monthly", monthDay: 31 }, "2026-02-28"), true);
+    assert.equal(doesRecurrenceMatchDayServer({ type: "monthly", monthDay: 31 }, "2028-02-28"), false);
+    assert.equal(doesRecurrenceMatchDayServer({ type: "monthly", monthDay: 31 }, "2028-02-29"), true);
+
+    // Materialization respects todayKey lower bound, skippedDays, deadlineDate cap, and existing user entries
+    const baseTask = {
+      id: "rec1",
+      name: "公共文化云双号推文",
+      status: "进行中",
+      priority: "中",
+      deadlineMode: "date",
+      deadlineDate: "2026-12-25",
+      recurrence: { type: "weekdays", skippedDays: ["2026-12-23"] },
+      dailyActions: {
+        "2026-12-21": [{ title: "自定义周一内容", content: "", done: true, status: "done" }]
+      }
+    };
+    const matClient = materializeRecurringTaskForWindow(baseTask, {
+      todayKey: "2026-12-19",
+      windowStart: "2026-12-14", // past days must NOT be generated
+      windowEnd: "2026-12-31" // capped at deadlineDate 2026-12-25
+    });
+    assert.equal(matClient.changed, true);
+    assert.equal(matClient.task.dailyActions["2026-12-14"], undefined); // no past backfill
+    assert.equal(matClient.task.dailyActions["2026-12-19"], undefined); // Saturday skipped
+    assert.equal(matClient.task.dailyActions["2026-12-21"][0].title, "自定义周一内容"); // existing preserved
+    assert.equal(Boolean(matClient.task.dailyActions["2026-12-22"]), true);
+    assert.equal(matClient.task.dailyActions["2026-12-23"], undefined); // skippedDays respected
+    assert.equal(Boolean(matClient.task.dailyActions["2026-12-24"]), true);
+    assert.equal(Boolean(matClient.task.dailyActions["2026-12-25"]), true);
+    assert.equal(matClient.task.dailyActions["2026-12-28"], undefined); // deadline cap respected
+
+    // Server materializer matches client & stops when paused/completed
+    const pausedRes = materializeRecurringPlansForTaskServer({ ...baseTask, status: "已搁置" }, {
+      todayKey: "2026-12-19",
+      windowStart: "2026-12-19",
+      windowEnd: "2026-12-31"
+    });
+    assert.equal(pausedRes.changed, false);
+
+    // AI Agent proposal creation with recurrence materializes upcoming occurrence
+    const createdByAgent = applyProposalOperationsToState(
+      { schemaVersion: 4, categories: ["日常事务"], tasks: [], archivedTasks: [], inbox: [] },
+      {
+        type: "create_items",
+        payload: {
+          mode: "tasks",
+          items: [{ name: "每周一推文发布", recurrence: { type: "weekly", weekday: 1 }, dailyPlans: [] }]
+        }
+      },
+      { todayKey: "2026-12-19" }
+    );
+    assert.equal(createdByAgent.appliedCount, 1);
+    assert.deepEqual(createdByAgent.nextState.tasks[0].recurrence, { type: "weekly", weekday: 1 });
+    assert.equal(Boolean(createdByAgent.nextState.tasks[0].dailyActions["2026-12-21"]), true);
+    assert.equal(Boolean(createdByAgent.nextState.tasks[0].dailyActions["2026-12-28"]), true);
+
+    // Leadership dashboard projects upcoming recurring items for department view
+    const deptProj = buildLeadershipDashboardPayload({
+      mode: "department",
+      todayKey: "2026-12-19",
+      users: [{ id: 1, username: "u1", displayName: "李丹青", jobTitle: "研发", departmentId: 2, departmentName: "公共文化", deptRole: "member" }],
+      departments: [{ id: 2, name: "公共文化", parentId: null, sortOrder: 1 }],
+      tasks: [{
+        workspaceUserId: 1, id: "rt1", name: "双号推文发布", status: "进行中", priority: "中",
+        participants: "", deadlineMode: "none", deadlineDate: "", isArchived: false,
+        recurrence: { type: "weekly", weekday: 1 }
+      }],
+      dailyActions: [],
+      inboxByUser: new Map(),
+      scopeLabel: "公共文化",
+      departmentId: 2
+    });
+    assert.equal(deptProj.members[0].nextWeekItems.length, 1);
+    assert.equal(deptProj.members[0].nextWeekItems[0].day, "2026-12-21");
+    assert.equal(deptProj.members[0].nextWeekItems[0].isRecurring, true);
   });
 });

@@ -292,6 +292,31 @@ export async function getCollabItem({ workspaceUserId, taskId, day } = {}) {
   return request(`/collab/item?${params.toString()}`);
 }
 
+export async function getMyCollabTasks({ workspaceUserId, today, weekStart, weekEnd, signal } = {}, extraOptions = {}) {
+  const params = new URLSearchParams();
+  if (workspaceUserId) params.set("workspaceUserId", String(workspaceUserId));
+  if (today) params.set("today", today);
+  if (weekStart) params.set("weekStart", weekStart);
+  if (weekEnd) params.set("weekEnd", weekEnd);
+  const query = params.toString();
+  const json = await request(`/collab/my-tasks${query ? `?${query}` : ""}`, { signal: extraOptions?.signal ?? signal });
+  return json.tasks || [];
+}
+
+export async function joinCollabTask({ workspaceUserId, taskId, todayKey, addTodayPlan = false }) {
+  return request(`/collab/item/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/join`, {
+    method: "POST",
+    body: JSON.stringify({ todayKey, addTodayPlan })
+  });
+}
+
+export async function assignTaskToUser({ targetUserId, task, todayKey }) {
+  return request("/tasks/assign", {
+    method: "POST",
+    body: JSON.stringify({ targetUserId, task, todayKey })
+  });
+}
+
 export async function listTaskComments(workspaceUserId, taskId) {
   const json = await request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/comments`);
   return json.comments || [];

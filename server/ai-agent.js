@@ -57,7 +57,12 @@ import {
   getTeamOverview,
   saveStateRecord
 } from "./state-repository.js";
-import { normalizePlanItemServer, normalizeTaskServer } from "./task-repository.js";
+import {
+  materializeRecurringPlansForTaskServer,
+  normalizePlanItemServer,
+  normalizeRecurrenceServer,
+  normalizeTaskServer
+} from "./task-repository.js";
 
 const MAX_TOOL_ROUNDS = 5;
 const AGENT_FIRST_BYTE_TIMEOUT_MS = 20000;
@@ -525,6 +530,16 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
                   participants: { type: "string", description: "协作者，用 @中文姓名 空格分隔" },
                   description: { type: "string", description: "可选补充说明" },
                   checklist: { type: "array", items: { type: "string" }, description: "可选子任务检查清单条目列表" },
+                  recurrence: {
+                    type: "object",
+                    description: "可选周期重复规则（每工作日/每周固定一天/每月固定日期），不重复时省略",
+                    properties: {
+                      type: { type: "string", enum: ["weekdays", "weekly", "monthly"] },
+                      weekday: { type: "integer", description: "type=weekly 时 1=周一..7=周日" },
+                      monthDay: { type: "integer", description: "type=monthly 时 1..31" }
+                    },
+                    required: ["type"]
+                  },
                   day: { type: "string", description: "mode=inbox 时归属日期 YYYY-MM-DD，默认今天" },
                   dailyPlans: {
                     type: "array",
@@ -803,7 +818,8 @@ export function applyProposalOperationsToState(state, proposal, { todayKey, ment
         .slice(0, 20);
 
       const deadlineDate = isValidIsoDay(raw?.deadlineDate) ? raw.deadlineDate : "";
-      const task = normalizeTask({
+      const recurrence = normalizeRecurrenceServer(raw?.recurrence);
+      let task = normalizeTask({
         id: genId(),
         name,
         category: categories.includes(raw?.category) ? raw.category : categories[0],
@@ -817,8 +833,16 @@ export function applyProposalOperationsToState(state, proposal, { todayKey, ment
         participants: normalizeMentionTextToChinese(String(raw?.participants || "").trim(), mentionUsers).slice(0, 200),
         description: normalizeMentionTextToChinese(String(raw?.description || "").trim(), mentionUsers).slice(0, 1000),
         checklist,
+        ...(recurrence ? { recurrence } : {}),
         dailyActions
       }, categories);
+      if (task.recurrence) {
+        task = materializeRecurringPlansForTaskServer(task, {
+          todayKey: safeToday,
+          windowStart: safeToday,
+          windowEnd: shiftIsoDay(safeToday, 13)
+        }).task;
+      }
       nextTasks.push(task);
       appliedCount += 1;
     }
@@ -1548,6 +1572,7 @@ async function executeAgentTool(name, args, ctx) {
           .map((c) => String(typeof c === "string" ? c : c?.text || "").trim().slice(0, 200))
           .filter(Boolean)
           .slice(0, 15);
+        const recurrence = normalizeRecurrenceServer(item?.recurrence);
         return {
           name: cleanName,
           category: categories.includes(item?.category) ? item.category : categories[0],
@@ -1558,7 +1583,8 @@ async function executeAgentTool(name, args, ctx) {
           participants: normalizeMentionTextToChinese(String(item?.participants || "").trim(), mentionUsers).slice(0, 200),
           description: normalizeMentionTextToChinese(String(item?.description || "").trim(), mentionUsers).slice(0, 500),
           ...(checklist.length ? { checklist } : {}),
-          dailyPlans: dailyPlans.length ? dailyPlans : [{ day: due || todayKey, title: cleanName, content: "" }]
+          ...(recurrence ? { recurrence } : {}),
+          dailyPlans: dailyPlans.length ? dailyPlans : (recurrence ? [] : [{ day: due || todayKey, title: cleanName, content: "" }])
         };
       })
       .filter(Boolean);
