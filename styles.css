@@ -3742,6 +3742,123 @@ textarea:focus-visible,
   word-break: break-word;
 }
 
+/* Task Activity Timeline (lightweight single-line system events mixed with comments) */
+.timeline-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 7px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.timeline-filter-btn {
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 8px;
+  border-radius: 5px;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.timeline-filter-btn:hover {
+  color: var(--ink-primary);
+}
+
+.timeline-filter-btn.active {
+  background: var(--surface);
+  color: var(--ink-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.timeline-fold-btn {
+  display: block;
+  width: 100%;
+  margin: 0 0 8px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  border: 1px dashed var(--border);
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 12px;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.timeline-fold-btn:hover {
+  background: var(--surface-subtle);
+  color: var(--ink-primary);
+  border-color: var(--border-strong);
+}
+
+.timeline-stream {
+  display: flex;
+  flex-direction: column;
+}
+
+.activity-item {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 4px 4px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+}
+
+.activity-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  transform: translateY(-1px);
+  background: var(--ink-faint);
+}
+
+.activity-dot.tone-accent {
+  background: var(--accent);
+}
+
+.activity-dot.tone-success {
+  background: var(--success);
+}
+
+.activity-dot.tone-warning {
+  background: var(--warning);
+}
+
+.activity-dot.tone-danger {
+  background: var(--danger);
+}
+
+.activity-dot.tone-muted {
+  background: var(--ink-faint);
+}
+
+.activity-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.activity-actor {
+  color: var(--ink-secondary);
+  font-weight: 600;
+}
+
+.activity-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--ink-faint);
+}
+
 /* Inbox (随手记收件箱) */
 .inbox-row {
   display: flex;

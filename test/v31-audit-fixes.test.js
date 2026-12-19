@@ -4,6 +4,11 @@ import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
+  buildDailyPlanActivityEntries,
+  buildDayPlanActivityEntries,
+  buildTaskActivityEntries
+} from "../server/activity-repository.js";
+import {
   AI_PROVIDER_PRESETS,
   buildReportPolishSystemPrompt,
   extractJsonFromText,
@@ -689,5 +694,101 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(deptProj.members[0].nextWeekItems.length, 1);
     assert.equal(deptProj.members[0].nextWeekItems[0].day, "2026-12-21");
     assert.equal(deptProj.members[0].nextWeekItems[0].isRecurring, true);
+  });
+
+  test("task activity engine records high-signal collaborative transitions, pairs cross-day moves, and suppresses noise", () => {
+    const baseTask = {
+      id: "t-act-1",
+      name: "联调接口",
+      status: "待启动",
+      priority: "中",
+      responsible: "邹可萱",
+      participants: "@李丹青",
+      blocked: false,
+      blockerReason: "",
+      deadlineMode: "date",
+      deadlineDate: "2026-12-24",
+      deadlineText: "",
+      description: "初版说明",
+      dailyActions: {
+        "2026-12-21": [{ title: "输出接口文档", content: "", done: false, status: "pending" }]
+      }
+    };
+
+    // 1. Direct assignment creation
+    const assigned = buildTaskActivityEntries(null, false, baseTask, false, {
+      context: { assignedToName: "邹可萱" }
+    });
+    assert.equal(assigned.length, 1);
+    assert.equal(assigned[0].actionType, "assigned");
+    assert.match(assigned[0].summary, /指派给「邹可萱」/);
+
+    // 2. Minor description-only tweak produces ZERO noisy entries
+    const noiseOnly = buildTaskActivityEntries(baseTask, false, { ...baseTask, description: "补充两句话" }, false);
+    assert.equal(noiseOnly.length, 0);
+
+    // 3. Status, priority, deadline, blocker, collaborator diff
+    const mutated = {
+      ...baseTask,
+      status: "进行中",
+      priority: "高",
+      deadlineDate: "2026-12-26",
+      blocked: true,
+      blockerReason: "等待第三方回调白名单",
+      participants: "@李丹青 @汤林超"
+    };
+    const diffs = buildTaskActivityEntries(baseTask, false, mutated, false);
+    const types = diffs.map((d) => d.actionType);
+    assert.deepEqual(types, ["status_changed", "priority_changed", "deadline_changed", "blocker_changed", "collaborators_changed"]);
+    assert.match(diffs[0].summary, /「待启动」改为「进行中」/);
+    assert.match(diffs[2].summary, /2026-12-24 改为 2026-12-26/);
+    assert.match(diffs[3].summary, /标记为阻塞：等待第三方回调白名单/);
+    assert.match(diffs[4].summary, /添加了协作者 @汤林超/);
+
+    // 4. Completing a blocked task logs status change without redundant blocker-cleared noise
+    const completed = { ...mutated, status: "已完成", blocked: false, blockerReason: "" };
+    const completeDiff = buildTaskActivityEntries(mutated, false, completed, false);
+    assert.deepEqual(completeDiff.map((d) => d.actionType), ["status_changed"]);
+
+    // 5. Joining collaboration produces clean single entry
+    const joined = buildTaskActivityEntries(
+      baseTask,
+      false,
+      { ...baseTask, participants: "@李丹青 @刘昊" },
+      false,
+      { context: { joinedCollab: true, skipDailyPlans: true } }
+    );
+    assert.equal(joined.length, 1);
+    assert.equal(joined[0].summary, "加入了该任务协作");
+
+    // 6. Cross-day reschedule pairs into one move entry; bulk recurring fill collapses into one summary
+    const moved = buildDailyPlanActivityEntries(
+      { "2026-12-21": [{ title: "输出接口文档", done: false, status: "pending" }] },
+      { "2026-12-23": [{ title: "输出接口文档", done: false, status: "pending", deferredFrom: "2026-12-21" }] }
+    );
+    assert.equal(moved.length, 1);
+    assert.match(moved[0].summary, /12\/21 调整至 12\/23/);
+
+    const bulk = buildDailyPlanActivityEntries(
+      {},
+      {
+        "2026-12-21": [{ title: "晨会同步", done: false, status: "pending" }],
+        "2026-12-22": [{ title: "晨会同步", done: false, status: "pending" }],
+        "2026-12-23": [{ title: "晨会同步", done: false, status: "pending" }],
+        "2026-12-24": [{ title: "晨会同步", done: false, status: "pending" }],
+        "2026-12-25": [{ title: "晨会同步", done: false, status: "pending" }]
+      }
+    );
+    assert.equal(bulk.length, 1);
+    assert.match(bulk[0].summary, /新增了 5 条排期（12\/21 ~ 12\/25）/);
+
+    // 7. Single-day toggle completion
+    const toggled = buildDayPlanActivityEntries(
+      [{ title: "核对报价", done: false, status: "pending" }],
+      [{ title: "核对报价", done: true, status: "done" }],
+      "2026-12-22"
+    );
+    assert.equal(toggled.length, 1);
+    assert.match(toggled[0].summary, /完成了 12\/22 排期「核对报价」/);
   });
 });

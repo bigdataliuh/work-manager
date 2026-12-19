@@ -1,3 +1,4 @@
+import { listTaskActivities } from "./activity-repository.js";
 import {
   canAccessUserWorkspace,
   getUserById,
@@ -308,7 +309,8 @@ export async function joinCollabTaskParticipant(actor, { workspaceUserId, taskId
         baseVersion: null,
         actorUserId: actor.id,
         actor,
-        allowProjectChange: false
+        allowProjectChange: false,
+        activityContext: { joinedCollab: true }
       });
       latestTask = patched.task;
       joined = true;
@@ -337,7 +339,8 @@ export async function joinCollabTaskParticipant(actor, { workspaceUserId, taskId
     }
   }
 
-  return { task: latestTask, workspaceUser: access.workspaceUser, joined, addedPlan };
+  const activities = await listTaskActivities(canonicalWsId, canonicalTaskId, actor);
+  return { task: latestTask, workspaceUser: access.workspaceUser, joined, addedPlan, activities };
 }
 
 export async function listTaskComments(workspaceUserId, taskId, actor = null) {
@@ -362,11 +365,15 @@ export async function listTaskComments(workspaceUserId, taskId, actor = null) {
 export async function getCollabTaskDetail(actor, { workspaceUserId, taskId, day = null }) {
   const access = await verifyCollabTaskAccess(actor, workspaceUserId, taskId);
   const canonicalTaskId = access.task.id;
-  const comments = await listTaskComments(access.workspaceUser.id, canonicalTaskId, actor);
+  const [comments, activities] = await Promise.all([
+    listTaskComments(access.workspaceUser.id, canonicalTaskId, actor),
+    listTaskActivities(access.workspaceUser.id, canonicalTaskId, actor)
+  ]);
   return {
     ...access,
     day: day || null,
-    comments
+    comments,
+    activities
   };
 }
 

@@ -12,12 +12,13 @@ import {
   shiftDayKey
 } from "../data.js";
 import { appendUserMention, findMentionedUsers, hasMentionSyntax, removeUserMention } from "../mentions.js";
-import { addTaskComment, aiBreakdownTask, listTaskComments } from "../sync.js";
+import { addTaskComment, aiBreakdownTask, getTaskTimeline } from "../sync.js";
 import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { MentionPicker } from "./MentionPicker.jsx";
-import { Avatar, Modal } from "./UI.jsx";
+import { TaskTimeline } from "./TaskTimeline.jsx";
+import { Modal } from "./UI.jsx";
 
 function taskHasMentions(task) {
   return hasMentionSyntax([task?.name, task?.responsible, task?.participants, task?.description].filter(Boolean).join(" "));
@@ -92,8 +93,9 @@ export function TaskDrawer({
   const initKeyRef = useRef("");
   const initialSnapshotRef = useRef("");
 
-  // Comments state (edit mode)
+  // Comments & activity timeline state (edit mode)
   const [comments, setComments] = useState([]);
+  const [activities, setActivities] = useState([]);
   const [commentText, setCommentText] = useState("");
   const [commentBusy, setCommentBusy] = useState(false);
 
@@ -153,14 +155,23 @@ export function TaskDrawer({
   useEffect(() => {
     if (!open || mode !== "edit" || !initialTask?.id || !workspaceUserId) {
       setComments([]);
+      setActivities([]);
       return;
     }
     let active = true;
-    listTaskComments(workspaceUserId, initialTask.id)
-      .then((list) => { if (active) setComments(list); })
-      .catch(() => { if (active) setComments([]); });
+    getTaskTimeline(workspaceUserId, initialTask.id)
+      .then((res) => {
+        if (!active) return;
+        setComments(res.comments || []);
+        setActivities(res.activities || []);
+      })
+      .catch(() => {
+        if (!active) return;
+        setComments([]);
+        setActivities([]);
+      });
     return () => { active = false; };
-  }, [open, mode, initialTask?.id, workspaceUserId]);
+  }, [open, mode, initialTask?.id, initialTask?.version, initialTask?.updatedAt, workspaceUserId]);
 
   useEffect(() => () => {
     openSessionRef.current += 1;
@@ -979,53 +990,23 @@ export function TaskDrawer({
         </div>
       ) : null}
 
-      {/* Comments Stream (Edit Mode) */}
+      {/* Activity Log & Comments Timeline (Edit Mode) */}
       {mode === "edit" && draft.id ? (
-        <div className="drawer-section">
-          <div className="drawer-section-head">
-            <span className="drawer-section-title"><Icon.MessageSquare size={14} /> 协作评论与进展 ({comments.length})</span>
-          </div>
-          {!comments.length ? (
-            <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: "4px 0 10px" }}>
-              暂无评论。在下方输入 @ 可直接提及同事并推送钉钉/站内提醒。
-            </div>
-          ) : comments.map((c) => (
-            <div key={c.id} className="comment-item">
-              <div className="comment-head">
-                <div className="comment-author">
-                  <Avatar name={c.author.displayName || c.author.username} seed={c.author.username} size={20} />
-                  <span>{c.author.displayName || c.author.username}</span>
-                  {c.author.departmentName ? <span className="mention-option-dept">{c.author.departmentName}</span> : null}
-                </div>
-                <time className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                  {c.createdAt ? new Date(c.createdAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""}
-                </time>
-              </div>
-              <div className="comment-body">{c.content}</div>
-            </div>
-          ))}
-          <form onSubmit={handleAddComment} style={{ display: "flex", gap: 8, marginTop: 8, alignItems: "flex-end" }}>
-            <MentionInput
-              as="textarea"
-              rows={2}
-              className="field-textarea"
-              users={mentionUsers}
-              currentUser={currentUser}
-              value={commentText}
-              onChange={setCommentText}
-              onKeyDown={(e) => {
-                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                  e.preventDefault();
-                  handleAddComment();
-                }
-              }}
-              placeholder="补充进展或 @同事 协同处理（Ctrl+Enter 发送）…"
-            />
-            <button type="submit" className="btn btn-primary btn-sm" style={{ height: 34 }} disabled={!commentText.trim() || commentBusy}>
-              <Icon.Send size={13} /> 发送
-            </button>
-          </form>
-        </div>
+        <TaskTimeline
+          taskKey={`${workspaceUserId}:${draft.id}`}
+          comments={comments}
+          activities={activities}
+          mentionUsers={mentionUsers}
+          currentUser={currentUser}
+          commentText={commentText}
+          onCommentTextChange={setCommentText}
+          onSubmitComment={handleAddComment}
+          sending={commentBusy}
+          placeholder="补充进展或 @同事 协同处理（Ctrl+Enter 发送）…"
+          emptyHint="暂无动态或评论。在下方输入 @ 可直接提及同事并推送钉钉/站内提醒。"
+          avatarSize={20}
+          compactSubmit
+        />
       ) : null}
     </Modal>
   );

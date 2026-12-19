@@ -1,6 +1,13 @@
 import crypto from "node:crypto";
 
 import {
+  buildDayPlanActivityEntries,
+  buildTaskActivityEntries,
+  deleteTaskActivitiesInTx,
+  insertBatchTaskActivitiesInTx,
+  insertTaskActivitiesInTx
+} from "./activity-repository.js";
+import {
   canAccessUserWorkspace,
   getUserById,
   isSuperAdmin,
@@ -1045,7 +1052,7 @@ export async function syncWorkspaceTasksDiff(
   previousState,
   nextState,
   actorUserId,
-  { actor = null, dbSortOrderMap = null } = {}
+  { actor = null, dbSortOrderMap = null, skipActivityLog = false } = {}
 ) {
   const validProjectIds = await loadAllowedProjectIdsForWorkspace(conn, userId, actor);
 
@@ -1116,6 +1123,7 @@ export async function syncWorkspaceTasksDiff(
         "DELETE FROM task_comments WHERE workspace_user_id = ? AND task_id IN (?)",
         [userId, chunk]
       );
+      await deleteTaskActivitiesInTx(conn, userId, chunk);
     }
     // Remove unread notifications pointing to deleted tasks so users don't hit 404 dead links
     for (const delId of deletedIds.slice(0, 50)) {
@@ -1142,6 +1150,7 @@ export async function syncWorkspaceTasksDiff(
   const insertTaskTuples = [];
   const insertActionTuples = [];
   const sortOrderOnlyUpdates = [];
+  const activityRows = [];
 
   for (const entry of nextEntries) {
     const { task, isArchived, sortOrder } = entry;
@@ -1151,6 +1160,12 @@ export async function syncWorkspaceTasksDiff(
       task.version = 1;
       insertTaskTuples.push(buildTaskInsertTuple(userId, task, { isArchived, sortOrder, actorUserId }));
       insertActionTuples.push(...buildDailyActionTuples(userId, task.id, task.dailyActions));
+      if (!skipActivityLog) {
+        const createdEntries = buildTaskActivityEntries(null, false, task, isArchived);
+        for (const act of createdEntries) {
+          activityRows.push({ workspaceUserId: userId, taskId: task.id, actorUserId, ...act });
+        }
+      }
       continue;
     }
 
@@ -1159,6 +1174,12 @@ export async function syncWorkspaceTasksDiff(
     const orderChanged = prev.sortOrder !== sortOrder;
 
     if (fieldsChanged || actionsChanged) {
+      if (!skipActivityLog) {
+        const diffEntries = buildTaskActivityEntries(prev.task, prev.isArchived, task, isArchived);
+        for (const act of diffEntries) {
+          activityRows.push({ workspaceUserId: userId, taskId: task.id, actorUserId, ...act });
+        }
+      }
       await conn.query(
         `UPDATE tasks
             SET name = ?, category = ?, status = ?, priority = ?, responsible = ?, participants = ?,
@@ -1230,6 +1251,9 @@ export async function syncWorkspaceTasksDiff(
   }
   if (insertActionTuples.length) {
     await batchInsertDailyActions(conn, insertActionTuples);
+  }
+  if (activityRows.length) {
+    await insertBatchTaskActivitiesInTx(conn, activityRows);
   }
 }
 
@@ -1351,7 +1375,8 @@ export async function patchTaskRelational({
   baseVersion = null,
   actorUserId,
   allowProjectChange = false,
-  actor = null
+  actor = null,
+  activityContext = {}
 }) {
   const wsId = Number(workspaceUserId);
   const safeTaskId = String(taskId || "").trim();
@@ -1506,6 +1531,13 @@ export async function patchTaskRelational({
       ? [nextTask]
       : [];
 
+    const activityEntries = buildTaskActivityEntries(existingTask, wasArchived, nextTask, isArchived, {
+      context: { ...activityContext, skipDailyPlans: true }
+    });
+    if (activityEntries.length) {
+      await insertTaskActivitiesInTx(conn, wsId, safeTaskId, actorUserId, activityEntries);
+    }
+
     const [updatedRows] = await conn.query(
       `SELECT t.*, upd.username AS updated_by_username, upd.display_name AS updated_by_display_name
          FROM tasks t
@@ -1627,6 +1659,9 @@ export async function saveTaskDayPlansRelational({
     );
     const hydratedTask = hydrateTaskRow(updatedRows[0], dailyActions, actor);
 
+    const prevTaskObj = (fullBeforeState.tasks || []).find((t) => t.id === safeTaskId);
+    const prevDayItems = prevTaskObj?.dailyActions?.[safeDay] || [];
+
     const afterState = {
       ...fullBeforeState,
       tasks: fullBeforeState.tasks.map((t) => (t.id === safeTaskId ? hydratedTask : t))
@@ -1637,6 +1672,11 @@ export async function saveTaskDayPlansRelational({
       beforeState: fullBeforeState,
       afterState
     });
+
+    const planActivities = buildDayPlanActivityEntries(prevDayItems, normalizedItems, safeDay);
+    if (planActivities.length) {
+      await insertTaskActivitiesInTx(conn, wsId, safeTaskId, actorUserId, planActivities);
+    }
 
     await conn.commit();
 
@@ -1749,6 +1789,16 @@ export async function createProjectTaskRelational({ actor, projectId, payload = 
       afterState
     });
     const newlyBlocked = task.blocked && task.status !== "已完成" ? [task] : [];
+
+    const projectCreateActivities = buildTaskActivityEntries(null, false, task, false, {
+      context: {
+        createdViaProject: true,
+        assignedToName: wsId !== Number(actor.id) ? (assignee.display_name || assignee.username) : ""
+      }
+    });
+    if (projectCreateActivities.length) {
+      await insertTaskActivitiesInTx(conn, wsId, task.id, actor.id, projectCreateActivities);
+    }
 
     const [inserted] = await conn.query(
       `SELECT t.*, upd.username AS updated_by_username, upd.display_name AS updated_by_display_name
@@ -1889,6 +1939,15 @@ export async function createAssignedTaskRelational({ actor, targetUserId, payloa
     });
     const allCreatedMentions = [...assignNotifs, ...createdMentions];
     const newlyBlocked = task.blocked && task.status !== "已完成" ? [task] : [];
+
+    const assignActivities = buildTaskActivityEntries(null, false, task, false, {
+      context: {
+        assignedToName: wsId !== Number(actor.id) ? (targetUser.displayName || targetUser.username) : ""
+      }
+    });
+    if (assignActivities.length) {
+      await insertTaskActivitiesInTx(conn, wsId, task.id, actor.id, assignActivities);
+    }
 
     const [inserted] = await conn.query(
       `SELECT t.*, upd.username AS updated_by_username, upd.display_name AS updated_by_display_name

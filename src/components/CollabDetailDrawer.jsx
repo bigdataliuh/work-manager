@@ -6,7 +6,8 @@ import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { MentionPicker } from "./MentionPicker.jsx";
-import { Avatar, DeadlineChip, Modal, PriorityBadge, StatusBadge } from "./UI.jsx";
+import { TaskTimeline } from "./TaskTimeline.jsx";
+import { DeadlineChip, Modal, PriorityBadge, StatusBadge } from "./UI.jsx";
 
 function safeExternalUrl(raw) {
   const s = String(raw || "").trim();
@@ -127,7 +128,11 @@ export function CollabDetailDrawer({
       const res = await patchCollabTask(owner.id, task.id, patch, task.version ?? null);
       if (targetKeyRef.current !== reqKey) return false;
       if (res?.task) {
-        setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
+        setDetail((prev) => (prev ? {
+          ...prev,
+          task: res.task,
+          ...(Array.isArray(res.activities) ? { activities: res.activities } : {})
+        } : prev));
         setBlockerInput(res.task?.blockerReason || "");
         onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
       }
@@ -204,7 +209,11 @@ export function CollabDetailDrawer({
       const res = await saveCollabTaskPlans(owner.id, task.id, day, nextItems, task.version ?? null);
       if (targetKeyRef.current !== reqKey) return;
       if (res?.task) {
-        setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
+        setDetail((prev) => (prev ? {
+          ...prev,
+          task: res.task,
+          ...(Array.isArray(res.activities) ? { activities: res.activities } : {})
+        } : prev));
         onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
       }
     } catch (err) {
@@ -234,7 +243,11 @@ export function CollabDetailDrawer({
       const res = await saveCollabTaskPlans(owner.id, task.id, targetDay, nextItems, task.version ?? null);
       if (targetKeyRef.current !== reqKey) return;
       if (res?.task) {
-        setDetail((prev) => (prev ? { ...prev, task: res.task } : prev));
+        setDetail((prev) => (prev ? {
+          ...prev,
+          task: res.task,
+          ...(Array.isArray(res.activities) ? { activities: res.activities } : {})
+        } : prev));
         onTaskMutated?.({ workspaceUserId: owner.id, task: res.task });
       }
       setNewPlanText("");
@@ -330,6 +343,7 @@ export function CollabDetailDrawer({
                       setDetail((prev) => (prev ? {
                         ...prev,
                         task: res.task || prev.task,
+                        ...(Array.isArray(res.activities) ? { activities: res.activities } : {}),
                         viaParticipant: true,
                         canCoEdit: true
                       } : prev));
@@ -795,56 +809,22 @@ export function CollabDetailDrawer({
             </div>
           ) : null}
 
-          {/* Comments Thread */}
-          <div className="drawer-section">
-            <div className="drawer-section-head">
-              <span className="drawer-section-title">
-                <Icon.MessageSquare size={14} /> 协作评论 ({detail.comments?.length || 0})
-              </span>
-            </div>
-
-            {!detail.comments?.length ? (
-              <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: "8px 0 12px" }}>
-                还没有评论，输入进展或 @同事 发起讨论。
-              </div>
-            ) : detail.comments.map((c) => (
-              <div key={c.id} className="comment-item">
-                <div className="comment-head">
-                  <div className="comment-author">
-                    <Avatar name={c.author.displayName || c.author.username} seed={c.author.username} size={22} />
-                    <span>{c.author.displayName || c.author.username}</span>
-                    {c.author.departmentName ? <span className="mention-option-dept">{c.author.departmentName}</span> : null}
-                  </div>
-                  <time className="tabular" style={{ fontSize: 11, color: "var(--ink-muted)" }}>
-                    {c.createdAt ? new Date(c.createdAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" }) : ""}
-                  </time>
-                </div>
-                <div className="comment-body">{c.content}</div>
-              </div>
-            ))}
-
-            <form onSubmit={handleSendComment} style={{ display: "flex", gap: 8, marginTop: 10, alignItems: "flex-end" }}>
-              <MentionInput
-                as="textarea"
-                rows={2}
-                className="field-textarea"
-                users={mentionUsers}
-                currentUser={currentUser}
-                value={commentText}
-                onChange={setCommentText}
-                onKeyDown={(e) => {
-                  if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
-                    e.preventDefault();
-                    handleSendComment();
-                  }
-                }}
-                placeholder="写下进展、反馈或卡点，输入 @ 提及同事（Ctrl+Enter 发送）…"
-              />
-              <button type="submit" className="btn btn-primary" disabled={!commentText.trim() || sending}>
-                <Icon.Send size={14} /> {sending ? "发送中" : "发送"}
-              </button>
-            </form>
-          </div>
+          {/* Activity Log & Comments Timeline */}
+          <TaskTimeline
+            taskKey={targetKey}
+            comments={detail.comments}
+            activities={detail.activities}
+            mentionUsers={mentionUsers}
+            currentUser={currentUser}
+            commentText={commentText}
+            onCommentTextChange={setCommentText}
+            onSubmitComment={handleSendComment}
+            sending={sending}
+            placeholder="写下进展、反馈或卡点，输入 @ 提及同事（Ctrl+Enter 发送）…"
+            emptyHint="还没有动态或评论，输入进展或 @同事 发起讨论。"
+            avatarSize={22}
+            compactSubmit={false}
+          />
         </>
       ) : null}
     </Modal>

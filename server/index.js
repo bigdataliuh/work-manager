@@ -50,6 +50,7 @@ import {
   rejectAgentProposal,
   runAgentChatStream
 } from "./ai-agent.js";
+import { ensureActivitySchema, listTaskActivities } from "./activity-repository.js";
 import {
   addTaskComment,
   ensureCollabSchema,
@@ -1154,7 +1155,8 @@ app.patch("/api/tasks/:workspaceUserId/:taskId", requireAuth, async (request, re
         tasks: result.events.newlyBlocked
       }).catch(() => {});
     }
-    response.json({ task: result.task, archived: result.archived, revision: result.revision });
+    const activities = await listTaskActivities(access.workspaceUser.id, access.task.id, request.user);
+    response.json({ task: result.task, archived: result.archived, revision: result.revision, activities });
   } catch (error) {
     if (error?.code === "TASK_CONFLICT") {
       response.status(409).json({ message: error.message, code: error.code, latestTask: error.latestTask });
@@ -1191,7 +1193,8 @@ app.put("/api/tasks/:workspaceUserId/:taskId/plans/:day", requireAuth, async (re
         projectId: result.task?.projectId || null
       }).catch(() => {});
     }
-    response.json({ task: result.task, day: result.day, items: result.items, revision: result.revision });
+    const activities = await listTaskActivities(access.workspaceUser.id, access.task.id, request.user);
+    response.json({ task: result.task, day: result.day, items: result.items, revision: result.revision, activities });
   } catch (error) {
     if (error?.code === "TASK_CONFLICT") {
       response.status(409).json({ message: error.message, code: error.code, latestTask: error.latestTask });
@@ -1427,8 +1430,24 @@ app.post("/api/tasks/assign", requireAuth, async (request, response, next) => {
 app.get("/api/tasks/:workspaceUserId/:taskId/comments", requireAuth, async (request, response, next) => {
   try {
     const access = await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
-    const comments = await listTaskComments(access.workspaceUser.id, access.task.id, request.user);
-    response.json({ comments });
+    const [comments, activities] = await Promise.all([
+      listTaskComments(access.workspaceUser.id, access.task.id, request.user),
+      listTaskActivities(access.workspaceUser.id, access.task.id, request.user)
+    ]);
+    response.json({ comments, activities });
+  } catch (error) {
+    if (error?.code === "INVALID_TARGET") { response.status(400).json({ message: error.message }); return; }
+    if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    next(error);
+  }
+});
+
+app.get("/api/tasks/:workspaceUserId/:taskId/activities", requireAuth, async (request, response, next) => {
+  try {
+    const access = await verifyCollabTaskAccess(request.user, request.params.workspaceUserId, request.params.taskId);
+    const activities = await listTaskActivities(access.workspaceUser.id, access.task.id, request.user);
+    response.json({ activities });
   } catch (error) {
     if (error?.code === "INVALID_TARGET") { response.status(400).json({ message: error.message }); return; }
     if (error?.code === "FORBIDDEN") { response.status(403).json({ message: error.message }); return; }
@@ -1832,6 +1851,7 @@ async function initializeDatabase() {
       await ensureSchema();
       await ensureTaskSchema();
       await ensureCollabSchema();
+      await ensureActivitySchema();
       await ensureDingTalkSchema();
       await ensureAiSchema();
       await migrateLegacyStateToAdmin();

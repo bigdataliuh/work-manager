@@ -322,6 +322,19 @@ export async function listTaskComments(workspaceUserId, taskId) {
   return json.comments || [];
 }
 
+export async function getTaskTimeline(workspaceUserId, taskId) {
+  const json = await request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/comments`);
+  return {
+    comments: Array.isArray(json.comments) ? json.comments : [],
+    activities: Array.isArray(json.activities) ? json.activities : []
+  };
+}
+
+export async function listTaskActivities(workspaceUserId, taskId) {
+  const json = await request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/activities`);
+  return Array.isArray(json.activities) ? json.activities : [];
+}
+
 export async function addTaskComment(workspaceUserId, taskId, content) {
   const json = await request(`/tasks/${encodeURIComponent(workspaceUserId)}/${encodeURIComponent(taskId)}/comments`, {
     method: "POST",

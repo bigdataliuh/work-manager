@@ -184,6 +184,20 @@ CREATE TABLE IF NOT EXISTS task_comments (
   CONSTRAINT fk_task_comments_author FOREIGN KEY (author_user_id) REFERENCES users(id) ON DELETE CASCADE
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS task_activities (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  workspace_user_id INT UNSIGNED NOT NULL,
+  task_id VARCHAR(64) NOT NULL,
+  actor_user_id INT UNSIGNED NULL DEFAULT NULL,
+  action_type VARCHAR(40) NOT NULL,
+  summary VARCHAR(500) NOT NULL,
+  detail_json TEXT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  INDEX idx_task_activities_target (workspace_user_id, task_id, created_at, id),
+  CONSTRAINT fk_task_activities_workspace FOREIGN KEY (workspace_user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_task_activities_actor FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS dingtalk_webhooks (
   id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   scope_type VARCHAR(20) NOT NULL,

@@ -963,7 +963,8 @@ export async function saveStateRecord(
     // Persist relational diff to `tasks` + `task_daily_actions` (passing real DB sort_order & actor for project scoping)
     await syncWorkspaceTasksDiff(connection, userId, previousState, normalizedState, actorUserId, {
       actor,
-      dbSortOrderMap: relPrev.sortOrderMap
+      dbSortOrderMap: relPrev.sortOrderMap,
+      skipActivityLog: Boolean(forceReplace)
     });
 
     // Keep lightweight workspace metadata (categories, colors, inbox) in `user_states.data_json`
