@@ -1214,32 +1214,22 @@ export function TodayView({
                     description={
                       readOnly
                         ? "该成员今天暂未安排每日计划。"
-                        : (canRunTodayPlanner
-                            ? `在上方直接写下临时待办（回车即加），或打开「AI 助手」帮你安排今日事项与重点。`
-                            : "在上方直接记一条今天的临时待办，或点「新建任务」开始推进跨天工作。")
+                        : "在上方直接写下临时待办（回车即加），或通过「新建任务」「AI 助手」安排今日事项。"
                     }
                     actions={!readOnly ? (
-                      canRunTodayPlanner ? (
-                        <>
-                          <button type="button" className="btn btn-primary" onClick={() => onOpenAiAssistant?.()}>
-                            <Icon.Sparkles size={14} /> AI 助手
+                      <>
+                        <button type="button" className="btn btn-secondary" onClick={onCreateTask}>
+                          <Icon.Plus size={15} /> 新建任务
+                        </button>
+                        <button type="button" className="btn btn-primary" onClick={() => onOpenAiAssistant?.()}>
+                          <Icon.Sparkles size={14} /> AI 助手
+                        </button>
+                        {!tasks.length ? (
+                          <button type="button" className="btn btn-secondary" onClick={onLoadSample}>
+                            载入示例任务
                           </button>
-                          <button type="button" className="btn btn-secondary" onClick={onCreateTask}>
-                            <Icon.Plus size={15} /> 新建任务
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button type="button" className="btn btn-primary" onClick={onCreateTask}>
-                            <Icon.Plus size={15} /> 新建任务
-                          </button>
-                          {!tasks.length ? (
-                            <button type="button" className="btn btn-secondary" onClick={onLoadSample}>
-                              载入示例任务
-                            </button>
-                          ) : null}
-                        </>
-                      )
+                        ) : null}
+                      </>
                     ) : null}
                   />
                 ) : null
