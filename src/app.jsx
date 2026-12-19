@@ -2611,6 +2611,7 @@ function App() {
                 categoryColors={data.categoryColors}
                 projects={projects}
                 inbox={data.inbox}
+                collabTasks={collabTasks}
                 mentionUsers={mentionUsers}
                 currentUser={currentUser}
                 readOnly={isReadOnlyWorkspace}

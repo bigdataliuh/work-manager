@@ -279,11 +279,114 @@ function loadWorkdaysPref() {
   return true;
 }
 
+const WeekCollabRow = React.memo(function WeekCollabRow({
+  task,
+  projectById,
+  days,
+  todayKey,
+  muted,
+  onOpenCollabTask
+}) {
+  const project = task.projectId ? projectById?.get(Number(task.projectId)) : null;
+  const ownerLabel = task.workspaceUser?.displayName || task.workspaceUser?.username || "同事";
+  const openTarget = (day = null) => {
+    if (!task.workspaceUser?.id) return;
+    onOpenCollabTask?.({ workspaceUserId: task.workspaceUser.id, taskId: task.id, day });
+  };
+
+  return (
+    <div
+      data-collab-task-row={`${task.workspaceUser?.id || ""}:${task.id}`}
+      className={`week-grid-row week-task-row ${muted ? "muted" : ""}`}
+    >
+      <div
+        className="week-task-cell"
+        style={{ borderLeftColor: "var(--accent)" }}
+        role="button"
+        tabIndex={0}
+        onClick={() => openTarget(null)}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            openTarget(null);
+          }
+        }}
+      >
+        <div className="week-task-name">{task.name}</div>
+        <div className="week-task-meta">
+          <span className="badge badge-active">协同 · {ownerLabel}</span>
+          <PriorityBadge priority={task.priority} />
+          <StatusBadge status={task.status} />
+          {task.recurrence ? <span className="badge badge-neutral">↻ {formatRecurrenceLabel(task.recurrence)}</span> : null}
+          {task.blocked ? <span className="badge badge-blocked">阻塞</span> : null}
+          {project ? (
+            <span className="badge-project">
+              <span className="pill-dot" style={{ background: project.color }} />
+              {project.name}
+            </span>
+          ) : null}
+          <DeadlineChip task={task} todayKey={todayKey} />
+        </div>
+        {task.responsible || task.participants ? (
+          <div className="week-task-people">
+            {task.responsible}{task.participants ? ` · ${task.participants}` : ""}
+          </div>
+        ) : null}
+      </div>
+
+      {days.map((date) => {
+        const day = dateKey(date);
+        const items = getCellItems(task, day);
+        const isTodayCell = day === todayKey;
+        const isDeadlineCell = task.deadlineMode === "date" && task.deadlineDate === day && task.status !== "已完成";
+
+        return (
+          <div
+            key={day}
+            className={`week-day-cell ${isTodayCell ? "today" : ""}`}
+            title={items?.length ? "点击打开协同共编抽屉" : "点击查看或补充协同排期"}
+            onClick={() => openTarget(day)}
+          >
+            {isDeadlineCell ? (
+              <div style={{ fontSize: 10.5, fontWeight: 700, color: day < todayKey ? "var(--danger-text)" : "var(--warn-text)", marginBottom: 4, display: "flex", alignItems: "center", gap: 4 }}>
+                <Icon.Clock size={11} /> 截止日
+              </div>
+            ) : null}
+
+            {items?.map((item, index) => {
+              const label = item.title || item.content.split("\n")[0];
+              return (
+                <div
+                  key={`${task.workspaceUser?.id || ""}-${task.id}-${day}-${index}`}
+                  className={`week-plan-pill ${item.done ? "done" : ""} ${item.status === "waiting" ? "waiting" : ""}`}
+                  title={`${label}${item.content && item.title ? `\n${item.content}` : ""}\n来自 ${ownerLabel} · 点击打开协同详情`}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    openTarget(day);
+                  }}
+                >
+                  <span className={`check-circle sm ${item.done ? "done" : ""}`} aria-hidden="true">
+                    {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
+                  </span>
+                  <span className="week-plan-text">
+                    {label}{item.status === "waiting" ? " · 待跟进" : ""}
+                  </span>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+});
+
 export function WeekView({
   categories,
   categoryColors,
   projects = [],
   inbox = [],
+  collabTasks = [],
   mentionUsers = [],
   currentUser = null,
   readOnly = false,
@@ -302,6 +405,7 @@ export function WeekView({
   highlightedTaskId,
   todayColRef,
   onOpenTask,
+  onOpenCollabTask,
   onOpenPlanDrawer,
   onToggleItemDone,
   onToggleInboxItem,
@@ -386,6 +490,43 @@ export function WeekView({
     [weekInboxByDay]
   );
 
+  const filteredCollabTasks = useMemo(() => {
+    const list = Array.isArray(collabTasks) ? collabTasks : [];
+    return list.filter((task) => {
+      if (filterCat !== "全部" && task.category !== filterCat) return false;
+      if (!query) return true;
+      const hay = [
+        task.name,
+        task.description,
+        task.responsible,
+        task.participants,
+        task.workspaceUser?.displayName,
+        task.workspaceUser?.username,
+        ...Object.values(task.dailyActions || {}).flatMap((items) =>
+          Array.isArray(items) ? items.map((i) => `${i?.title || ""} ${i?.content || ""}`) : []
+        )
+      ].join(" ").toLowerCase();
+      return hay.includes(query);
+    });
+  }, [collabTasks, filterCat, query]);
+
+  const collabSection = useMemo(() => {
+    if (!filteredCollabTasks.length) return null;
+    const isActive = (task) => {
+      if (nearbyDayKeys.some((k) => Boolean(getCellItems(task, k)))) return true;
+      if (days.some((d) => Boolean(getCellItems(task, dateKey(d))))) return true;
+      if (task.deadlineMode === "date" && task.deadlineDate && task.deadlineDate >= weekStart && task.deadlineDate <= weekEnd) return true;
+      return false;
+    };
+    const active = [];
+    const silent = [];
+    for (const task of filteredCollabTasks) {
+      if (isActive(task)) active.push(task);
+      else silent.push(task);
+    }
+    return { activeTasks: active, silentTasks: silent, total: filteredCollabTasks.length };
+  }, [filteredCollabTasks, nearbyDayKeys, days, weekStart, weekEnd]);
+
   const dayTotals = useMemo(() => {
     const map = {};
     days.forEach((date) => {
@@ -399,13 +540,20 @@ export function WeekView({
           done += items.filter((i) => i.done).length;
         }
       });
+      filteredCollabTasks.forEach((task) => {
+        const items = getCellItems(task, key);
+        if (items?.length) {
+          count += items.length;
+          done += items.filter((i) => i.done).length;
+        }
+      });
       const dayInbox = weekInboxByDay[key] || [];
       count += dayInbox.length;
       done += dayInbox.filter((i) => i.done).length;
       map[key] = { count, done, pending: count - done };
     });
     return map;
-  }, [days, filteredTasks, weekInboxByDay]);
+  }, [days, filteredTasks, filteredCollabTasks, weekInboxByDay]);
 
   function isSilentExpanded(category) {
     if (query) return true;
@@ -496,7 +644,7 @@ export function WeekView({
         <div className="week-grid-row week-header">
           <div className="week-corner">
             <span>事项 <small style={{ fontWeight: 400, color: "var(--ink-faint)" }}>· 点空格速记</small></span>
-            <span className="badge badge-neutral tabular">{filteredTasks.length}</span>
+            <span className="badge badge-neutral tabular">{filteredTasks.length + filteredCollabTasks.length}</span>
           </div>
           {visibleDays.map((date) => {
             const key = dateKey(date);
@@ -558,7 +706,7 @@ export function WeekView({
           </div>
         ) : null}
 
-        {!sections.length && weekInboxTotal === 0 ? (
+        {!sections.length && weekInboxTotal === 0 && !collabSection ? (
           <EmptyState
             icon={<Icon.Calendar size={22} />}
             title={allTasksCount ? "没有匹配当前筛选的任务" : "还没有创建任务"}
@@ -664,6 +812,57 @@ export function WeekView({
             </React.Fragment>
           );
         })}
+
+        {collabSection ? (() => {
+          const expanded = isSilentExpanded("__collab__");
+          return (
+            <React.Fragment key="__collab__">
+              <div className="week-grid-row">
+                <div className="week-cat-bar">
+                  <div className="week-cat-left">
+                    <Icon.Users size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+                    <span>同事协同（参与中）</span>
+                    <span className="badge badge-active tabular">{collabSection.total}</span>
+                  </div>
+                  {collabSection.silentTasks.length > 0 && !query ? (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ position: "sticky", left: 260 }}
+                      onClick={() => onToggleSilentCategory("__collab__", expanded)}
+                    >
+                      {expanded ? `收起未排期协同 (${collabSection.silentTasks.length})` : `展开本周未排期 (${collabSection.silentTasks.length})`}
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+
+              {collabSection.activeTasks.map((task) => (
+                <WeekCollabRow
+                  key={`${task.workspaceUser?.id || ""}:${task.id}`}
+                  task={task}
+                  projectById={projectById}
+                  days={visibleDays}
+                  todayKey={todayKey}
+                  muted={false}
+                  onOpenCollabTask={onOpenCollabTask}
+                />
+              ))}
+
+              {expanded ? collabSection.silentTasks.map((task) => (
+                <WeekCollabRow
+                  key={`${task.workspaceUser?.id || ""}:${task.id}`}
+                  task={task}
+                  projectById={projectById}
+                  days={visibleDays}
+                  todayKey={todayKey}
+                  muted
+                  onOpenCollabTask={onOpenCollabTask}
+                />
+              )) : null}
+            </React.Fragment>
+          );
+        })() : null}
       </div>
     </>
   );
