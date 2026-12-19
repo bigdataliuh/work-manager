@@ -771,7 +771,7 @@ app.get("/api/team/overview", requireAuth, requireTeamManager, async (request, r
       visible = visible.filter((user) => user.departmentId && subtree.has(Number(user.departmentId)));
     }
     const activeUsers = visible
-      .filter((user) => user.isActive)
+      .filter((user) => user.isActive && !isRootAdmin(user))
       .map((user) => presentUserForActor(request.user, user));
     const todayKey = isValidIsoDay(request.query.today) ? String(request.query.today) : "";
     const rawWeekStart = isValidIsoDay(request.query.weekStart) ? String(request.query.weekStart) : "";
@@ -853,7 +853,7 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
       }
       const memberSet = new Set((project.members || []).map((m) => Number(m.userId)));
       const allUsers = (await listUsers())
-        .filter((u) => u.isActive && memberSet.has(u.id))
+        .filter((u) => u.isActive && !isRootAdmin(u) && memberSet.has(u.id))
         .map((u) => presentUserForActor(request.user, u));
       const report = await buildTeamReport({
         users: allUsers,
@@ -880,7 +880,7 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
     }
 
     let visible = (await listVisibleUsers(request.user))
-      .filter((u) => u.isActive)
+      .filter((u) => u.isActive && !isRootAdmin(u))
       .map((u) => presentUserForActor(request.user, u));
     let scopeLabel = isSuperAdmin(request.user) ? "全公司" : (request.user.departmentName || "本部门");
     const deptId = Number(request.query.departmentId || 0);
@@ -1213,7 +1213,7 @@ app.get("/api/analytics/overview", requireAuth, async (request, response, next) 
         return;
       }
       scopeLabel = `项目组「${project.name}」`;
-      const allActive = (await listUsers()).filter((u) => u.isActive);
+      const allActive = (await listUsers()).filter((u) => u.isActive && !isRootAdmin(u));
       // Use project_members consistently across Board, Report, and Analytics
       const memberSet = new Set((project.members || []).map((m) => Number(m.userId)));
       scopedUsers = allActive.filter((u) => memberSet.has(u.id));
@@ -1222,7 +1222,7 @@ app.get("/api/analytics/overview", requireAuth, async (request, response, next) 
         response.status(403).json({ message: "仅部门负责人或管理员可查看团队数据看板" });
         return;
       }
-      const visible = (await listVisibleUsers(request.user)).filter((u) => u.isActive);
+      const visible = (await listVisibleUsers(request.user)).filter((u) => u.isActive && !isRootAdmin(u));
       if (rawDept === "unassigned") {
         scopedUsers = visible.filter((u) => !u.departmentId);
         scopeLabel = "管理层 / 未分配部门";
@@ -1272,7 +1272,7 @@ app.get("/api/analytics/leadership", requireAuth, async (request, response, next
       listDepartments(),
       listVisibleProjects(request.user)
     ]);
-    const visible = visibleAll.filter((u) => u.isActive);
+    const visible = visibleAll.filter((u) => u.isActive && !isRootAdmin(u));
     const visibleProjectIds = visibleProjects.map((p) => Number(p.id));
     const superAdmin = isSuperAdmin(request.user);
 

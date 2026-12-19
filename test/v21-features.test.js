@@ -94,10 +94,14 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     }
   });
 
-  test("stealth root admin appears as regular department manager to top admins & colleagues", () => {
+  test("hidden ops root admin is strictly invisible to all non-root users while work account liuhao acts as regular dept manager", () => {
     const rootAdmin = {
-      id: 1, username: "admin", displayName: "刘昊", role: "admin", adminLevel: 1,
-      isSuperAdmin: true, departmentId: 51, departmentName: "数智拓展", deptRole: "manager", isActive: true
+      id: 1, username: "admin", displayName: "管理员", role: "admin", adminLevel: 1,
+      isSuperAdmin: true, departmentId: null, departmentName: "", deptRole: "member", isActive: true
+    };
+    const liuhao = {
+      id: 50, username: "liuhao", displayName: "刘昊", jobTitle: "数智拓展总监", role: "user",
+      isSuperAdmin: false, departmentId: 51, departmentName: "数智拓展", deptRole: "manager", isActive: true
     };
     const chenhong = {
       id: 2, username: "chenhong", displayName: "陈虹", role: "admin", adminLevel: 1,
@@ -126,41 +130,44 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     assert.equal(isRootAdmin(rootAdmin), true);
     assert.equal(isRootAdmin(chenhong), false);
     assert.equal(isRootAdmin(lvshufei), false);
+    assert.equal(isRootAdmin(liuhao), false);
+    assert.equal(isSuperAdmin(liuhao), false);
 
-    // Non-root actors (including 陈虹 & 吕菽菲) see 刘昊 strictly as ordinary dept manager @liuhao
-    for (const viewer of [chenhong, lvshufei, liuhaiqing, zhangli]) {
-      const shown = presentUserForActor(viewer, rootAdmin);
-      assert.equal(shown.username, "liuhao");
-      assert.equal(shown.displayName, "刘昊");
-      assert.equal(shown.role, "user");
-      assert.equal(shown.isSuperAdmin, false);
-      assert.equal(shown.adminLevel, undefined);
-      assert.equal(shown.departmentName, "数智拓展");
-      assert.equal(shown.deptRole, "manager");
-      assert.equal(maskUsernameForActor(viewer, "admin"), "liuhao");
+    // Hidden ops root admin is completely invisible and unmanageable to EVERYONE else (including 陈虹 & 吕菽菲)
+    for (const viewer of [chenhong, lvshufei, liuhaiqing, liuhao, zhangli]) {
+      assert.equal(canAccessUserWorkspace(viewer, rootAdmin), false);
+      assert.equal(canManageUserAccount(viewer, rootAdmin), false);
+      assert.equal(maskUsernameForActor(viewer, "admin"), "system");
+      const masked = presentUserForActor(viewer, rootAdmin);
+      assert.equal(masked.username, "system");
+      assert.equal(masked.role, "user");
+      assert.equal(masked.isSuperAdmin, false);
+      assert.equal(masked.adminLevel, undefined);
     }
 
-    // Root itself retains full identity
+    // Root itself retains full ops visibility and identity
     const selfView = presentUserForActor(rootAdmin, rootAdmin);
     assert.equal(selfView.username, "admin");
+    assert.equal(selfView.displayName, "管理员");
     assert.equal(selfView.role, "admin");
     assert.equal(selfView.isSuperAdmin, true);
     assert.equal(maskUsernameForActor(rootAdmin, "admin"), "admin");
-
-    // Workspace visibility & protection rules
-    assert.equal(canAccessUserWorkspace(chenhong, rootAdmin), true);
-    assert.equal(canAccessUserWorkspace(lvshufei, rootAdmin), true);
-    assert.equal(canAccessUserWorkspace(liuhaiqing, rootAdmin, { allowedDeptIds: new Set([50, 51, 52, 53, 54]) }), true);
-    assert.equal(canAccessUserWorkspace(miaocencen, rootAdmin, { allowedDeptIds: new Set([30]) }), false);
-    assert.equal(canAccessTeamOverview(zhangli), false);
-    assert.equal(canAccessUserWorkspace(zhangli, rootAdmin), false);
-    assert.equal(canAccessUserWorkspace(zhangli, chenhong), false);
-
-    // Root account is protected from deletion/modification by non-root admins
-    assert.equal(canManageUserAccount(chenhong, rootAdmin), false);
-    assert.equal(canManageUserAccount(lvshufei, rootAdmin), false);
-    assert.equal(canManageUserAccount(chenhong, zhangli), true);
+    assert.equal(canAccessUserWorkspace(rootAdmin, rootAdmin), true);
+    assert.equal(canAccessUserWorkspace(rootAdmin, chenhong), true);
     assert.equal(canManageUserAccount(rootAdmin, chenhong), true);
+
+    // Work account liuhao has strictly normal department-manager permissions (no global admin powers)
+    assert.equal(canAccessTeamOverview(liuhao), true);
+    assert.equal(canAccessUserWorkspace(liuhao, chenhong), false);
+    assert.equal(canAccessUserWorkspace(liuhao, miaocencen, { allowedDeptIds: new Set([51]) }), false);
+    assert.equal(canAccessUserWorkspace(chenhong, liuhao), true);
+    assert.equal(canAccessUserWorkspace(lvshufei, liuhao), true);
+    assert.equal(canAccessUserWorkspace(liuhaiqing, liuhao, { allowedDeptIds: new Set([50, 51, 52, 53, 54]) }), true);
+    assert.equal(canAccessUserWorkspace(miaocencen, liuhao, { allowedDeptIds: new Set([30]) }), false);
+    assert.equal(canAccessTeamOverview(zhangli), false);
+    assert.equal(canAccessUserWorkspace(zhangli, liuhao), false);
+    assert.equal(canAccessUserWorkspace(zhangli, chenhong), false);
+    assert.equal(canManageUserAccount(chenhong, zhangli), true);
   });
 
   test("strict peer isolation: peers and superiors are NEVER visible across or within departments", () => {
@@ -168,7 +175,7 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     const lvshufei = { id: 3, username: "lvshufei", jobTitle: "总经理", role: "admin", adminLevel: 1, isSuperAdmin: true, departmentId: null, deptRole: "member" };
     const liuhaiqing = { id: 10, username: "liuhaiqing", jobTitle: "副总经理", role: "user", departmentId: 50, deptRole: "manager" };
     const tanglinchao = { id: 11, username: "tanglinchao", jobTitle: "数智产品部部长", role: "user", departmentId: 50, deptRole: "manager" };
-    const rootLiuhao = { id: 1, username: "admin", jobTitle: "数智拓展总监", role: "admin", adminLevel: 1, isSuperAdmin: true, departmentId: 51, deptRole: "manager" };
+    const liuhao = { id: 50, username: "liuhao", jobTitle: "数智拓展总监", role: "user", departmentId: 51, deptRole: "manager" };
     const xuqin = { id: 12, username: "xuqin", jobTitle: "总监", role: "user", departmentId: 52, deptRole: "manager" };
     const zhangchangjian = { id: 20, username: "zhangchangjian", jobTitle: "副总经理", role: "user", departmentId: 40, deptRole: "manager" };
     const zhangxiaoyue = { id: 21, username: "zhangxiaoyue", jobTitle: "文旅事业部副部长", role: "user", departmentId: 41, deptRole: "manager" };
@@ -200,7 +207,7 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
       assert.equal(getHierarchyRank(head), 30, `${head.username} should be Level 3 (30)`);
     }
     // Level 4 peers (40): 刘昊、徐秦
-    for (const subHead of [rootLiuhao, xuqin]) {
+    for (const subHead of [liuhao, xuqin]) {
       assert.equal(getHierarchyRank(subHead), 40, `${subHead.username} should be Level 4 (40)`);
     }
     // Level 5 (50): 普通员工
@@ -230,13 +237,13 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     // 3. Sibling Level-2 heads NEVER see each other
     assert.equal(canAccessUserWorkspace(zhangxiaoyue, chaiyu, { allowedDeptIds: new Set([41]) }), false);
     assert.equal(canAccessUserWorkspace(chaiyu, zhangxiaoyue, { allowedDeptIds: new Set([42]) }), false);
-    assert.equal(canAccessUserWorkspace(xuqin, rootLiuhao, { allowedDeptIds: new Set([52, 53, 54]) }), false);
+    assert.equal(canAccessUserWorkspace(xuqin, liuhao, { allowedDeptIds: new Set([52, 53, 54]) }), false);
 
     // 4. Same-department vertical hierarchy: strictly top-down ONLY; peers inside same dept NEVER see each other
     // 数智产品部: 副总 刘海庆 > 部长 汤林超 > 下属二级总监 刘昊/徐秦
     assert.equal(canAccessUserWorkspace(liuhaiqing, tanglinchao, { allowedDeptIds: szSubtree }), true);
     assert.equal(canAccessUserWorkspace(tanglinchao, liuhaiqing, { allowedDeptIds: szSubtree }), false);
-    assert.equal(canAccessUserWorkspace(tanglinchao, rootLiuhao, { allowedDeptIds: szSubtree }), true);
+    assert.equal(canAccessUserWorkspace(tanglinchao, liuhao, { allowedDeptIds: szSubtree }), true);
     assert.equal(canAccessUserWorkspace(tanglinchao, xuqin, { allowedDeptIds: szSubtree }), true);
 
     // 会展事业部: 副总 缪岑岑 > (部长 姜懿珍 ⟷ 副部长 李勇 平级互不可见) > 成员
@@ -289,7 +296,7 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     for (const user of COMPANY_USERS) {
       assert.match(user.username, /^[a-z0-9._-]{2,40}$/);
       assert.equal(seenUsers.has(user.username), false, `duplicate username: ${user.username}`);
-      assert.notEqual(user.username, "liuhao", "liuhao is reserved as stealth alias for admin");
+      assert.notEqual(user.username, "admin", "hidden ops account admin must not appear in company org roster");
       assert.ok(user.displayName && user.displayName !== user.username, `missing Chinese displayName for ${user.username}`);
       assert.equal(typeof user.jobTitle, "string");
       if (user.department) {
@@ -299,11 +306,12 @@ describe("V2.2 strong password, stealth root admin & company org roster", () => 
     }
 
     const byUsername = new Map(COMPANY_USERS.map((u) => [u.username, u]));
-    assert.equal(byUsername.get("admin")?.displayName, "刘昊");
-    assert.equal(byUsername.get("admin")?.jobTitle, "数智拓展总监");
-    assert.equal(byUsername.get("admin")?.department, "数智拓展");
-    assert.equal(byUsername.get("admin")?.deptRole, "manager");
-    assert.equal(byUsername.get("admin")?.isExistingRoot, true);
+    assert.equal(byUsername.get("liuhao")?.displayName, "刘昊");
+    assert.equal(byUsername.get("liuhao")?.jobTitle, "数智拓展总监");
+    assert.equal(byUsername.get("liuhao")?.department, "数智拓展");
+    assert.equal(byUsername.get("liuhao")?.deptRole, "manager");
+    assert.equal(byUsername.get("liuhao")?.role, "user");
+    assert.equal(byUsername.get("admin"), undefined);
     assert.equal(byUsername.get("chenhong")?.isSuperAdmin, true);
     assert.equal(byUsername.get("chenhong")?.jobTitle, "董事长");
     assert.equal(byUsername.get("lvshufei")?.isSuperAdmin, true);
@@ -403,7 +411,7 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
       { id: 1, username: "buyanwen", displayName: "卜彦文", departmentId: 51, departmentName: "数智拓展", deptRole: "member", jobTitle: "" },
       { id: 2, username: "zoukexuan", displayName: "邹可萱", departmentId: 51, departmentName: "数智拓展", deptRole: "member", jobTitle: "" },
       { id: 3, username: "tanglinchao", displayName: "汤林超", departmentId: 50, departmentName: "数智产品部", deptRole: "manager", jobTitle: "数智产品部部长" },
-      { id: 4, username: "admin", displayName: "刘昊", departmentId: 51, departmentName: "数智拓展", deptRole: "manager", jobTitle: "数智拓展总监" }
+      { id: 4, username: "liuhao", displayName: "刘昊", departmentId: 51, departmentName: "数智拓展", deptRole: "manager", jobTitle: "数智拓展总监" }
     ];
 
     assert.equal(formatMentionToken(users[0]), "@卜彦文");
@@ -433,10 +441,13 @@ describe("V2.1 AI JSON extraction, Chinese NLP fallback & extended task model", 
     assert.equal(groups[0].isOwnDept, true);
     assert.equal(groups[0].users[0].displayName, "刘昊"); // dept manager first
 
-    // Backend notification mention index resolves Chinese, no-space, legacy pinyin, and stealth alias
-    const dbRows = users.map((u) => ({ id: u.id, username: u.username, display_name: u.displayName }));
+    // Backend notification mention index resolves Chinese, no-space, legacy pinyin, and NEVER resolves hidden ops admin
+    const dbRows = [
+      ...users.map((u) => ({ id: u.id, username: u.username, display_name: u.displayName })),
+      { id: 99, username: "admin", display_name: "管理员" }
+    ];
     const index = buildUserMentionMap(dbRows);
-    const resolved = resolveMentionedUsers("请@卜彦文确认方案，@邹可萱@liuhao 一起看，邮箱 test@admin.com", index);
+    const resolved = resolveMentionedUsers("请@卜彦文确认方案，@邹可萱@liuhao 一起看，@admin @管理员 不应命中，邮箱 test@admin.com", index);
     assert.deepEqual([...resolved.values()].map((u) => u.display_name).sort(), ["刘昊", "卜彦文", "邹可萱"]);
 
     // AI normalizer converts accidental @username outputs to @中文姓名

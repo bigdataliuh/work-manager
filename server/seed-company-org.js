@@ -76,18 +76,7 @@ export const COMPANY_USERS = [
   // 数智产品部（2 + 7 + 1 + 1 + 2 = 13 人）
   { username: "liuhaiqing", displayName: "刘海庆", jobTitle: "副总经理", role: "user", department: "数智产品部", deptRole: "manager" },
   { username: "tanglinchao", displayName: "汤林超", jobTitle: "数智产品部部长", role: "user", department: "数智产品部", deptRole: "manager" },
-  // 刘昊沿用已有 admin 账号（不改现有密码、不强制改密；对其他所有角色隐身展示为普通数智拓展总监）
-  {
-    username: "admin",
-    displayName: "刘昊",
-    jobTitle: "数智拓展总监",
-    role: "admin",
-    adminLevel: 1,
-    isSuperAdmin: true,
-    department: "数智拓展",
-    deptRole: "manager",
-    isExistingRoot: true
-  },
+  { username: "liuhao", displayName: "刘昊", jobTitle: "数智拓展总监", role: "user", department: "数智拓展", deptRole: "manager" },
   { username: "lvmenglin", displayName: "吕梦琳", jobTitle: "平面设计工程师", role: "user", department: "数智拓展", deptRole: "member" },
   { username: "xujun", displayName: "徐军", jobTitle: "JAVA工程师", role: "user", department: "数智拓展", deptRole: "member" },
   { username: "zhaowendong", displayName: "赵文东", jobTitle: "前端开发工程师", role: "user", department: "数智拓展", deptRole: "member" },
@@ -211,9 +200,24 @@ export async function seedCompanyOrg({ syncExisting = false, reactivate = false 
     }
   }
 
+  // Keep the hidden ops root account cleanly out of business departments and rosters
+  const rootUsername = String(process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
+  if (rootUsername && !seededUsernames.has(rootUsername)) {
+    const [rootRows] = await pool.query("SELECT id FROM users WHERE LOWER(username) = ? LIMIT 1", [rootUsername]);
+    if (rootRows.length) {
+      await pool.query(
+        "UPDATE users SET display_name = '管理员', job_title = '', role = 'admin', admin_level = 1, is_super_admin = 1, department_id = NULL, dept_role = 'member', must_change_password = 0 WHERE id = ?",
+        [Number(rootRows[0].id)]
+      );
+    }
+  }
+
   const [allUsers] = await pool.query("SELECT id, username, display_name, is_active FROM users ORDER BY id ASC");
   const otherUsers = allUsers
-    .filter((u) => !seededUsernames.has(String(u.username || "").toLowerCase()))
+    .filter((u) => {
+      const uname = String(u.username || "").toLowerCase();
+      return !seededUsernames.has(uname) && uname !== rootUsername;
+    })
     .map((u) => ({ id: Number(u.id), username: u.username, displayName: u.display_name, isActive: Boolean(u.is_active) }));
 
   return {

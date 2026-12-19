@@ -7,6 +7,7 @@
 #   deploy-work-manager              deploy /home/deploy/work-manager-release.tgz
 #   deploy-work-manager rollback     restore the most recent pre-deploy backup
 #   deploy-work-manager seed-org     run idempotent company org seed
+#   deploy-work-manager migrate-admin-to-liuhao  back up DB and migrate admin data to liuhao work account
 #   deploy-work-manager setup-https  install Certbot, issue TLS cert, enable auto-renew & update .env
 set -euo pipefail
 
@@ -203,6 +204,35 @@ seed_org() {
   log "company org seed complete"
 }
 
+migrate_admin_to_liuhao() {
+  [ -f "$APP_DIR/server/migrate-admin-to-liuhao.js" ] || fail "migration script not found: $APP_DIR/server/migrate-admin-to-liuhao.js"
+  local ts
+  ts=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+
+  if [ "${1:-}" != "--dry-run" ] && [ -f "$APP_DIR/.env" ] && command -v mysqldump >/dev/null 2>&1; then
+    local dump_file="$BACKUP_DIR/db-pre-liuhao-$ts.sql.gz"
+    log "backing up MySQL database to $dump_file"
+    (
+      set -a
+      # shellcheck disable=SC1091
+      . "$APP_DIR/.env"
+      set +a
+      MYSQL_PWD="${DB_PASSWORD:-}" mysqldump \
+        --single-transaction --quick --routines --triggers \
+        -h "${DB_HOST:-127.0.0.1}" -P "${DB_PORT:-3306}" -u "${DB_USER:-root}" "${DB_NAME:-work_manager}" \
+        | gzip > "$dump_file"
+    )
+    chmod 600 "$dump_file"
+    log "MySQL backup complete: $dump_file ($(stat -c%s "$dump_file" 2>/dev/null || echo 0) bytes)"
+  fi
+
+  log "running admin -> liuhao migration ($*)"
+  (cd "$APP_DIR" && node server/migrate-admin-to-liuhao.js "$@")
+  log "admin -> liuhao migration complete"
+}
+
 setup_https() {
   local domain="${1:-$DOMAIN}"
   local webroot=/var/www/certbot
@@ -309,6 +339,7 @@ case "${1:-deploy}" in
   deploy) deploy ;;
   rollback) rollback ;;
   seed-org) seed_org ;;
+  migrate-admin-to-liuhao) shift; migrate_admin_to_liuhao "$@" ;;
   setup-https) setup_https "${2:-$DOMAIN}" "${3:-}" ;;
-  *) fail "unknown command: $1 (expected: deploy | rollback | seed-org | setup-https)" ;;
+  *) fail "unknown command: $1 (expected: deploy | rollback | seed-org | migrate-admin-to-liuhao | setup-https)" ;;
 esac

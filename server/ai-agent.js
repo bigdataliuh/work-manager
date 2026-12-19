@@ -10,6 +10,7 @@ import {
 import {
   canAccessTeamOverview,
   canAccessUserWorkspace,
+  isRootAdmin,
   isSuperAdmin,
   listUsers,
   listVisibleUsers,
@@ -269,7 +270,7 @@ async function resolveVisibleMemberByName(actor, rawName) {
   const clean = String(rawName || "").trim();
   if (!clean) return { user: null, error: "缺少成员姓名" };
   const visible = (await listVisibleUsers(actor))
-    .filter((u) => u.isActive)
+    .filter((u) => u.isActive && !isRootAdmin(u))
     .map((u) => presentUserForActor(actor, u));
   const q = clean.toLowerCase();
   let matches = visible.filter((u) =>
@@ -1102,7 +1103,7 @@ async function executeAgentTool(name, args, ctx) {
     // Case A: Team-wide cross-member search (`members: ["*"]`)
     if (canAccessTeam && rawMembers.includes("*")) {
       const visible = (await listVisibleUsers(actor))
-        .filter((u) => u.isActive)
+        .filter((u) => u.isActive && !isRootAdmin(u))
         .map((u) => presentUserForActor(actor, u))
         .slice(0, 50);
       const slices = await Promise.all(visible.map((u) => buildUserSlice(u, { compactTeamMode: true })));
@@ -1237,7 +1238,7 @@ async function executeAgentTool(name, args, ctx) {
       if (!canAccessTeam) {
         return { summary: "无权限", data: { error: "仅部门负责人或管理员可查看组织架构与人员花名册" } };
       }
-      let visible = (await listVisibleUsers(actor)).filter((u) => u.isActive);
+      let visible = (await listVisibleUsers(actor)).filter((u) => u.isActive && !isRootAdmin(u));
       const deptFilter = safeArgs.departmentId ? Number(safeArgs.departmentId) : null;
       if (deptFilter && Number.isInteger(deptFilter) && deptFilter > 0) {
         const subtree = await getDepartmentSubtreeIds(deptFilter);
@@ -1270,7 +1271,7 @@ async function executeAgentTool(name, args, ctx) {
         const subtree = await getDepartmentSubtreeIds(deptFilter);
         visible = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
       }
-      const activeUsers = visible.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+      const activeUsers = visible.filter((u) => u.isActive && !isRootAdmin(u)).map((u) => presentUserForActor(actor, u));
       const members = await getTeamOverview(activeUsers, { todayKey, weekStart: rangeStart, weekEnd: rangeEnd });
 
       const q = String(safeArgs.query || "").trim().toLowerCase();
@@ -1445,7 +1446,7 @@ async function executeAgentTool(name, args, ctx) {
       const project = await getProjectById(pid, actor);
       if (!project) return { summary: "项目不存在", data: { error: "项目组不存在" } };
       const memberSet = new Set((project.members || []).map((m) => Number(m.userId)));
-      const allUsers = (await listUsers()).filter((u) => u.isActive && memberSet.has(u.id)).map((u) => presentUserForActor(actor, u));
+      const allUsers = (await listUsers()).filter((u) => u.isActive && !isRootAdmin(u) && memberSet.has(u.id)).map((u) => presentUserForActor(actor, u));
       const report = await buildTeamReport({
         users: allUsers,
         scopeLabel: `项目组「${project.name}」`,
@@ -1477,7 +1478,7 @@ async function executeAgentTool(name, args, ctx) {
       const found = depts.find((d) => Number(d.id) === deptFilter);
       if (found) scopeLabel = found.name;
     }
-    const activeUsers = visible.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+    const activeUsers = visible.filter((u) => u.isActive && !isRootAdmin(u)).map((u) => presentUserForActor(actor, u));
     const report = await buildTeamReport({
       users: activeUsers,
       scopeLabel,
@@ -2246,7 +2247,7 @@ export async function runAgentChatStream({
       canAccessTeam ? listDepartments() : Promise.resolve([]),
       listManageableWebhooks(actor).catch(() => [])
     ]);
-    const mentionUsers = allUsers.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+    const mentionUsers = allUsers.filter((u) => u.isActive && !isRootAdmin(u)).map((u) => presentUserForActor(actor, u));
     const enabledWebhooks = (webhooks || []).filter((w) => w.isEnabled);
 
     let visibleDepartments = [];
@@ -2543,7 +2544,7 @@ export async function executeAgentProposal(actor, { messageId, proposalId, selec
       getStateRecord(targetWorkspaceId, actor),
       listUsers()
     ]);
-    const mentionUsers = allUsers.filter((u) => u.isActive).map((u) => presentUserForActor(actor, u));
+    const mentionUsers = allUsers.filter((u) => u.isActive && !isRootAdmin(u)).map((u) => presentUserForActor(actor, u));
 
     const { nextState, appliedCount, summary } = applyProposalOperationsToState(currentRec.state, effectiveProposal, {
       todayKey: safeToday,

@@ -13,7 +13,6 @@ const SESSION_TTL_DAYS = (() => {
 })();
 const SESSION_TOUCH_INTERVAL_MS = 5 * 60 * 1000;
 const SUPER_ADMIN_USERNAME = normalizeUsername(process.env.ADMIN_USERNAME || "admin");
-const ROOT_STEALTH_ALIAS = normalizeUsername(process.env.ROOT_ADMIN_ALIAS || "liuhao");
 // OWASP scrypt profile: N=2^15, r=8, p=3 (~32 MiB per hash).
 const SCRYPT_PARAMS = { N: 32768, r: 8, p: 3, maxmem: 64 * 1024 * 1024 };
 const PASSWORD_MAX_LENGTH = 128;
@@ -121,7 +120,7 @@ export function isSuperAdmin(user) {
 export function maskUsernameForActor(actor, username) {
   if (!username) return "";
   if (normalizeUsername(username) === SUPER_ADMIN_USERNAME && !isRootAdmin(actor)) {
-    return ROOT_STEALTH_ALIAS;
+    return "system";
   }
   return username;
 }
@@ -177,24 +176,19 @@ export function canAccessUserWorkspace(actor, target, { allowedDeptIds } = {}) {
   if (!actor || !target) return false;
   if (actor.id === target.id) return true;
   if (isRootAdmin(actor)) return true;
+  // Hidden ops root admin is strictly invisible to everyone else (including company top executives).
+  if (isRootAdmin(target)) return false;
 
   if (isSuperAdmin(actor)) {
-    // Company top admins see all department staff (including hidden root in its assigned department),
+    // Company top admins see all department staff,
     // but between top admins only strictly higher rank (e.g. 董事长 -> 总经理) can view the other.
-    if (isSuperAdmin(target) && !isRootAdmin(target)) {
+    if (isSuperAdmin(target)) {
       return getHierarchyRank(actor) < getHierarchyRank(target);
     }
     return true;
   }
 
   if (isSuperAdmin(target)) {
-    // Allow strictly superior parent-department managers (e.g. 数智产品部 VP / 部长 above 数智拓展)
-    // to view hidden root naturally as a subordinate, never same-level peers.
-    if (isRootAdmin(target) && target.departmentId && isDepartmentManager(actor) && isInAllowedDepartment(actor, target, allowedDeptIds)) {
-      const sameDept = Number(actor.departmentId) === Number(target.departmentId);
-      if (!sameDept) return true;
-      return getHierarchyRank(actor) < getHierarchyRank(target);
-    }
     return false;
   }
 
@@ -242,13 +236,13 @@ export function presentUserForActor(actor, user) {
   const normalizedUser = normalizeUser(user);
   if (!normalizedUser) return null;
 
-  // Stealth presentation: hide root admin's elevated role and 'admin' username from everyone else
-  // (including company-level super admins) so root appears naturally as a department manager.
+  // Defense-in-depth: hidden ops root admin is never exposed to non-root actors.
   if (isRootAdmin(normalizedUser) && !isRootAdmin(actor)) {
     const { adminLevel: _adminLevel, ...rest } = normalizedUser;
     return {
       ...rest,
-      username: ROOT_STEALTH_ALIAS,
+      username: "system",
+      displayName: "系统管理员",
       role: "user",
       isSuperAdmin: false
     };
@@ -577,10 +571,9 @@ export async function listVisibleUsers(actor) {
   const [users, allowedDeptIds] = await Promise.all([listUsers(), resolveAllowedDepartmentIds(actor)]);
   const visible = users.filter((user) => canAccessUserWorkspace(actor, user, { allowedDeptIds }));
   if (!isRootAdmin(actor)) {
-    // Keep non-root sorting natural so root admin is not clustered with top admins
     visible.sort((a, b) => {
-      const aTop = a.isSuperAdmin && !isRootAdmin(a) ? 0 : 1;
-      const bTop = b.isSuperAdmin && !isRootAdmin(b) ? 0 : 1;
+      const aTop = a.isSuperAdmin ? 0 : 1;
+      const bTop = b.isSuperAdmin ? 0 : 1;
       if (aTop !== bTop) return aTop - bTop;
       if (a.isActive !== b.isActive) return a.isActive ? -1 : 1;
       return String(a.displayName || a.username).localeCompare(String(b.displayName || b.username), "zh-CN");
@@ -596,7 +589,9 @@ export async function listActiveUsers(actor = null) {
        FROM users u
        LEFT JOIN departments d ON d.id = u.department_id
       WHERE u.is_active = 1
-      ORDER BY u.display_name ASC, u.username ASC`
+        AND LOWER(u.username) <> ?
+      ORDER BY u.display_name ASC, u.username ASC`,
+    [SUPER_ADMIN_USERNAME]
   );
   // Minimal projection: used for @mentions and project member pickers by signed-in users.
   return rows.map((row) => ({
@@ -644,9 +639,6 @@ export async function createUser({
 } = {}) {
   const username = normalizeUsername(usernameInput);
   validateUsername(username);
-  if (ROOT_STEALTH_ALIAS && username === ROOT_STEALTH_ALIAS && username !== SUPER_ADMIN_USERNAME) {
-    throw Object.assign(new Error("Username already exists."), { code: "USERNAME_EXISTS" });
-  }
   validatePassword(password, { minLength: allowShortInitialPassword ? 6 : 8 });
 
   const normalizedRole = role === "admin" ? "admin" : "user";

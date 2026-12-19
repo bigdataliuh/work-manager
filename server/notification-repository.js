@@ -5,7 +5,6 @@ import { clampInt, safeClipUnicode } from "./date-utils.js";
 import { getDbPool } from "./db.js";
 
 const SUPER_ADMIN_USERNAME = String(process.env.ADMIN_USERNAME || "admin").trim().toLowerCase();
-const ROOT_STEALTH_ALIAS = String(process.env.ROOT_ADMIN_ALIAS || "liuhao").trim().toLowerCase();
 
 function parseSourceLocation(sourceType, sourceKey) {
   const parts = String(sourceKey || "").split(":");
@@ -109,23 +108,23 @@ export function buildUserMentionMap(users = []) {
   const chinesePrefixes = [];
   const seenPrefix = new Set();
 
+  // Filter out hidden ops root admin so @admin / @管理员 never resolves or leaks
+  const mentionableUsers = users.filter((u) => normalizeMentionIdentifier(u?.username) !== SUPER_ADMIN_USERNAME);
+
   // Detect duplicate display names so ambiguous @姓名 never silently routes to the wrong employee
   const displayNameCounts = new Map();
-  users.forEach((user) => {
+  mentionableUsers.forEach((user) => {
     const displayName = normalizeMentionIdentifier(user.display_name ?? user.displayName ?? "");
     if (displayName) {
       displayNameCounts.set(displayName, (displayNameCounts.get(displayName) || 0) + 1);
     }
   });
 
-  users.forEach((user) => {
+  mentionableUsers.forEach((user) => {
     const username = normalizeMentionIdentifier(user.username);
     const displayNameRaw = String(user.display_name ?? user.displayName ?? "").trim();
     const displayName = normalizeMentionIdentifier(displayNameRaw);
-    // Avoid exposing stealth root login alias via @admin when ROOT_STEALTH_ALIAS is active
-    if (username === SUPER_ADMIN_USERNAME && ROOT_STEALTH_ALIAS) {
-      exactMap.set(ROOT_STEALTH_ALIAS, user);
-    } else if (username) {
+    if (username) {
       exactMap.set(username, user);
     }
     if (displayName && displayNameCounts.get(displayName) === 1) {
@@ -322,7 +321,8 @@ export async function ensureNotificationSchema() {
 
 export async function createMentionNotifications(connection, { actorUserId, workspaceUserId, beforeState, afterState }) {
   const [users] = await connection.query(
-    "SELECT id, username, display_name FROM users WHERE is_active = 1"
+    "SELECT id, username, display_name FROM users WHERE is_active = 1 AND LOWER(username) <> ?",
+    [SUPER_ADMIN_USERNAME]
   );
   if (!users.length) return [];
 
@@ -430,7 +430,10 @@ export async function createCommentNotifications(
   connection,
   { commentId, actorUserId, workspaceUserId, taskId, taskName, content, allowedRecipientIds = null }
 ) {
-  const [users] = await connection.query("SELECT id, username, display_name FROM users WHERE is_active = 1");
+  const [users] = await connection.query(
+    "SELECT id, username, display_name FROM users WHERE is_active = 1 AND LOWER(username) <> ?",
+    [SUPER_ADMIN_USERNAME]
+  );
   if (!users.length) return [];
 
   const mentionMap = buildUserMentionMap(users);
