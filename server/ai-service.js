@@ -134,6 +134,18 @@ function sanitizeCategories(categories) {
   return cleaned.length ? [...new Set(cleaned)].slice(0, 30) : fallback;
 }
 
+export function pickDefaultCategory(categories, priority = "中") {
+  const safeCategories = sanitizeCategories(categories);
+  if (priority === "高") {
+    const urgent = safeCategories.find((c) => c === "紧急任务") || safeCategories.find((c) => /紧急|加急/.test(c));
+    if (urgent) return urgent;
+  }
+  const normal = safeCategories.find((c) => /日常|常规|普通|一般/.test(c));
+  if (normal) return normal;
+  const nonUrgent = safeCategories.find((c) => !/紧急|加急/.test(c));
+  return nonUrgent || safeCategories[0] || "日常事务";
+}
+
 function resolveSafeTodayKey(todayKey) {
   const clean = String(todayKey || "").trim();
   return isValidIsoDay(clean) ? clean : beijingTodayKey();
@@ -416,32 +428,121 @@ export function normalizeAiText(raw, { stripMarkdown = false } = {}) {
     .trim();
 }
 
+function extractCompletionMessageText(message) {
+  const raw = message?.content;
+  if (typeof raw === "string") return raw;
+  if (Array.isArray(raw)) {
+    return raw
+      .map((part) => (typeof part === "string" ? part : String(part?.text || part?.content || "")))
+      .join("");
+  }
+  return "";
+}
+
+function tryParseBalancedJson(text) {
+  let attempts = 0;
+  for (let i = 0; i < text.length && attempts < 20; i += 1) {
+    const opener = text[i];
+    if (opener !== "{" && opener !== "[") continue;
+    attempts += 1;
+    const stack = [opener];
+    let inString = false;
+    let escaped = false;
+    for (let j = i + 1; j < text.length; j += 1) {
+      const ch = text[j];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === "\"") inString = false;
+        continue;
+      }
+      if (ch === "\"") {
+        inString = true;
+      } else if (ch === "{" || ch === "[") {
+        stack.push(ch);
+      } else if (ch === "}" || ch === "]") {
+        const expected = ch === "}" ? "{" : "[";
+        if (stack[stack.length - 1] !== expected) break;
+        stack.pop();
+        if (stack.length === 0) {
+          try {
+            return JSON.parse(text.slice(i, j + 1));
+          } catch {
+            break;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export function extractJsonFromText(rawText) {
-  const text = String(rawText || "").trim();
+  const text = String(rawText || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
   if (!text) return null;
   try {
     return JSON.parse(text);
   } catch {
-    // Strip ```json ... ``` fences or locate outermost {...}
-    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced) {
+    // Try fenced ```json ... ``` blocks first
+    const fenceRegex = /```(?:json)?\s*([\s\S]*?)```/gi;
+    let match;
+    while ((match = fenceRegex.exec(text)) !== null) {
+      const inner = match[1].trim();
+      if (!inner) continue;
       try {
-        return JSON.parse(fenced[1].trim());
+        return JSON.parse(inner);
       } catch {
         // continue
       }
     }
-    const start = text.indexOf("{");
-    const end = text.lastIndexOf("}");
-    if (start >= 0 && end > start) {
+    // Scan for the first valid balanced {...} or [...] JSON block
+    const balanced = tryParseBalancedJson(text);
+    if (balanced !== null) return balanced;
+
+    const candidates = [
+      [text.indexOf("{"), text.lastIndexOf("}")],
+      [text.indexOf("["), text.lastIndexOf("]")]
+    ].filter(([s, e]) => s >= 0 && e > s).sort((a, b) => a[0] - b[0]);
+
+    for (const [start, end] of candidates) {
       try {
         return JSON.parse(text.slice(start, end + 1));
       } catch {
-        return null;
+        // continue
       }
     }
     return null;
   }
+}
+
+export function extractParsedTaskArray(parsed) {
+  if (!parsed) return [];
+  if (Array.isArray(parsed)) return parsed.filter((item) => item && typeof item === "object");
+  if (typeof parsed !== "object") return [];
+  const listCandidates = [
+    parsed.tasks,
+    parsed.items,
+    parsed.actionItems,
+    parsed.todos,
+    parsed.data?.tasks,
+    parsed.data?.items,
+    Array.isArray(parsed.data) ? parsed.data : null
+  ];
+  for (const candidate of listCandidates) {
+    if (Array.isArray(candidate) && candidate.length) {
+      return candidate.filter((item) => item && typeof item === "object");
+    }
+  }
+  if (parsed.task && typeof parsed.task === "object" && !Array.isArray(parsed.task)) {
+    return [parsed.task];
+  }
+  if (typeof parsed.name === "string" || typeof parsed.title === "string") {
+    return [parsed];
+  }
+  return [];
 }
 
 export async function recordAiUsage({ userId, feature, model, promptTokens = 0, completionTokens = 0, durationMs = 0, status = "ok" }) {
@@ -474,7 +575,7 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
   const started = Date.now();
   try {
     const isDashScope = /dashscope\.aliyuncs\.com/i.test(safeBaseUrl);
-    const buildBody = (withDisableThinking) => {
+    const buildBody = ({ withDisableThinking, withResponseFormat }) => {
       const payload = {
         model: cfg.model,
         temperature,
@@ -484,29 +585,35 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
           { role: "user", content: userPrompt }
         ]
       };
-      if (expectJson) payload.response_format = { type: "json_object" };
+      if (withResponseFormat) payload.response_format = { type: "json_object" };
       if (withDisableThinking) payload.enable_thinking = false;
       return payload;
     };
 
-    const doRequest = (withDisableThinking) => fetch(`${safeBaseUrl}/chat/completions`, {
+    const doRequest = (opts) => fetch(`${safeBaseUrl}/chat/completions`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
         Authorization: `Bearer ${cfg.apiKey}`
       },
-      body: JSON.stringify(buildBody(withDisableThinking)),
+      body: JSON.stringify(buildBody(opts)),
       redirect: "error",
       signal: AbortSignal.timeout(AI_TIMEOUT_MS)
     });
 
     let response;
+    let usedDisableThinking = isDashScope;
+    let usedResponseFormat = Boolean(expectJson);
     try {
-      response = await doRequest(isDashScope);
-      if (response.status === 400 && isDashScope) {
+      response = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: usedResponseFormat });
+      if (response.status === 400 && (usedDisableThinking || usedResponseFormat)) {
         const probeData = await response.clone().text().catch(() => "");
-        if (/enable_thinking|unknown|unsupported/i.test(probeData)) {
-          response = await doRequest(false);
+        const dropThinking = usedDisableThinking && /enable_thinking|thinking|unknown|unsupported/i.test(probeData);
+        const dropFormat = usedResponseFormat && /response_format|json_object|json mode|unsupported|invalid/i.test(probeData);
+        if (dropThinking || dropFormat) {
+          usedDisableThinking = dropThinking ? false : usedDisableThinking;
+          usedResponseFormat = dropFormat ? false : usedResponseFormat;
+          response = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: usedResponseFormat });
         }
       }
     } catch (error) {
@@ -516,9 +623,9 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
     }
 
     const data = await response.json().catch(() => ({}));
-    const durationMs = Date.now() - started;
 
     if (!response.ok) {
+      const durationMs = Date.now() - started;
       const rawMsg = data?.error?.message || data?.message || `HTTP ${response.status}`;
       console.warn(`[ai] upstream HTTP ${response.status} feature=${feature}:`, rawMsg);
       await recordAiUsage({ userId, feature, model: cfg.model, durationMs, status: `http_${response.status}` });
@@ -530,12 +637,40 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
       throw Object.assign(new Error(clientHint), { code: "AI_UPSTREAM_ERROR" });
     }
 
-    const content = data?.choices?.[0]?.message?.content || "";
-    const promptTokens = Number(data?.usage?.prompt_tokens || 0);
-    const completionTokens = Number(data?.usage?.completion_tokens || 0);
+    let message = data?.choices?.[0]?.message || {};
+    let content = extractCompletionMessageText(message);
+    let finishReason = String(data?.choices?.[0]?.finish_reason || "");
+    let promptTokens = Number(data?.usage?.prompt_tokens || 0);
+    let completionTokens = Number(data?.usage?.completion_tokens || 0);
+
+    // Guard against upstream models returning empty content under response_format=json_object
+    if (usedResponseFormat && !content.trim()) {
+      console.warn(
+        `[ai] empty content under json_object mode feature=${feature} model=${cfg.model} finish=${finishReason || "unknown"} hasReasoning=${Boolean(message?.reasoning_content)}; retrying without response_format`
+      );
+      try {
+        const retryResp = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: false });
+        const retryData = await retryResp.json().catch(() => ({}));
+        if (retryResp.ok) {
+          const retryMsg = retryData?.choices?.[0]?.message || {};
+          const retryContent = extractCompletionMessageText(retryMsg);
+          if (retryContent.trim()) {
+            message = retryMsg;
+            content = retryContent;
+            finishReason = String(retryData?.choices?.[0]?.finish_reason || "");
+          }
+          promptTokens += Number(retryData?.usage?.prompt_tokens || 0);
+          completionTokens += Number(retryData?.usage?.completion_tokens || 0);
+        }
+      } catch (retryErr) {
+        console.warn(`[ai] json_object empty-content retry error feature=${feature}:`, retryErr?.message || retryErr);
+      }
+    }
+
+    const durationMs = Date.now() - started;
     await recordAiUsage({ userId, feature, model: cfg.model, promptTokens, completionTokens, durationMs, status: "ok" });
 
-    return { content, model: cfg.model, durationMs, promptTokens, completionTokens };
+    return { content, model: cfg.model, durationMs, promptTokens, completionTokens, finishReason };
   } finally {
     const cur = activeAiCallsByUser.get(userId) || 1;
     if (cur <= 1) activeAiCallsByUser.delete(userId);
@@ -714,7 +849,7 @@ function parseSingleNaturalLine(raw, { baseDay, by, bm, baseDow, safeCategories,
   if (/紧急|加急|立刻|马上|高优|重要|务必|P0|P1/i.test(raw)) priority = "高";
   else if (/低优|不急|有空|P3/i.test(raw)) priority = "低";
 
-  let category = safeCategories[0] || "日常事务";
+  let category = pickDefaultCategory(safeCategories, priority);
   if (priority === "高" && safeCategories.includes("紧急任务")) category = "紧急任务";
   else if (/审批|盖章|合同|报销|财务|发票|采购|行政|商务/.test(raw) && (safeCategories.includes("商务行政") || safeCategories.includes("行政商务流程"))) {
     category = safeCategories.includes("商务行政") ? "商务行政" : "行政商务流程";
@@ -765,7 +900,7 @@ function parseSingleNaturalLine(raw, { baseDay, by, bm, baseDow, safeCategories,
   };
 }
 
-export function localParseNaturalInput({ text, todayKey, categories = ["日常任务"], projects = [], mentionUsers = [] }) {
+export function localParseNaturalInput({ text, todayKey, categories = ["日常任务"], projects = [], mentionUsers = [], fallbackReason = "unconfigured" }) {
   const raw = String(text || "").trim();
   const safeCategories = sanitizeCategories(categories);
   const baseDay = resolveSafeTodayKey(todayKey);
@@ -785,23 +920,65 @@ export function localParseNaturalInput({ text, todayKey, categories = ["日常�
     .map((line) => line.replace(/^\s*(?:[-*•·☐☑✓]|\[\s?[xX]?\s?\]|\d+[.、)）])\s*/, "").trim())
     .filter(Boolean);
 
+  const isParseFallback = fallbackReason === "parse_failed";
+
   if (multiLines.length >= 2) {
     const tasks = multiLines.slice(0, 10).map((line) => parseSingleNaturalLine(line, ctx));
     return {
       engine: "rules",
-      summary: `已按规则拆分出 ${tasks.length} 项任务（配置大模型后可解锁更深度的语义拆解）`,
+      summary: isParseFallback
+        ? `已按本地规则拆分出 ${tasks.length} 项任务（模型本次返回格式异常，已自动兜底）`
+        : `已按规则拆分出 ${tasks.length} 项任务（管理员在设置中心配置大模型后全员可用）`,
       tasks
     };
   }
 
   return {
     engine: "rules",
-    summary: "已使用本地智能语义规则解析（配置大模型 API Key 后可解锁深度多任务拆解与语境理解）",
+    summary: isParseFallback
+      ? "已使用本地规则解析（模型本次返回格式异常，已自动兜底）"
+      : "已使用本地智能语义规则解析（管理员在设置中心配置大模型 API Key 后全员可用）",
     tasks: [parseSingleNaturalLine(raw, ctx)]
   };
 }
 
 // ---- 1. Natural Language / Voice Quick Capture ----
+
+function normalizeAiParsedTasks(rawTasks, { safeCategories, validProjectIds, mentionUsers, safeToday }) {
+  return rawTasks.slice(0, 12).map((t) => {
+    const rawDeadlineDate = isValidIsoDay(t?.deadlineDate) ? String(t.deadlineDate).trim() : "";
+    const rawDeadlineText = String(t?.deadlineText || "").trim().slice(0, 60);
+    let deadlineMode = ["none", "date", "text"].includes(t?.deadlineMode) ? t.deadlineMode : (rawDeadlineDate ? "date" : "none");
+    if (deadlineMode === "date" && !rawDeadlineDate) deadlineMode = "none";
+    if (deadlineMode === "text" && !rawDeadlineText) deadlineMode = "none";
+    const priority = ["高", "中", "低"].includes(t?.priority) ? t.priority : "中";
+    const rawTitle = String(t?.name || t?.title || "").trim();
+    return {
+      name: normalizeMentionTextToChinese(rawTitle, mentionUsers).slice(0, 100),
+      category: safeCategories.includes(t?.category) ? t.category : pickDefaultCategory(safeCategories, priority),
+      projectId: validProjectIds.has(Number(t?.projectId)) ? Number(t.projectId) : null,
+      priority,
+      status: "进行中",
+      deadlineMode,
+      deadlineDate: deadlineMode === "date" ? rawDeadlineDate : "",
+      deadlineText: deadlineMode === "text" ? rawDeadlineText : "",
+      responsible: normalizeMentionTextToChinese(String(t?.responsible || "我").trim(), mentionUsers).slice(0, 40),
+      participants: normalizeMentionTextToChinese(String(t?.participants || "").trim(), mentionUsers).slice(0, 200),
+      description: normalizeMentionTextToChinese(normalizeAiText(t?.description || ""), mentionUsers).slice(0, 1000),
+      checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => normalizeAiText(s || "")).filter(Boolean).slice(0, 10) : [],
+      dailyPlans: Array.isArray(t?.dailyPlans)
+        ? t.dailyPlans
+            .filter((p) => p && (p.title || p.content))
+            .slice(0, 10)
+            .map((p) => ({
+              day: isValidIsoDay(p.day) ? String(p.day).trim() : safeToday,
+              title: normalizeMentionTextToChinese(normalizeAiText(p.title || p.content || ""), mentionUsers).slice(0, 100),
+              content: normalizeMentionTextToChinese(normalizeAiText(p.content || ""), mentionUsers).slice(0, 300)
+            }))
+        : []
+    };
+  }).filter((t) => t.name);
+}
 
 export async function aiParseNaturalInput(user, { text, todayKey, categories = [], projects = [], mentionUsers = [] }) {
   const cleanText = String(text || "").trim();
@@ -812,7 +989,7 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
   const safeCategories = sanitizeCategories(categories);
   const cfg = await loadAiRuntimeConfig();
   if (!cfg.configured || !cfg.enabled) {
-    return localParseNaturalInput({ text: cleanText, todayKey: safeToday, categories: safeCategories, projects, mentionUsers });
+    return localParseNaturalInput({ text: cleanText, todayKey: safeToday, categories: safeCategories, projects, mentionUsers, fallbackReason: "unconfigured" });
   }
 
   const [ty, tm, td] = safeToday.split("-").map(Number);
@@ -847,10 +1024,14 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
 }
 规则：
 1. 准确换算相对时间（今天/明天/后天/本周五/下周三/月底等）为 YYYY-MM-DD。
-2. 如果输入包含多个独立事项，拆分成多条 tasks；如果是一个任务配多天动作，拆成 1 条 task + 多条 dailyPlans。
-3. 只输出合法 JSON，不要额外解释。`;
+2. 必须返回包含非空 tasks 数组的 JSON 对象，哪怕只有 1 条任务也要放在 tasks 数组中；如果包含多个独立事项，拆分成多条 tasks；如果是一个任务配多天动作，拆成 1 条 task + 多条 dailyPlans。
+3. 普通会议、沟通或常规事项优先选择日常类分类，仅在明确紧急/加急时选择紧急任务。
+4. 只输出合法 JSON，不要额外解释。`;
 
-  const result = await callChatCompletion({
+  const validProjectIds = new Set((projects || []).map((p) => Number(p.id)));
+  const normalizeOpts = { safeCategories, validProjectIds, mentionUsers, safeToday };
+
+  let result = await callChatCompletion({
     userId: user.id,
     feature: "parse_input",
     systemPrompt,
@@ -859,48 +1040,42 @@ export async function aiParseNaturalInput(user, { text, todayKey, categories = [
     maxTokens: 2000
   });
 
-  const parsed = extractJsonFromText(result.content);
-  if (!parsed || !Array.isArray(parsed.tasks) || !parsed.tasks.length) {
-    return localParseNaturalInput({ text: cleanText, todayKey: safeToday, categories: safeCategories, projects, mentionUsers });
+  let parsed = extractJsonFromText(result.content);
+  let safeTasks = normalizeAiParsedTasks(extractParsedTaskArray(parsed), normalizeOpts);
+
+  if (!safeTasks.length) {
+    console.warn("[ai] parse_input initial response yielded no valid tasks; retrying without response_format", {
+      model: result.model,
+      finishReason: result.finishReason || "unknown",
+      contentLen: result.content.length,
+      parsedKeys: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? Object.keys(parsed).slice(0, 8) : typeof parsed
+    });
+    result = await callChatCompletion({
+      userId: user.id,
+      feature: "parse_input",
+      systemPrompt,
+      userPrompt: cleanText,
+      expectJson: false,
+      temperature: 0.1,
+      maxTokens: 2000
+    });
+    parsed = extractJsonFromText(result.content);
+    safeTasks = normalizeAiParsedTasks(extractParsedTaskArray(parsed), normalizeOpts);
   }
 
-  const validProjectIds = new Set((projects || []).map((p) => Number(p.id)));
-  const safeTasks = parsed.tasks.slice(0, 12).map((t) => {
-    const rawDeadlineDate = isValidIsoDay(t?.deadlineDate) ? String(t.deadlineDate).trim() : "";
-    const rawDeadlineText = String(t?.deadlineText || "").trim().slice(0, 60);
-    let deadlineMode = ["none", "date", "text"].includes(t?.deadlineMode) ? t.deadlineMode : (rawDeadlineDate ? "date" : "none");
-    if (deadlineMode === "date" && !rawDeadlineDate) deadlineMode = "none";
-    if (deadlineMode === "text" && !rawDeadlineText) deadlineMode = "none";
-    return {
-      name: normalizeMentionTextToChinese(String(t?.name || "").trim(), mentionUsers).slice(0, 100),
-      category: safeCategories.includes(t?.category) ? t.category : safeCategories[0],
-      projectId: validProjectIds.has(Number(t?.projectId)) ? Number(t.projectId) : null,
-      priority: ["高", "中", "低"].includes(t?.priority) ? t.priority : "中",
-      status: "进行中",
-      deadlineMode,
-      deadlineDate: deadlineMode === "date" ? rawDeadlineDate : "",
-      deadlineText: deadlineMode === "text" ? rawDeadlineText : "",
-      responsible: normalizeMentionTextToChinese(String(t?.responsible || "我").trim(), mentionUsers).slice(0, 40),
-      participants: normalizeMentionTextToChinese(String(t?.participants || "").trim(), mentionUsers).slice(0, 200),
-      description: normalizeMentionTextToChinese(normalizeAiText(t?.description || ""), mentionUsers).slice(0, 1000),
-      checklist: Array.isArray(t?.checklist) ? t.checklist.map((s) => normalizeAiText(s || "")).filter(Boolean).slice(0, 10) : [],
-      dailyPlans: Array.isArray(t?.dailyPlans)
-        ? t.dailyPlans
-            .filter((p) => p && (p.title || p.content))
-            .slice(0, 10)
-            .map((p) => ({
-              day: isValidIsoDay(p.day) ? String(p.day).trim() : safeToday,
-              title: normalizeMentionTextToChinese(normalizeAiText(p.title || p.content || ""), mentionUsers).slice(0, 100),
-              content: normalizeMentionTextToChinese(normalizeAiText(p.content || ""), mentionUsers).slice(0, 300)
-            }))
-        : []
-    };
-  }).filter((t) => t.name);
+  if (!safeTasks.length) {
+    console.warn("[ai] parse_input falling back to local rules after retry", {
+      model: result.model,
+      finishReason: result.finishReason || "unknown",
+      contentLen: result.content.length
+    });
+    return localParseNaturalInput({ text: cleanText, todayKey: safeToday, categories: safeCategories, projects, mentionUsers, fallbackReason: "parse_failed" });
+  }
 
   return {
     engine: "ai",
     model: result.model,
-    summary: normalizeAiText(parsed.summary || `AI 已解析出 ${safeTasks.length} 项任务`),
+    summary: normalizeAiText((parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.summary : "") || `AI 已解析出 ${safeTasks.length} 项任务`),
     tasks: safeTasks
   };
 }
@@ -932,7 +1107,7 @@ export async function aiBreakdownTask(user, { name, description = "", category =
 截止日期：${safeDeadline || "未指定"}
 任务说明：${safeDesc || "无"}`;
 
-  const result = await callChatCompletion({
+  let result = await callChatCompletion({
     userId: user.id,
     feature: "breakdown",
     systemPrompt,
@@ -941,7 +1116,19 @@ export async function aiBreakdownTask(user, { name, description = "", category =
     maxTokens: 1600
   });
 
-  const parsed = extractJsonFromText(result.content);
+  let parsed = extractJsonFromText(result.content);
+  if (!parsed) {
+    result = await callChatCompletion({
+      userId: user.id,
+      feature: "breakdown",
+      systemPrompt,
+      userPrompt,
+      expectJson: false,
+      temperature: 0.1,
+      maxTokens: 1600
+    });
+    parsed = extractJsonFromText(result.content);
+  }
   if (!parsed) throw Object.assign(new Error("AI 返回格式异常，请重试"), { code: "AI_PARSE_ERROR" });
 
   return {
@@ -998,7 +1185,7 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
   ]
 }`;
 
-  const result = await callChatCompletion({
+  let result = await callChatCompletion({
     userId: user.id,
     feature: "meeting_extract",
     systemPrompt,
@@ -1007,17 +1194,30 @@ export async function aiExtractMeetingNotes(user, { text, todayKey, categories =
     maxTokens: 2500
   });
 
-  const parsed = extractJsonFromText(result.content);
+  let parsed = extractJsonFromText(result.content);
+  if (!parsed) {
+    result = await callChatCompletion({
+      userId: user.id,
+      feature: "meeting_extract",
+      systemPrompt,
+      userPrompt: cleanText,
+      expectJson: false,
+      temperature: 0.1,
+      maxTokens: 2500
+    });
+    parsed = extractJsonFromText(result.content);
+  }
   if (!parsed) throw Object.assign(new Error("AI 纪要解析异常，请重试"), { code: "AI_PARSE_ERROR" });
 
   const validProjectIds = new Set((projects || []).map((p) => Number(p.id)));
   const actionItems = (Array.isArray(parsed.actionItems) ? parsed.actionItems : []).slice(0, 15).map((item) => {
     const validDue = isValidIsoDay(item?.deadlineDate) ? String(item.deadlineDate).trim() : "";
+    const priority = ["高", "中", "低"].includes(item?.priority) ? item.priority : "中";
     return {
-      name: normalizeMentionTextToChinese(String(item?.name || "").trim(), mentionUsers).slice(0, 100),
-      category: safeCategories.includes(item?.category) ? item.category : safeCategories[0],
+      name: normalizeMentionTextToChinese(String(item?.name || item?.title || "").trim(), mentionUsers).slice(0, 100),
+      category: safeCategories.includes(item?.category) ? item.category : pickDefaultCategory(safeCategories, priority),
       projectId: validProjectIds.has(Number(item?.projectId)) ? Number(item.projectId) : null,
-      priority: ["高", "中", "低"].includes(item?.priority) ? item.priority : "中",
+      priority,
       deadlineMode: validDue ? "date" : "none",
       deadlineDate: validDue,
       deadlineText: "",
@@ -1095,7 +1295,7 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
 
   const systemPrompt = buildReportPolishSystemPrompt({ mode, style, format, scope, scopeLabel });
 
-  const result = await callChatCompletion({
+  let result = await callChatCompletion({
     userId: user.id,
     feature: "polish_report",
     systemPrompt,
@@ -1104,7 +1304,19 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
     maxTokens: 2500
   });
 
-  const parsed = extractJsonFromText(result.content);
+  let parsed = extractJsonFromText(result.content);
+  if (!parsed?.polishedText) {
+    result = await callChatCompletion({
+      userId: user.id,
+      feature: "polish_report",
+      systemPrompt,
+      userPrompt: cleanRaw,
+      expectJson: false,
+      temperature: 0.1,
+      maxTokens: 2500
+    });
+    parsed = extractJsonFromText(result.content);
+  }
   if (!parsed?.polishedText) throw Object.assign(new Error("AI 润色结果格式异常，请重试"), { code: "AI_PARSE_ERROR" });
 
   return {
@@ -1279,7 +1491,24 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
   ]
 }`;
 
-  const result = await callChatCompletion({
+  const validTaskIds = new Set(activeBrief.map((t) => String(t.id)));
+  const extractRecs = (obj) => {
+    const list = Array.isArray(obj)
+      ? obj
+      : (Array.isArray(obj?.recommendations) ? obj.recommendations : (Array.isArray(obj?.items) ? obj.items : []));
+    return list
+      .filter((r) => r && validTaskIds.has(String(r.taskId)) && (r.planTitle || r.title))
+      .slice(0, 6)
+      .map((r) => ({
+        taskId: String(r.taskId),
+        taskName: String(r.taskName || "").trim(),
+        planTitle: String(r.planTitle || r.title).trim().slice(0, 100),
+        reason: String(r.reason || "").trim().slice(0, 60),
+        priorityTag: String(r.priorityTag || "重点推进").trim().slice(0, 20)
+      }));
+  };
+
+  let result = await callChatCompletion({
     userId: user.id,
     feature: "plan_today",
     systemPrompt,
@@ -1288,31 +1517,41 @@ export async function aiPlanToday(user, { todayKey, tasks = [], pastUnfinished =
     maxTokens: 1600
   });
 
-  const parsed = extractJsonFromText(result.content);
-  if (!parsed || !Array.isArray(parsed.recommendations)) {
-    return localPlanToday({ todayKey: safeToday, tasks, pastUnfinished });
-  }
-
-  const validTaskIds = new Set(activeBrief.map((t) => String(t.id)));
-  const recommendations = parsed.recommendations
-    .filter((r) => r && validTaskIds.has(String(r.taskId)) && r.planTitle)
-    .slice(0, 6)
-    .map((r) => ({
-      taskId: String(r.taskId),
-      taskName: String(r.taskName || "").trim(),
-      planTitle: String(r.planTitle).trim().slice(0, 100),
-      reason: String(r.reason || "").trim().slice(0, 60),
-      priorityTag: String(r.priorityTag || "重点推进").trim().slice(0, 20)
-    }));
+  let parsed = extractJsonFromText(result.content);
+  let recommendations = extractRecs(parsed);
 
   if (!recommendations.length) {
-    return localPlanToday({ todayKey: safeToday, tasks, pastUnfinished });
+    console.warn("[ai] plan_today initial response yielded no valid recommendations; retrying without response_format", {
+      model: result.model,
+      finishReason: result.finishReason || "unknown",
+      contentLen: result.content.length
+    });
+    result = await callChatCompletion({
+      userId: user.id,
+      feature: "plan_today",
+      systemPrompt,
+      userPrompt: JSON.stringify({ todayKey: safeToday, activeTasks: activeBrief, pastUnfinished: pastBrief }),
+      expectJson: false,
+      temperature: 0.1,
+      maxTokens: 1600
+    });
+    parsed = extractJsonFromText(result.content);
+    recommendations = extractRecs(parsed);
+  }
+
+  if (!recommendations.length) {
+    console.warn("[ai] plan_today falling back to local rules after retry", {
+      model: result.model,
+      finishReason: result.finishReason || "unknown",
+      contentLen: result.content.length
+    });
+    return localPlanToday({ todayKey: safeToday, tasks: safeTasks, pastUnfinished: safePast });
   }
 
   return {
     engine: "ai",
     model: result.model,
-    greetingAdvice: String(parsed.greetingAdvice || "建议先集中攻克前 3 项核心事项。").trim(),
+    greetingAdvice: String((parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.greetingAdvice : "") || "建议先集中攻克前 3 项核心事项。").trim(),
     recommendations
   };
 }

@@ -6,8 +6,11 @@ import { describe, test } from "node:test";
 import {
   AI_PROVIDER_PRESETS,
   buildReportPolishSystemPrompt,
+  extractJsonFromText,
+  extractParsedTaskArray,
   localParseNaturalInput,
   localPlanToday,
+  pickDefaultCategory,
   validateSafeAiBaseUrl
 } from "../server/ai-service.js";
 import {
@@ -533,5 +536,62 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
         `server/${file} must not import from ../src/ because release packages only ship server/ and public/`
       );
     }
+  });
+
+  test("extractJsonFromText and extractParsedTaskArray handle think tags, prose braces, arrays, and alternate task shapes", () => {
+    const withThink = '<think>用户提到{文旅}，需要输出JSON</think>\n{"summary":"ok","tasks":[{"name":"跟文旅事业部开会"}]}';
+    assert.deepEqual(extractJsonFromText(withThink), { summary: "ok", tasks: [{ name: "跟文旅事业部开会" }] });
+
+    const proseArray = '解析结果如下：\n[{"name":"任务A"},{"title":"任务B"}]\n以上。';
+    const parsedArr = extractJsonFromText(proseArray);
+    assert.equal(Array.isArray(parsedArr), true);
+    assert.equal(extractParsedTaskArray(parsedArr).length, 2);
+
+    const proseBrace = '提示：字段名遵循 {tasks} 约定\n{"items":[{"name":"核对合同"}]}';
+    assert.deepEqual(extractParsedTaskArray(extractJsonFromText(proseBrace)), [{ name: "核对合同" }]);
+
+    assert.deepEqual(extractParsedTaskArray({ task: { name: "单条包装" } }), [{ name: "单条包装" }]);
+    assert.deepEqual(extractParsedTaskArray({ title: "单条根对象", priority: "中" }), [{ title: "单条根对象", priority: "中" }]);
+    assert.deepEqual(extractParsedTaskArray({ data: { tasks: [{ name: "嵌套data" }] } }), [{ name: "嵌套data" }]);
+  });
+
+  test("localParseNaturalInput avoids urgent default category for normal tasks and distinguishes parse_failed fallback copy", () => {
+    const urgentFirstCats = ["紧急任务", "日常任务", "临时事项", "行政商务流程"];
+    assert.equal(pickDefaultCategory(urgentFirstCats, "中"), "日常任务");
+    assert.equal(pickDefaultCategory(urgentFirstCats, "高"), "紧急任务");
+    assert.equal(pickDefaultCategory(["紧急任务", "项目推进"], "中"), "项目推进");
+
+    const normal = localParseNaturalInput({
+      text: "周二跟文旅事业部开会",
+      todayKey: "2026-12-19",
+      categories: urgentFirstCats,
+      fallbackReason: "parse_failed"
+    });
+    assert.equal(normal.engine, "rules");
+    assert.equal(normal.tasks[0].priority, "中");
+    assert.equal(normal.tasks[0].category, "日常任务");
+    assert.equal(normal.tasks[0].deadlineDate, "2026-12-22");
+    assert.equal(normal.summary.includes("API Key"), false);
+    assert.match(normal.summary, /格式异常.*兜底/);
+
+    const urgent = localParseNaturalInput({
+      text: "紧急：周二跟文旅事业部开会",
+      todayKey: "2026-12-19",
+      categories: urgentFirstCats
+    });
+    assert.equal(urgent.tasks[0].priority, "高");
+    assert.equal(urgent.tasks[0].category, "紧急任务");
+    assert.match(urgent.summary, /管理员在设置中心配置大模型/);
+
+    const multiFallback = localParseNaturalInput({
+      text: "1. 周二跟文旅事业部开会\n2. 周三核对预算",
+      todayKey: "2026-12-19",
+      categories: urgentFirstCats,
+      fallbackReason: "parse_failed"
+    });
+    assert.equal(multiFallback.tasks.length, 2);
+    assert.equal(multiFallback.tasks[0].category, "日常任务");
+    assert.equal(multiFallback.summary.includes("配置大模型"), false);
+    assert.match(multiFallback.summary, /格式异常.*兜底/);
   });
 });
