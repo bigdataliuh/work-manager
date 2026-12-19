@@ -113,6 +113,7 @@ import {
   saveStateRecord,
   validateStatePayload
 } from "./state-repository.js";
+import { getLeadershipDashboard } from "./leadership-repository.js";
 import {
   createProjectTaskRelational,
   ensureTaskSchema,
@@ -1248,6 +1249,71 @@ app.get("/api/analytics/overview", requireAuth, async (request, response, next) 
       days
     });
     response.json({ ...analytics, scopeLabel });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ---- Leadership Dashboard (Company: Dept Highlights + Next Week; Department: Per-Member Weekly Focus) ----
+
+app.get("/api/analytics/leadership", requireAuth, async (request, response, next) => {
+  try {
+    if (!canAccessTeamOverview(request.user)) {
+      response.status(403).json({ message: "仅部门负责人或管理员可查看领导看板" });
+      return;
+    }
+    const rawDept = String(request.query.departmentId || "").trim();
+    const rawDeptNum = rawDept && rawDept !== "unassigned" ? Number(rawDept) : null;
+    const deptIdParam = Number.isInteger(rawDeptNum) && rawDeptNum > 0 && rawDeptNum <= 4294967295 ? rawDeptNum : null;
+    const todayKey = isValidIsoDay(request.query.today) ? String(request.query.today) : "";
+
+    const [visibleAll, allDepartments, visibleProjects] = await Promise.all([
+      listVisibleUsers(request.user),
+      listDepartments(),
+      listVisibleProjects(request.user)
+    ]);
+    const visible = visibleAll.filter((u) => u.isActive);
+    const visibleProjectIds = visibleProjects.map((p) => Number(p.id));
+    const superAdmin = isSuperAdmin(request.user);
+
+    let mode = "department";
+    let scopedUsers = visible;
+    let scopeLabel = superAdmin ? "全公司" : (request.user.departmentName || "本部门");
+    let resolvedDeptId = deptIdParam;
+
+    if (rawDept === "unassigned") {
+      mode = "department";
+      scopedUsers = visible.filter((u) => !u.departmentId);
+      scopeLabel = "管理层 / 未分配部门";
+      resolvedDeptId = null;
+    } else if (deptIdParam) {
+      mode = "department";
+      const subtree = await getDepartmentSubtreeIds(deptIdParam);
+      scopedUsers = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
+      const found = allDepartments.find((d) => Number(d.id) === deptIdParam);
+      if (found) scopeLabel = found.name;
+    } else if (superAdmin) {
+      mode = "company";
+      scopedUsers = visible;
+      scopeLabel = "全公司";
+    } else {
+      mode = "department";
+      scopedUsers = visible;
+      resolvedDeptId = request.user.departmentId ? Number(request.user.departmentId) : null;
+    }
+
+    const payload = await getLeadershipDashboard({
+      actor: request.user,
+      mode,
+      todayKey,
+      users: scopedUsers,
+      departments: allDepartments,
+      visibleProjectIds,
+      scopeLabel,
+      departmentId: resolvedDeptId,
+      canGoBackToCompany: superAdmin && mode === "department"
+    });
+    response.json(payload);
   } catch (error) {
     next(error);
   }

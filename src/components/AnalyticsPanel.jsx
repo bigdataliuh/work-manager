@@ -1,26 +1,37 @@
-import React, { useCallback, useEffect, useRef, useState } from "react";
-import { getAnalyticsOverview } from "../sync.js";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { getLeadershipDashboard } from "../sync.js";
+import { CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
+import { Avatar } from "./UI.jsx";
 
-const STATUS_COLORS = {
-  进行中: "var(--accent)",
-  待启动: "#64748B",
-  已搁置: "var(--warning)",
-  已完成: "var(--success)"
-};
+function fmtShortRange(range) {
+  if (!range?.startDay || !range?.endDay) return "";
+  const s = String(range.startDay).slice(5).replace("-", ".");
+  const e = String(range.endDay).slice(5).replace("-", ".");
+  return `${s} ~ ${e}`;
+}
 
-const PRIORITY_COLORS = {
-  高: "var(--danger)",
-  中: "var(--warning)",
-  低: "#64748B"
-};
+function fmtShortDay(dayKey) {
+  if (!dayKey) return "";
+  return String(dayKey).slice(5);
+}
 
-export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "", refreshSignal = 0, onToast }) {
-  const [days, setDays] = useState(14);
+export function AnalyticsPanel({
+  todayKey,
+  departmentId = null,
+  scopeLabel = "",
+  refreshSignal = 0,
+  onDrillDepartment,
+  onOpenCollabTask,
+  onSelectWorkspace,
+  onToast
+}) {
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [selectedSlotDay, setSelectedSlotDay] = useState(null);
+  const [weekTab, setWeekTab] = useState("thisWeek"); // thisWeek | nextWeek
+  const [subTeamFilter, setSubTeamFilter] = useState("all");
+  const [hideBlankMembers, setHideBlankMembers] = useState(false);
   const reqIdRef = useRef(0);
   const abortRef = useRef(null);
 
@@ -32,25 +43,24 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
     setLoading(true);
     setError("");
     try {
-      const res = await getAnalyticsOverview({
+      const res = await getLeadershipDashboard({
         today: todayKey,
-        days,
         departmentId: departmentId || undefined,
         signal: controller.signal
       });
       if (reqId !== reqIdRef.current) return;
       setData(res);
-      setSelectedSlotDay(null);
+      setSubTeamFilter("all");
     } catch (err) {
       if (err?.code === "ABORTED" || err?.name === "AbortError" || reqId !== reqIdRef.current) return;
-      const msg = err?.message || "数据看板加载失败";
+      const msg = err?.message || "领导看板加载失败";
       setError(msg);
       onToast?.(msg, "error");
     } finally {
       if (abortRef.current === controller) abortRef.current = null;
       if (reqId === reqIdRef.current) setLoading(false);
     }
-  }, [todayKey, days, departmentId, onToast]);
+  }, [todayKey, departmentId, onToast]);
 
   useEffect(() => {
     load();
@@ -63,10 +73,24 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
     };
   }, [load, refreshSignal]);
 
+  const deptMembersFiltered = useMemo(() => {
+    if (!data || data.mode !== "department") return [];
+    const list = Array.isArray(data.members) ? data.members : [];
+    return list.filter((m) => {
+      if (subTeamFilter !== "all" && m.user?.departmentName !== subTeamFilter) return false;
+      if (hideBlankMembers) {
+        const items = weekTab === "nextWeek" ? (m.nextWeekItems || []) : (m.thisWeekItems || []);
+        const ongoing = weekTab === "thisWeek" ? (m.ongoingTasks || []) : [];
+        if (!items.length && !ongoing.length) return false;
+      }
+      return true;
+    });
+  }, [data, subTeamFilter, hideBlankMembers, weekTab]);
+
   if (loading && !data) {
     return (
       <div className="card" style={{ padding: 48, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
-        正在实时汇总团队数据…
+        正在汇总领导看板数据…
       </div>
     );
   }
@@ -74,9 +98,9 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
   if (!data && error) {
     return (
       <div className="card" style={{ padding: 36, textAlign: "center" }}>
-        <div style={{ color: "var(--danger-text)", fontWeight: 600, marginBottom: 8 }}>{error}</div>
+        <div style={{ color: "var(--danger-text)", fontWeight: 600, marginBottom: 10 }}>{error}</div>
         <button type="button" className="btn btn-primary btn-sm" onClick={load}>
-          <Icon.Refresh size={13} /> 重新加载数据看板
+          <Icon.Refresh size={13} /> 重新加载
         </button>
       </div>
     );
@@ -84,342 +108,407 @@ export function AnalyticsPanel({ todayKey, departmentId = null, scopeLabel = "",
 
   if (!data) return null;
 
-  const loadedDays = data.range?.days || days;
-  const displayScope = data.scopeLabel || scopeLabel || "团队统计";
-  const { summary = {}, statusBreakdown = [], priorityBreakdown = [], categoryBreakdown = [], dailyTrend = [], departmentBreakdown = [], projectBreakdown = [] } = data;
-  const maxTrendVal = Math.max(1, ...dailyTrend.map((d) => Number(d?.total || 0)));
-  const totalStatusCount = Math.max(1, statusBreakdown.reduce((acc, s) => acc + Number(s?.count || 0), 0));
-  const totalPriorityCount = Math.max(1, priorityBreakdown.reduce((acc, p) => acc + Number(p?.count || 0), 0));
-  const maxCatCount = Math.max(1, ...categoryBreakdown.map((c) => Number(c?.active || 0) + Number(c?.done || 0)));
-  const activeSlot = selectedSlotDay ? dailyTrend.find((s) => s.day === selectedSlotDay) : null;
+  // ==================== COMPANY LEADERSHIP VIEW ====================
+  if (data.mode === "company") {
+    const s = data.summary || {};
+    const departments = Array.isArray(data.departments) ? data.departments : [];
+    const milestones = Array.isArray(data.nextWeekMilestones) ? data.nextWeekMilestones : [];
 
-  return (
-    <div className="analytics-stack">
-      {/* Toolbar */}
-      <div className="analytics-head-bar">
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <div className="segmented" role="tablist" aria-label="统计周期">
-            {[7, 14, 30].map((d) => (
-              <button
-                key={d}
-                type="button"
-                role="tab"
-                aria-selected={days === d}
-                className={`segmented-item ${days === d ? "active" : ""}`}
-                onClick={() => setDays(d)}
-              >
-                近 {d} 天
-              </button>
-            ))}
-          </div>
-          <span className="badge badge-neutral tabular">
-            {data.range?.startDay} ~ {data.range?.endDay}
-          </span>
-          <span className="badge badge-active">{displayScope}</span>
-        </div>
-        <button type="button" className="btn btn-secondary btn-sm" onClick={load} disabled={loading}>
-          <Icon.Refresh size={13} /> {loading ? "刷新中…" : "刷新数据"}
-        </button>
-      </div>
-
-      {/* Period Summary KPIs */}
-      <div className="kpi-grid">
-        <div className="card kpi-card">
-          <span className="kpi-label"><Icon.CheckCircle size={14} /> 近 {loadedDays} 天计划完成率</span>
-          <span className="kpi-value tabular" style={{ color: "var(--accent)" }}>
-            {summary.periodCompletionRate == null || !Number.isFinite(Number(summary.periodCompletionRate)) ? "—" : `${summary.periodCompletionRate}%`}
-            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 8 }}>
-              {Number(summary.periodPlanDone || 0)}/{Number(summary.periodPlanTotal || 0)} 项
+    return (
+      <div className="leader-stack">
+        {/* Single Quiet Fact Strip */}
+        <div className="card leader-fact-strip tabular">
+          <div className="leader-fact-items">
+            <span>
+              在推重点事 <strong>{Number(s.activeTasks || 0)}</strong> 项
             </span>
-          </span>
-        </div>
-        <div className="card kpi-card">
-          <span className="kpi-label"><Icon.ListTodo size={14} /> 活跃 / 已完结任务</span>
-          <span className="kpi-value tabular">
-            {Number(summary.activeTasks || 0)}
-            <span style={{ fontSize: 12.5, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 8 }}>
-              已完结 {Number(summary.completedTasks || 0)}
+            <span>
+              本月已完结 <strong>{Number(s.monthCompletedTasks || 0)}</strong> 项
             </span>
-          </span>
-        </div>
-        <div className="card kpi-card">
-          <span className="kpi-label"><Icon.AlertOctagon size={14} /> 阻塞 / 已逾期</span>
-          <span className="kpi-value tabular" style={{ color: (Number(summary.blockedTasks || 0) + Number(summary.overdueTasks || 0)) > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
-            {Number(summary.blockedTasks || 0)} / {Number(summary.overdueTasks || 0)}
-          </span>
-        </div>
-        <div className="card kpi-card">
-          <span className="kpi-label"><Icon.Clock size={14} /> 3 天内临期提醒</span>
-          <span className="kpi-value tabular" style={{ color: Number(summary.dueSoonTasks || 0) > 0 ? "var(--warning)" : "var(--ink-primary)" }}>
-            {Number(summary.dueSoonTasks || 0)}
-          </span>
-        </div>
-      </div>
-
-      {/* Daily Execution Trend Chart */}
-      <div className="card">
-        <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-          <div className="card-title"><Icon.BarChart size={15} /> 近 {loadedDays} 天每日计划执行趋势</div>
-          <div style={{ display: "flex", alignItems: "center", gap: 12, fontSize: 11.5, color: "var(--ink-muted)" }}>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-              <span className="analytics-legend-dot" style={{ background: "var(--accent)" }} /> 已完成
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
-              <span className="analytics-legend-dot" style={{ background: "var(--border-strong)" }} /> 计划总量
+            <span>
+              下周关键节点 <strong>{Number(s.nextWeekMilestonesCount || 0)}</strong> 个
             </span>
           </div>
+          <div className="leader-fact-right">
+            本周有更新：<strong>{Number(s.activeDepts || 0)}/{Number(s.totalDepts || 0)}</strong> 个部门 ·{" "}
+            <strong>{Number(s.activeMembers || 0)}/{Number(s.totalMembers || 0)}</strong> 人
+          </div>
         </div>
-        <div className="card-body">
-          <div style={{ overflowX: "auto", paddingBottom: 4 }}>
-            <div className="analytics-trend-chart" style={{ minWidth: dailyTrend.length > 16 ? dailyTrend.length * 24 : undefined }}>
-              {dailyTrend.map((slot, idx) => {
-                const slotTotal = Number(slot?.total || 0);
-                const slotDone = Number(slot?.done || 0);
-                const totalPct = Math.min(100, Math.max(0, Math.round((slotTotal / maxTrendVal) * 100)));
-                const donePct = slotTotal > 0 ? Math.min(100, Math.max(0, Math.round((slotDone / maxTrendVal) * 100))) : 0;
-                const rate = slotTotal > 0 ? Math.min(100, Math.max(0, Math.round((slotDone / slotTotal) * 100))) : 0;
-                const shortDay = String(slot?.day || "").slice(5);
-                const isTodaySlot = slot.day === todayKey;
-                const isSelected = selectedSlotDay === slot.day;
-                const showLabel = dailyTrend.length <= 16 || idx % 4 === 0 || idx === dailyTrend.length - 1 || isTodaySlot;
+
+        {/* Block 1: Per-Department Current Key Workstreams */}
+        <section className="leader-section">
+          <div className="leader-section-head">
+            <h2 className="leader-section-title">各部门当前重点推进情况</h2>
+            <p className="leader-section-sub">
+              直接看清每个部门正在推进的重点工作与最新进展，点击部门卡片进入查看成员本周安排
+            </p>
+          </div>
+
+          {!departments.length ? (
+            <div className="card" style={{ padding: 32, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
+              暂无可见部门数据
+            </div>
+          ) : (
+            <div className="leader-dept-grid">
+              {departments.map((dept) => {
+                const isSilent = Number(dept.activeTasks || 0) === 0 && Number(dept.membersActive || 0) === 0;
+                const activePct = dept.membersTotal > 0
+                  ? Math.min(100, Math.round((Number(dept.membersActive || 0) / Number(dept.membersTotal)) * 100))
+                  : 0;
+                const highlights = Array.isArray(dept.highlights) ? dept.highlights : [];
+
                 return (
-                  <button
-                    key={slot.day}
-                    type="button"
-                    className={`analytics-trend-col ${isTodaySlot ? "today" : ""}`}
-                    style={{
-                      background: isSelected ? "var(--accent-soft)" : "transparent",
-                      border: "none",
-                      borderRadius: 6,
-                      padding: "4px 2px",
-                      cursor: "pointer"
+                  <article
+                    key={dept.departmentId}
+                    className={`card leader-dept-card ${isSilent ? "is-silent" : ""}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => onDrillDepartment?.(dept.departmentId)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        onDrillDepartment?.(dept.departmentId);
+                      }
                     }}
-                    title={`${slot.day}：完成 ${slot.done} / 总计 ${slot.total}（${rate}%）`}
-                    aria-label={`${slot.day}：完成 ${slot.done}，总计 ${slot.total}`}
-                    onClick={() => setSelectedSlotDay((prev) => (prev === slot.day ? null : slot.day))}
                   >
-                    <div className="analytics-trend-count tabular">{slot.total > 0 ? slot.total : ""}</div>
-                    <div className="analytics-trend-bar-track">
-                      <div className="analytics-trend-bar-total" style={{ height: `${totalPct}%` }} />
-                      <div className="analytics-trend-bar-done" style={{ height: `${donePct}%` }} />
+                    <div className="leader-dept-top">
+                      <div className="leader-dept-title-wrap">
+                        <div className="leader-dept-title-line">
+                          <h3 className="leader-dept-name">{dept.name}</h3>
+                          {isSilent ? <span className="badge badge-neutral">未填报</span> : null}
+                        </div>
+                        <div className="leader-dept-meta">
+                          {[dept.leaderLabel, dept.subLabel].filter(Boolean).join(" · ") || "—"}
+                        </div>
+                      </div>
+
+                      <div className="leader-dept-coverage tabular">
+                        <div className="leader-dept-coverage-txt">
+                          {Number(dept.membersActive || 0)}/{Number(dept.membersTotal || 0)} 人有更新
+                        </div>
+                        <div className="leader-mini-bar">
+                          <div style={{ width: `${activePct}%` }} />
+                        </div>
+                      </div>
                     </div>
-                    <div className="analytics-trend-label tabular">
-                      {showLabel ? shortDay : ""}
+
+                    <div className="leader-dept-body">
+                      {!highlights.length ? (
+                        <div className="leader-dept-empty">
+                          {isSilent ? "本周暂未在工作台录入推进事项" : "当前无推进中的重点任务"}
+                        </div>
+                      ) : (
+                        highlights.map((h) => (
+                          <div
+                            key={`${h.workspaceUserId}:${h.taskId}`}
+                            className="leader-highlight-item"
+                            role="button"
+                            tabIndex={0}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenCollabTask?.({ workspaceUserId: h.workspaceUserId, taskId: h.taskId, day: h.latestDay || null });
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                onOpenCollabTask?.({ workspaceUserId: h.workspaceUserId, taskId: h.taskId, day: h.latestDay || null });
+                              }
+                            }}
+                          >
+                            <div className="leader-highlight-head">
+                              <div className="leader-highlight-name-wrap">
+                                <span className="leader-dot" />
+                                <span className="leader-highlight-name" title={h.name}>{h.name}</span>
+                                {h.projectName ? <span className="badge badge-neutral">{h.projectName}</span> : null}
+                              </div>
+                              <span className="leader-highlight-owner tabular">
+                                {h.ownerName}{h.collaboratorCount > 0 ? ` +${h.collaboratorCount}人` : ""}
+                                {h.deadlineDate ? ` · 截止 ${fmtShortDay(h.deadlineDate)}` : ""}
+                              </span>
+                            </div>
+                            {h.latestAction ? (
+                              <div className="leader-highlight-latest">
+                                {h.latestDay ? <span className="leader-highlight-day tabular">{fmtShortDay(h.latestDay)}</span> : null}
+                                <span>{h.latestAction}</span>
+                              </div>
+                            ) : null}
+                          </div>
+                        ))
+                      )}
                     </div>
-                  </button>
+
+                    <div className="leader-dept-foot tabular">
+                      <div className="leader-dept-counts">
+                        <span>在推 <strong>{Number(dept.activeTasks || 0)}</strong></span>
+                        <span>本月完结 <strong>{Number(dept.monthCompletedTasks || 0)}</strong></span>
+                        <span>下周节点 <strong>{Number(dept.nextWeekCount || 0)}</strong></span>
+                      </div>
+                      <span className="leader-drill-link">
+                        查看本部门人员本周安排 <Icon.ArrowRight size={12} />
+                      </span>
+                    </div>
+                  </article>
                 );
               })}
             </div>
+          )}
+        </section>
+
+        {/* Block 2: Next Week Company Milestones */}
+        <section className="card leader-milestones-card">
+          <div className="leader-section-head">
+            <h2 className="leader-section-title">
+              下周全公司关键节点预告（{fmtShortRange(data.nextWeek)}）
+            </h2>
+            <p className="leader-section-sub">提前掌握下周已排期的对外汇报、节点交付与重点推进事项</p>
           </div>
-          {activeSlot ? (
-            <div style={{ marginTop: 8, padding: "6px 10px", borderRadius: 8, background: "var(--surface-subtle)", fontSize: 12, color: "var(--ink-secondary)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span className="tabular">
-                <strong>{activeSlot.day}</strong>：完成 <strong>{activeSlot.done}</strong> / 总计 <strong>{activeSlot.total}</strong> 项
-                （完成率 {activeSlot.total > 0 ? `${Math.round((activeSlot.done / activeSlot.total) * 100)}%` : "—"}）
-              </span>
-              <button type="button" className="btn btn-ghost btn-sm" style={{ height: 22 }} onClick={() => setSelectedSlotDay(null)}>
-                收起
-              </button>
+
+          {!milestones.length ? (
+            <div className="leader-dept-empty" style={{ padding: "12px 0 4px" }}>
+              下周暂未录入明确截止日或排期节点
             </div>
           ) : (
-            <div style={{ marginTop: 6, fontSize: 11.5, color: "var(--ink-faint)", textAlign: "right" }}>
-              点击任意日期柱形可查看当日明细
+            <div className="leader-milestone-grid">
+              {milestones.map((m, idx) => (
+                <div
+                  key={`${m.workspaceUserId}:${m.taskId}:${m.day}:${idx}`}
+                  className="leader-milestone-item"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => onOpenCollabTask?.({ workspaceUserId: m.workspaceUserId, taskId: m.taskId, day: m.day })}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      onOpenCollabTask?.({ workspaceUserId: m.workspaceUserId, taskId: m.taskId, day: m.day });
+                    }
+                  }}
+                >
+                  <div className="leader-milestone-top tabular">
+                    <span className="leader-milestone-day">{fmtShortDay(m.day)} {m.weekday}</span>
+                    <span className={`badge ${m.kind === "deadline" ? "badge-active" : "badge-neutral"}`}>
+                      {m.kind === "deadline" ? "截止" : "排期"}
+                    </span>
+                  </div>
+                  <div className="leader-milestone-title" title={m.title}>{m.title}</div>
+                  <div className="leader-milestone-meta">
+                    {m.departmentName} · {m.ownerName}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
+        </section>
+      </div>
+    );
+  }
+
+  // ==================== DEPARTMENT LEADER VIEW ====================
+  const s = data.summary || {};
+  const subTeams = Array.isArray(data.subTeams) ? data.subTeams : [];
+  const isThisWeek = weekTab === "thisWeek";
+  const activeMemberCount = isThisWeek ? Number(s.thisWeekActiveMembers || 0) : Number(s.nextWeekActiveMembers || 0);
+  const totalMemberCount = Number(s.memberCount || 0);
+  const blankMemberCount = Math.max(0, totalMemberCount - activeMemberCount);
+
+  return (
+    <div className="leader-stack">
+      {/* Single Quiet Fact Strip */}
+      <div className="card leader-fact-strip tabular">
+        <div className="leader-fact-items">
+          {data.canGoBackToCompany ? (
+            <>
+              <button
+                type="button"
+                className="leader-back-btn"
+                onClick={() => onDrillDepartment?.(null)}
+              >
+                ← 返回全公司
+              </button>
+              <span className="leader-fact-sep">|</span>
+            </>
+          ) : null}
+          <span className="leader-scope-name">{data.scopeLabel || scopeLabel || "本部门"}</span>
+          <span>
+            部门成员 <strong>{totalMemberCount}</strong> 人
+          </span>
+          <span>
+            {isThisWeek ? "本周" : "下周"}有安排 <strong>{activeMemberCount}</strong> 人
+            {blankMemberCount > 0 ? `（${blankMemberCount} 人空白）` : ""}
+          </span>
+          <span>
+            {isThisWeek
+              ? <>本周事项完成 <strong>{Number(s.thisWeekDone || 0)}/{Number(s.thisWeekTotal || 0)}</strong></>
+              : <>下周已排事项 <strong>{Number(s.nextWeekTotal || 0)}</strong> 项</>
+            }
+          </span>
         </div>
       </div>
 
-      {/* 2-Col Breakdown: Status/Priority + Category */}
-      <div className="analytics-grid-2">
-        <div className="card">
-          <div className="card-header">
-            <div className="card-title"><Icon.Sliders size={15} /> 任务状态与优先级结构</div>
-          </div>
-          <div className="card-body" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-            <div>
-              <div className="analytics-sub-title">活跃任务状态分布</div>
-              <div className="analytics-stacked-bar">
-                {statusBreakdown.map((item) => item.count > 0 ? (
-                  <div
-                    key={item.status}
-                    style={{ width: `${(item.count / totalStatusCount) * 100}%`, background: STATUS_COLORS[item.status] || "var(--accent)" }}
-                    title={`${item.status}：${item.count} 项`}
-                  />
-                ) : null)}
-              </div>
-              <div className="analytics-legend-grid">
-                {statusBreakdown.map((item) => (
-                  <div key={item.status} className="analytics-legend-item">
-                    <span className="analytics-legend-dot" style={{ background: STATUS_COLORS[item.status] || "var(--accent)" }} />
-                    <span>{item.status}</span>
-                    <strong className="tabular">{item.count}</strong>
-                  </div>
-                ))}
-              </div>
-            </div>
-
-            <div>
-              <div className="analytics-sub-title">未完成任务优先级分布</div>
-              <div className="analytics-stacked-bar">
-                {priorityBreakdown.map((item) => item.count > 0 ? (
-                  <div
-                    key={item.priority}
-                    style={{ width: `${(item.count / totalPriorityCount) * 100}%`, background: PRIORITY_COLORS[item.priority] || "var(--accent)" }}
-                    title={`${item.priority}优先级：${item.count} 项`}
-                  />
-                ) : null)}
-              </div>
-              <div className="analytics-legend-grid">
-                {priorityBreakdown.map((item) => (
-                  <div key={item.priority} className="analytics-legend-item">
-                    <span className="analytics-legend-dot" style={{ background: PRIORITY_COLORS[item.priority] || "var(--accent)" }} />
-                    <span>{item.priority}优先级</span>
-                    <strong className="tabular">{item.count}</strong>
-                  </div>
-                ))}
-              </div>
-            </div>
-          </div>
+      {/* Simple Department Toolbar */}
+      <div className="leader-dept-toolbar">
+        <div className="segmented" role="tablist" aria-label="切换本周或下周">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={isThisWeek}
+            className={`segmented-item ${isThisWeek ? "active" : ""}`}
+            onClick={() => setWeekTab("thisWeek")}
+          >
+            本周安排（{fmtShortRange(data.thisWeek)}）
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={!isThisWeek}
+            className={`segmented-item ${!isThisWeek ? "active" : ""}`}
+            onClick={() => setWeekTab("nextWeek")}
+          >
+            下周计划（{fmtShortRange(data.nextWeek)}）
+          </button>
         </div>
 
-        <div className="card">
-          <div className="card-header">
-            <div className="card-title"><Icon.Folder size={15} /> 任务分类负载排行</div>
-          </div>
-          <div className="card-body">
-            {!categoryBreakdown.length ? (
-              <div style={{ textAlign: "center", padding: "24px 0", color: "var(--ink-muted)", fontSize: 12.5 }}>暂无任务数据</div>
-            ) : (
-              <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-                {categoryBreakdown.map((cat) => {
-                  const activeCnt = Number(cat?.active || 0);
-                  const doneCnt = Number(cat?.done || 0);
-                  const total = activeCnt + doneCnt;
-                  const widthPct = Math.min(100, Math.max(0, Math.round((total / maxCatCount) * 100)));
-                  const donePct = total > 0 ? Math.min(100, Math.max(0, Math.round((doneCnt / total) * 100))) : 0;
-                  return (
-                    <div key={cat.category} className="analytics-hbar-row">
-                      <div className="analytics-hbar-head">
-                        <span style={{ fontWeight: 600, fontSize: 12.5 }}>{cat.category}</span>
-                        <span className="tabular" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-                          推进 {cat.active} · 已完结 {cat.done}
-                          {cat.blocked > 0 ? <span style={{ color: "var(--danger-text)", marginLeft: 6 }}>阻塞 {cat.blocked}</span> : null}
-                        </span>
-                      </div>
-                      <div className="analytics-hbar-track">
-                        <div className="analytics-hbar-fill" style={{ width: `${widthPct}%` }}>
-                          <div className="analytics-hbar-done" style={{ width: `${donePct}%` }} />
-                        </div>
+        <div className="leader-dept-toolbar-right">
+          {subTeams.length >= 2 ? (
+            <CustomSelect
+              variant="compact"
+              value={subTeamFilter}
+              onChange={setSubTeamFilter}
+              options={[
+                { value: "all", label: "全部成员" },
+                ...subTeams.map((st) => ({ value: st, label: st }))
+              ]}
+              ariaLabel="按子团队筛选"
+            />
+          ) : null}
+          <label className="leader-check-toggle">
+            <input
+              type="checkbox"
+              checked={hideBlankMembers}
+              onChange={(e) => setHideBlankMembers(e.target.checked)}
+            />
+            <span>隐藏空白成员</span>
+          </label>
+        </div>
+      </div>
+
+      {/* Clean Per-Member Weekly Schedule List */}
+      {!deptMembersFiltered.length ? (
+        <div className="card" style={{ padding: 36, textAlign: "center", color: "var(--ink-muted)", fontSize: 13 }}>
+          {hideBlankMembers ? "当前筛选下暂无已排期成员，可取消“隐藏空白成员”查看全员" : "当前范围内暂无成员数据"}
+        </div>
+      ) : (
+        <div className="leader-member-list">
+          {deptMembersFiltered.map((row) => {
+            const u = row.user || {};
+            const items = isThisWeek ? (row.thisWeekItems || []) : (row.nextWeekItems || []);
+            const ongoing = isThisWeek ? (row.ongoingTasks || []) : [];
+            const doneCnt = items.filter((it) => it.done).length;
+            const isEmpty = !items.length && !ongoing.length;
+
+            return (
+              <div key={u.id} className={`card leader-member-row ${isEmpty ? "is-empty" : ""}`}>
+                {/* Left: Member Identity */}
+                <div className="leader-member-left">
+                  <div className="leader-member-id">
+                    <Avatar name={u.displayName || u.username} seed={u.username} size={34} />
+                    <div className="leader-member-name-wrap">
+                      <div className="leader-member-name">{u.displayName || u.username}</div>
+                      <div className="leader-member-title">
+                        {[u.jobTitle, subTeams.length >= 2 ? u.departmentName : ""].filter(Boolean).join(" · ") || "成员"}
                       </div>
                     </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </div>
-      </div>
+                  </div>
 
-      {/* Department Execution Table */}
-      <div className="card">
-        <div className="card-header">
-          <div className="card-title"><Icon.Building size={15} /> 部门负载与近 {loadedDays} 天执行完成率</div>
-          <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>按活跃任务量排序</span>
-        </div>
-        {!departmentBreakdown.length ? (
-          <div style={{ padding: 28, textAlign: "center", color: "var(--ink-muted)", fontSize: 12.5 }}>暂无部门统计数据</div>
-        ) : (
-          <div className="analytics-table-wrap">
-            <table className="analytics-table">
-              <thead>
-                <tr>
-                  <th>部门</th>
-                  <th>人数</th>
-                  <th>活跃任务</th>
-                  <th>已完结</th>
-                  <th>阻塞 / 逾期</th>
-                  <th style={{ minWidth: 170 }}>近 {loadedDays} 天计划完成率</th>
-                </tr>
-              </thead>
-              <tbody>
-                {departmentBreakdown.map((dept) => (
-                  <tr key={dept.departmentId || dept.departmentName}>
-                    <td style={{ fontWeight: 600 }}>{dept.departmentName}</td>
-                    <td className="tabular">{dept.memberCount}</td>
-                    <td className="tabular">{dept.activeTasks}</td>
-                    <td className="tabular" style={{ color: "var(--ink-muted)" }}>{dept.completedTasks}</td>
-                    <td className="tabular">
-                      {(dept.blockedTasks + dept.overdueTasks) > 0 ? (
-                        <span style={{ color: "var(--danger-text)", fontWeight: 600 }}>
-                          {dept.blockedTasks} / {dept.overdueTasks}
-                        </span>
-                      ) : (
-                        <span style={{ color: "var(--success-text)" }}>0 / 0</span>
-                      )}
-                    </td>
-                    <td>
-                      <div className="analytics-rate-cell">
-                        <div className="analytics-rate-bar">
-                          <div style={{ width: `${Math.min(100, Math.max(0, Number(dept.completionRate ?? 0) || 0))}%` }} />
-                        </div>
-                        <span className="tabular" style={{ fontSize: 12, minWidth: 72, textAlign: "right" }}>
-                          {dept.completionRate == null || !Number.isFinite(Number(dept.completionRate)) ? "—" : `${dept.completionRate}%`}
-                          <span style={{ color: "var(--ink-faint)", marginLeft: 4 }}>({dept.planDone}/{dept.planTotal})</span>
-                        </span>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </div>
-
-      {/* Active Cross-Department Projects Health */}
-      {projectBreakdown.length > 0 ? (
-        <div className="card">
-          <div className="card-header">
-            <div className="card-title"><Icon.Briefcase size={15} /> 跨部门项目健康度概览</div>
-          </div>
-          <div className="analytics-table-wrap">
-            <table className="analytics-table">
-              <thead>
-                <tr>
-                  <th>项目组</th>
-                  <th>任务总数</th>
-                  <th>推进中</th>
-                  <th>已完成</th>
-                  <th>阻塞 / 逾期</th>
-                </tr>
-              </thead>
-              <tbody>
-                {projectBreakdown.map((p) => (
-                  <tr key={p.projectId}>
-                    <td>
-                      <span style={{ display: "inline-flex", alignItems: "center", gap: 7, fontWeight: 600 }}>
-                        <span className="pill-dot" style={{ background: p.color }} />
-                        {p.name}
-                        {p.code ? <span className="badge badge-neutral">{p.code}</span> : null}
+                  <div className="leader-member-status">
+                    {!items.length ? (
+                      <span className="badge badge-neutral">
+                        {ongoing.length > 0 ? `进行中 ${ongoing.length} 项` : (isThisWeek ? "本周暂无排期" : "下周暂未排期")}
                       </span>
-                    </td>
-                    <td className="tabular">{p.totalTasks}</td>
-                    <td className="tabular">{p.activeTasks}</td>
-                    <td className="tabular" style={{ color: "var(--success-text)" }}>{p.completedTasks}</td>
-                    <td className="tabular">
-                      {(p.blockedTasks + p.overdueTasks) > 0 ? (
-                        <span style={{ color: "var(--danger-text)", fontWeight: 600 }}>{p.blockedTasks} / {p.overdueTasks}</span>
-                      ) : (
-                        <span style={{ color: "var(--success-text)" }}>0 / 0</span>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                    ) : isThisWeek ? (
+                      <span className={`badge tabular ${doneCnt === items.length ? "badge-done" : "badge-active"}`}>
+                        已完成 {doneCnt}/{items.length}
+                      </span>
+                    ) : (
+                      <span className="badge badge-active tabular">
+                        已排 {items.length} 项
+                      </span>
+                    )}
+                    {onSelectWorkspace ? (
+                      <button
+                        type="button"
+                        className="leader-ws-link"
+                        onClick={() => onSelectWorkspace(u)}
+                      >
+                        工作台 →
+                      </button>
+                    ) : null}
+                  </div>
+                </div>
+
+                {/* Right: Concrete Weekly Items */}
+                <div className="leader-member-right">
+                  {items.length > 0 ? (
+                    <div className="leader-item-list">
+                      {items.map((it, idx) => {
+                        const clickable = !it.isInbox && Boolean(it.taskId);
+                        const showText = it.text && it.text !== it.taskName;
+                        return (
+                          <div
+                            key={`${it.day}:${it.taskId || "inbox"}:${idx}`}
+                            className={`leader-item-row ${clickable ? "is-clickable" : ""} ${it.done ? "is-done" : ""}`}
+                            role={clickable ? "button" : undefined}
+                            tabIndex={clickable ? 0 : undefined}
+                            onClick={clickable ? () => onOpenCollabTask?.({ workspaceUserId: u.id, taskId: it.taskId, day: it.day }) : undefined}
+                            onKeyDown={clickable ? (e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                onOpenCollabTask?.({ workspaceUserId: u.id, taskId: it.taskId, day: it.day });
+                              }
+                            } : undefined}
+                          >
+                            <span className={`leader-item-mark ${it.done ? "done" : ""}`}>{it.done ? "✓" : "○"}</span>
+                            <span className="leader-item-day tabular">{it.weekday || fmtShortDay(it.day)}</span>
+                            <span className={`leader-item-task ${it.isInbox ? "inbox" : ""}`}>{it.taskName}</span>
+                            {showText ? <span className="leader-item-text">{it.text}</span> : null}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+
+                  {ongoing.length > 0 ? (
+                    <div className={`leader-ongoing-strip ${items.length > 0 ? "has-items" : ""}`}>
+                      <span className="leader-ongoing-label">
+                        {items.length > 0 ? "其他进行中：" : "进行中任务（本周暂未拆日排期）："}
+                      </span>
+                      <div className="leader-ongoing-chips">
+                        {ongoing.map((ot) => (
+                          <button
+                            key={ot.taskId}
+                            type="button"
+                            className="leader-ongoing-chip"
+                            onClick={() => onOpenCollabTask?.({ workspaceUserId: u.id, taskId: ot.taskId, day: null })}
+                          >
+                            <span>{ot.name}</span>
+                            {ot.deadlineDate ? <small className="tabular">截止 {fmtShortDay(ot.deadlineDate)}</small> : null}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  ) : null}
+
+                  {isEmpty ? (
+                    <div className="leader-member-empty">
+                      工作台暂无{isThisWeek ? "本周" : "下周"}安排记录
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })}
         </div>
-      ) : null}
+      )}
     </div>
   );
 }

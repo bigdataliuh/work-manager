@@ -273,6 +273,14 @@ export async function getAnalyticsOverview({ today, days = 14, departmentId, pro
   return request(`/analytics/overview${query ? `?${query}` : ""}`, { signal: extraOptions?.signal ?? signal });
 }
 
+export async function getLeadershipDashboard({ today, departmentId, signal } = {}, extraOptions = {}) {
+  const params = new URLSearchParams();
+  if (today) params.set("today", today);
+  if (departmentId) params.set("departmentId", String(departmentId));
+  const query = params.toString();
+  return request(`/analytics/leadership${query ? `?${query}` : ""}`, { signal: extraOptions?.signal ?? signal });
+}
+
 // ---- Cross-workspace Collaboration & Task Comments ----
 
 export async function getCollabItem({ workspaceUserId, taskId, day } = {}) {

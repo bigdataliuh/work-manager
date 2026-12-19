@@ -31,6 +31,7 @@ import {
   shiftIsoDay
 } from "../server/date-utils.js";
 import { escapeDingTalkMarkdown, isWithinScheduleWindow } from "../server/dingtalk-service.js";
+import { buildLeadershipDashboardPayload } from "../server/leadership-repository.js";
 import { buildUserMentionMap, resolveMentionedUsers } from "../server/notification-repository.js";
 import { mergeWorkspaceStatesThreeWay, taskFieldsFingerprint } from "../server/task-repository.js";
 import { buildWorkReport, formatDeadline, getCellItems, normalizeData, sameContent, sortTasks } from "../src/data.js";
@@ -647,5 +648,107 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(inferCaptureKind({ kind: "task" }, "开个短会"), "task");
     assert.equal(inferCaptureKind({ name: "下午寄快递", priority: "中", dailyPlans: [{ day: "2026-12-19", title: "寄快递" }] }), "inbox");
     assert.equal(inferCaptureKind({ name: "多天推进", priority: "中", dailyPlans: [{ day: "2026-12-19", title: "第一步" }, { day: "2026-12-20", title: "第二步" }] }), "task");
+  });
+
+  test("buildLeadershipDashboardPayload aggregates company department highlights + next-week milestones and department per-member weekly schedules", () => {
+    const departments = [
+      { id: 1, name: "数智产品部", parentId: null, sortOrder: 10, description: "数智化研发与运营" },
+      { id: 2, name: "数智拓展", parentId: 1, sortOrder: 11, description: "" },
+      { id: 3, name: "办公室", parentId: null, sortOrder: 20, description: "行政与人力" }
+    ];
+    const users = [
+      { id: 10, username: "tang", displayName: "汤林超", jobTitle: "数智产品部部长", departmentId: 1, departmentName: "数智产品部", deptRole: "manager" },
+      { id: 11, username: "liu", displayName: "刘昊", jobTitle: "数智拓展总监", departmentId: 2, departmentName: "数智拓展", deptRole: "manager" },
+      { id: 12, username: "zhao", displayName: "赵文东", jobTitle: "前端开发", departmentId: 2, departmentName: "数智拓展", deptRole: "member" },
+      { id: 20, username: "shao", displayName: "邵颖", jobTitle: "办公室主任", departmentId: 3, departmentName: "办公室", deptRole: "manager" }
+    ];
+    const tasks = [
+      {
+        workspaceUserId: 11, id: "t1", name: "智汇无限平台", description: "功能迭代", priority: "高", status: "进行中",
+        participants: "@赵文东 @刘昊 @徐军", projectId: 100, projectName: "智汇无限",
+        deadlineMode: "date", deadlineDate: "2026-12-25", isArchived: false, updatedAt: "2026-12-18T08:00:00Z"
+      },
+      {
+        workspaceUserId: 11, id: "t_secret", name: "机密评估", description: "", priority: "中", status: "进行中",
+        participants: "", projectId: 999, projectName: "保密项目",
+        deadlineMode: "none", deadlineDate: "", isArchived: false, updatedAt: "2026-12-17T08:00:00Z"
+      },
+      {
+        workspaceUserId: 12, id: "t2", name: "前端联调专项", description: "", priority: "中", status: "进行中",
+        participants: "", projectId: null, projectName: "",
+        deadlineMode: "none", deadlineDate: "", isArchived: false, updatedAt: "2026-12-18T08:00:00Z"
+      },
+      {
+        workspaceUserId: 10, id: "t_done", name: "月初评审", description: "", priority: "中", status: "已完成",
+        participants: "", projectId: null, projectName: "",
+        deadlineMode: "none", deadlineDate: "", isArchived: true, archivedAt: "2026-12-10T09:00:00Z", updatedAt: "2026-12-10T09:00:00Z"
+      }
+    ];
+    const dailyActions = [
+      { workspaceUserId: 11, taskId: "t1", dayKey: "2026-12-18", title: "完成赛事中心V2上线", content: "", status: "done", done: true },
+      { workspaceUserId: 11, taskId: "t1", dayKey: "2026-12-23", title: "高校试点账号开通", content: "", status: "pending", done: false },
+      { workspaceUserId: 12, taskId: "t2", dayKey: "2026-12-22", title: "首页移动端适配", content: "", status: "pending", done: false }
+    ];
+    const inboxByUser = new Map([
+      [12, [{ id: "in1", day: "2026-12-18", text: "修复构建脚本警告", done: true }]]
+    ]);
+
+    const company = buildLeadershipDashboardPayload({
+      mode: "company",
+      todayKey: "2026-12-19",
+      users,
+      departments,
+      tasks,
+      dailyActions,
+      inboxByUser,
+      visibleProjectIds: [100],
+      scopeLabel: "全公司"
+    });
+    assert.equal(company.mode, "company");
+    assert.equal(company.departments.length, 2);
+    // Active dept rolls up sub-department and comes before silent dept
+    assert.equal(company.departments[0].name, "数智产品部");
+    assert.equal(company.departments[0].membersTotal, 3);
+    assert.equal(company.departments[0].membersActive, 2);
+    assert.equal(company.departments[0].monthCompletedTasks, 1);
+    const hlMain = company.departments[0].highlights.find((h) => h.taskId === "t1");
+    assert.equal(hlMain.collaboratorCount, 2); // excludes owner 刘昊
+    assert.equal(hlMain.projectName, "智汇无限");
+    assert.equal(hlMain.latestAction, "完成赛事中心V2上线");
+    const hlSecret = company.departments[0].highlights.find((h) => h.taskId === "t_secret");
+    assert.equal(hlSecret.projectName, ""); // confidential project name masked!
+    assert.equal(company.departments[1].name, "办公室");
+    assert.equal(company.departments[1].activeTasks, 0);
+    // Next week milestones (2026-12-21..2026-12-27) sorted chronologically, deadline marked
+    assert.equal(company.nextWeekMilestones.length, 3);
+    assert.equal(company.nextWeekMilestones[0].day, "2026-12-22");
+    assert.equal(company.nextWeekMilestones[2].day, "2026-12-25");
+    assert.equal(company.nextWeekMilestones[2].kind, "deadline");
+
+    const dept = buildLeadershipDashboardPayload({
+      mode: "department",
+      todayKey: "2026-12-19",
+      users: users.slice(0, 3),
+      departments,
+      tasks,
+      dailyActions,
+      inboxByUser,
+      visibleProjectIds: [100],
+      scopeLabel: "数智产品部",
+      departmentId: 1,
+      canGoBackToCompany: true
+    });
+    assert.equal(dept.mode, "department");
+    assert.equal(dept.canGoBackToCompany, true);
+    assert.deepEqual(dept.subTeams, ["数智产品部", "数智拓展"]);
+    const zhao = dept.members.find((m) => m.user.id === 12);
+    assert.equal(zhao.thisWeekItems.length, 1);
+    assert.equal(zhao.thisWeekItems[0].isInbox, true);
+    assert.equal(zhao.nextWeekItems.length, 1);
+    assert.equal(zhao.ongoingTasks.length, 1); // t2 has no this-week daily item, preserved as ongoing
+    const tang = dept.members.find((m) => m.user.id === 10);
+    assert.equal(tang.thisWeekItems.length, 0);
+    // Empty member sorted after active members
+    assert.equal(dept.members[dept.members.length - 1].user.id, 10);
   });
 });

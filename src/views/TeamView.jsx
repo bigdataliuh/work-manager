@@ -313,6 +313,7 @@ export function TeamView({
   departments = [],
   persistedStateRef = null,
   onSelectWorkspace,
+  onOpenCollabTask,
   onGoToDepartmentReport,
   onToast
 }) {
@@ -635,30 +636,32 @@ export function TeamView({
       }}
     >
       <div className="stage-container">
-        {/* KPI Strip */}
-        <div className="kpi-grid">
-          <div className="card kpi-card">
-            <span className="kpi-label"><Icon.Users size={14} /> {selectedNode === "all" ? (isSuperAdmin ? "可见成员" : `${currentUser?.departmentName || "本部门"}成员`) : "当前范围成员"}</span>
-            <span className="kpi-value tabular">{kpis.memberCount}</span>
+        {/* KPI Strip (hidden in Leadership Dashboard to avoid stacking duplicate KPI rows) */}
+        {viewMode !== "analytics" ? (
+          <div className="kpi-grid">
+            <div className="card kpi-card">
+              <span className="kpi-label"><Icon.Users size={14} /> {selectedNode === "all" ? (isSuperAdmin ? "可见成员" : `${currentUser?.departmentName || "本部门"}成员`) : "当前范围成员"}</span>
+              <span className="kpi-value tabular">{kpis.memberCount}</span>
+            </div>
+            <div className="card kpi-card">
+              <span className="kpi-label"><Icon.ListTodo size={14} /> 活跃任务总量</span>
+              <span className="kpi-value tabular">{kpis.activeTasks}</span>
+            </div>
+            <div className="card kpi-card">
+              <span className="kpi-label"><Icon.CheckCircle size={14} /> 今日团队完成率</span>
+              <span className="kpi-value tabular" style={{ color: "var(--accent)" }}>
+                {kpis.todayRate === null ? "—" : `${kpis.todayRate}%`}
+                <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 8 }}>{kpis.todaySummary}</span>
+              </span>
+            </div>
+            <div className="card kpi-card">
+              <span className="kpi-label"><Icon.AlertOctagon size={14} /> 阻塞 / 逾期</span>
+              <span className="kpi-value tabular" style={{ color: (kpis.blocked + kpis.overdue) > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
+                {kpis.blocked} / {kpis.overdue}
+              </span>
+            </div>
           </div>
-          <div className="card kpi-card">
-            <span className="kpi-label"><Icon.ListTodo size={14} /> 活跃任务总量</span>
-            <span className="kpi-value tabular">{kpis.activeTasks}</span>
-          </div>
-          <div className="card kpi-card">
-            <span className="kpi-label"><Icon.CheckCircle size={14} /> 今日团队完成率</span>
-            <span className="kpi-value tabular" style={{ color: "var(--accent)" }}>
-              {kpis.todayRate === null ? "—" : `${kpis.todayRate}%`}
-              <span style={{ fontSize: 13, fontWeight: 500, color: "var(--ink-muted)", marginLeft: 8 }}>{kpis.todaySummary}</span>
-            </span>
-          </div>
-          <div className="card kpi-card">
-            <span className="kpi-label"><Icon.AlertOctagon size={14} /> 阻塞 / 逾期</span>
-            <span className="kpi-value tabular" style={{ color: (kpis.blocked + kpis.overdue) > 0 ? "var(--danger-text)" : "var(--success-text)" }}>
-              {kpis.blocked} / {kpis.overdue}
-            </span>
-          </div>
-        </div>
+        ) : null}
 
         {/* Unified Toolbar */}
         <div className="team-toolbar">
@@ -698,7 +701,7 @@ export function TeamView({
                 className={`segmented-item ${viewMode === "analytics" ? "active" : ""}`}
                 onClick={() => changeViewMode("analytics")}
               >
-                <Icon.BarChart size={13} /> 数据看板
+                <Icon.BarChart size={13} /> 领导看板
               </button>
             </div>
 
@@ -783,6 +786,9 @@ export function TeamView({
             departmentId={analyticsDeptParam}
             scopeLabel={selectedLabel}
             refreshSignal={analyticsRefreshTick}
+            onDrillDepartment={(deptId) => setSelectedNode(deptId ? `dept:${deptId}` : "all")}
+            onOpenCollabTask={onOpenCollabTask}
+            onSelectWorkspace={onSelectWorkspace}
             onToast={onToast}
           />
         ) : loading && !members.length ? (
