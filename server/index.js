@@ -1492,6 +1492,7 @@ app.post("/api/ai/agent/chat", requireAuth, async (request, response, next) => {
     if (!responseFinished) controller.abort();
   });
 
+  let heartbeatTimer = null;
   const emit = (eventName, payload) => {
     if (response.writableEnded || responseFinished) return;
     if (!response.headersSent) {
@@ -1500,6 +1501,11 @@ app.post("/api/ai/agent/chat", requireAuth, async (request, response, next) => {
       response.setHeader("Connection", "keep-alive");
       response.setHeader("X-Accel-Buffering", "no");
       response.flushHeaders?.();
+      heartbeatTimer = setInterval(() => {
+        if (!response.writableEnded && !responseFinished) {
+          response.write(": ping\n\n");
+        }
+      }, 12000);
     }
     response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
   };
@@ -1525,6 +1531,8 @@ app.post("/api/ai/agent/chat", requireAuth, async (request, response, next) => {
       return;
     }
     handleAiError(error, response, next);
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
   }
 });
 

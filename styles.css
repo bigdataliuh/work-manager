@@ -6183,6 +6183,17 @@ textarea:focus-visible,
   margin-top: 2px;
 }
 
+.agent-error-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.agent-retry-btn {
+  flex-shrink: 0;
+  color: var(--danger-text);
+}
+
 .agent-msg-actions {
   display: flex;
   align-items: center;

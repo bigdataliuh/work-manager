@@ -873,7 +873,8 @@ export function AiAgentPanel({
         proposals: [],
         activeTool: null,
         streaming: true,
-        errorText: ""
+        errorText: "",
+        retryPrompt: text
       }
     ]);
     isNearBottomRef.current = true;
@@ -1385,7 +1386,16 @@ export function AiAgentPanel({
                   {msg.errorText ? (
                     <div className="agent-error-box" role="alert">
                       <Icon.Alert size={14} />
-                      <span>{msg.errorText}</span>
+                      <span className="agent-error-text">{msg.errorText}</span>
+                      {msg.retryPrompt && !streaming ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-xs agent-retry-btn"
+                          onClick={() => sendMessage(msg.retryPrompt)}
+                        >
+                          <Icon.Refresh size={12} /> 重试
+                        </button>
+                      ) : null}
                     </div>
                   ) : null}
 

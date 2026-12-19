@@ -388,6 +388,8 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     const managerTools = managerToolDefs.map((t) => t.function.name);
     assert.equal(memberTools.includes("get_team_overview"), false);
     assert.equal(managerTools.includes("get_team_overview"), true);
+    assert.equal(memberTools.includes("get_member_schedule"), false);
+    assert.equal(managerTools.includes("get_member_schedule"), true);
     const memberReportSchema = memberToolDefs.find((t) => t.function.name === "draft_work_report")?.function?.parameters?.properties;
     const managerReportSchema = managerToolDefs.find((t) => t.function.name === "draft_work_report")?.function?.parameters?.properties;
     assert.deepEqual(memberReportSchema?.scope?.enum, ["personal", "project"]);

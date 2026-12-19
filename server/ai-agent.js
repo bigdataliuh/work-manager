@@ -49,7 +49,8 @@ import {
 import { normalizePlanItemServer, normalizeTaskServer } from "./task-repository.js";
 
 const MAX_TOOL_ROUNDS = 5;
-const AGENT_ROUND_TIMEOUT_MS = 45000;
+const AGENT_FIRST_BYTE_TIMEOUT_MS = 20000;
+const AGENT_ROUND_TIMEOUT_MS = 55000;
 const MAX_HISTORY_MESSAGES = 14;
 const MAX_CONCURRENT_AGENT_STREAMS = 2;
 const activeAgentStreamsByUser = new Map();
@@ -62,6 +63,7 @@ const TOOL_LABELS = {
   get_my_notifications: "查询同事 @ 协作提醒",
   get_projects_overview: "查看项目空间进度",
   get_team_overview: "查看团队执行与风险",
+  get_member_schedule: "查询团队成员日程与任务",
   draft_work_report: "汇总工作汇报数据",
   list_dingtalk_webhooks: "查询可用钉钉群机器人",
   propose_create_items: "生成创建确认卡片",
@@ -463,21 +465,42 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
   ];
 
   if (canAccessTeam) {
-    tools.splice(4, 0, {
-      type: "function",
-      function: {
-        name: "get_team_overview",
-        description: "（仅部门负责人/管理员可用）查询管辖范围内的团队成员负荷、今日/本周计划完成情况、逾期与阻塞风险。",
-        parameters: {
-          type: "object",
-          properties: {
-            departmentId: { type: "number", description: "可选，按部门 ID 筛选（含下属子部门）" },
-            onlyRisks: { type: "boolean", description: "是否只看存在逾期或阻塞风险的成员" },
-            query: { type: "string", description: "按成员姓名或任务关键词筛选" }
+    tools.splice(
+      4,
+      0,
+      {
+        type: "function",
+        function: {
+          name: "get_team_overview",
+          description: "（仅部门负责人/管理员可用）查询管辖范围内的团队成员负荷、今日/本周计划完成情况、逾期与阻塞风险。",
+          parameters: {
+            type: "object",
+            properties: {
+              departmentId: { type: "number", description: "可选，按部门 ID 筛选（含下属子部门）" },
+              onlyRisks: { type: "boolean", description: "是否只看存在逾期或阻塞风险的成员" },
+              query: { type: "string", description: "按成员姓名或任务关键词筛选" }
+            }
+          }
+        }
+      },
+      {
+        type: "function",
+        function: {
+          name: "get_member_schedule",
+          description: "（仅部门负责人/管理员可用）查询管辖范围内指定成员（如下属）在某天或某日期区间（如明天、本周、下周）的每日排期、临时待办与活跃任务详情。",
+          parameters: {
+            type: "object",
+            properties: {
+              memberName: { type: "string", description: "成员姓名或账号（如“邹可萱”）" },
+              startDay: { type: "string", description: "起始日期 YYYY-MM-DD，默认今天（查下周时传下周一）" },
+              endDay: { type: "string", description: "结束日期 YYYY-MM-DD，默认与 startDay 相同（最多跨 14 天，查下周时传下周日）" },
+              includeActiveTasks: { type: "boolean", description: "是否同时返回该成员的全部活跃任务（含截止日、优先级、阻塞状态），默认 true" }
+            },
+            required: ["memberName"]
           }
         }
       }
-    });
+    );
   }
 
   return tools;
@@ -514,7 +537,7 @@ export function buildAgentSystemPrompt({ actor, todayKey, weekdayName, hhmm, wee
 ${deptLine}
 核心工作原则：
 1. 先查后答，严守事实：凡涉及任务、排期、临时待办、@提醒、项目、团队或汇报，必须先调工具读取真实数据；严格区分已完成（done:true）与未完成（done:false），改写或精简汇报时严禁把“推进中/待完成”事项写成“已完成/已处理”，绝不编造不存在的任务、数字或状态。
-2. 高效静默调用：需要调用工具时直接发出 tool_calls，不要在调工具前输出“我来帮你查 / 找到了，现在为你生成卡片”等过渡废话，等全部工具返回后再一次性给出最终清晰答复。查询多个任务优先一次调用 \`search_tasks({})\`，不要拆分多次重复调用；查团队成员进度优先只调 \`get_team_overview\`。
+2. 高效静默调用：需要调用工具时直接发出 tool_calls，不要在调工具前输出“我来帮你查 / 找到了，现在为你生成卡片”等过渡废话，等全部工具返回后再一次性给出最终清晰答复。查询多个任务优先一次调用 \`search_tasks({})\`，不要拆分多次重复调用；查团队整体风险用 \`get_team_overview\`，查具体某位成员某天或下周的详细安排与任务直接调用 \`get_member_schedule\`（传成员姓名和准确日期区间）。
 3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、勾选完成、改字段、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
 4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，调 \`get_my_schedule\` 和 \`search_tasks({})\` 了解已有排期、逾期、阻塞和顺延项，选出最值得聚焦的 3~5 件事，并调用 \`propose_update_workspace\`（\`add_daily_plan\`）生成确认卡片。
 5. 排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现；提到用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。`;
@@ -1000,6 +1023,130 @@ async function executeAgentTool(name, args, ctx) {
     };
   }
 
+  if (name === "get_member_schedule") {
+    if (!canAccessTeam) {
+      return { summary: "无权限", data: { error: "仅部门负责人或管理员可查看其他成员的日程与任务" } };
+    }
+    const rawName = String(safeArgs.memberName || "").trim();
+    if (!rawName) {
+      return { summary: "缺少成员姓名", data: { error: "请提供要查询的成员姓名或账号" } };
+    }
+    const visible = (await listVisibleUsers(actor))
+      .filter((u) => u.isActive)
+      .map((u) => presentUserForActor(actor, u));
+    const q = rawName.toLowerCase();
+    let matches = visible.filter((u) =>
+      String(u.displayName || "").trim().toLowerCase() === q ||
+      String(u.username || "").trim().toLowerCase() === q
+    );
+    if (!matches.length) {
+      matches = visible.filter((u) =>
+        String(u.displayName || "").toLowerCase().includes(q) ||
+        String(u.username || "").toLowerCase().includes(q)
+      );
+    }
+    if (!matches.length) {
+      return {
+        summary: `未找到成员「${rawName}」`,
+        data: { error: `在你的可见团队范围内未找到名为「${rawName}」的成员` }
+      };
+    }
+    if (matches.length > 1) {
+      return {
+        summary: `命中 ${matches.length} 位同名/相近成员`,
+        data: {
+          ambiguous: true,
+          candidates: matches.slice(0, 8).map((u) => ({
+            name: u.displayName || u.username,
+            department: u.departmentName || "",
+            jobTitle: u.jobTitle || ""
+          }))
+        }
+      };
+    }
+
+    const target = matches[0];
+    const targetName = target.displayName || target.username;
+    const { state } = await getStateRecord(target.id, actor);
+    const startDay = resolveDayOrDefault(safeArgs.startDay, todayKey);
+    let endDay = resolveDayOrDefault(safeArgs.endDay, startDay);
+    if (diffIsoDays(startDay, endDay) < 0) endDay = startDay;
+    if (diffIsoDays(startDay, endDay) > 14) endDay = shiftIsoDay(startDay, 14);
+
+    const projectMap = new Map(visibleProjects.map((p) => [Number(p.id), p.name]));
+    const schedule = [];
+    for (const task of state.tasks || []) {
+      for (const day of Object.keys(task.dailyActions || {}).sort()) {
+        if (day < startDay || day > endDay) continue;
+        const items = getCellItems(task, day);
+        if (!items?.length) continue;
+        for (const item of items) {
+          schedule.push({
+            day,
+            taskName: task.name,
+            priority: task.priority,
+            category: task.category,
+            projectName: task.projectId ? (projectMap.get(Number(task.projectId)) || "") : "",
+            blocked: Boolean(task.blocked),
+            blockerReason: task.blockerReason || "",
+            deadlineDate: task.deadlineMode === "date" ? task.deadlineDate : "",
+            planTitle: item.title || item.content,
+            planContent: item.title ? item.content : "",
+            done: Boolean(item.done),
+            status: item.status
+          });
+        }
+      }
+    }
+
+    const inbox = (state.inbox || [])
+      .filter((item) => (!item.done && (!item.day || (item.day >= startDay && item.day <= endDay))) || (item.doneDay >= startDay && item.doneDay <= endDay))
+      .slice(0, 20)
+      .map((item) => ({ text: item.text, done: Boolean(item.done), day: item.day || "" }));
+
+    const includeActiveTasks = safeArgs.includeActiveTasks !== false;
+    const activeTasks = includeActiveTasks
+      ? (state.tasks || [])
+          .filter((t) => t.status !== "已完成")
+          .slice(0, 25)
+          .map((t) => ({
+            name: t.name,
+            status: t.status,
+            priority: t.priority,
+            category: t.category,
+            projectName: t.projectId ? (projectMap.get(Number(t.projectId)) || "") : "",
+            deadlineDate: t.deadlineMode === "date" ? t.deadlineDate : (t.deadlineMode === "text" ? t.deadlineText : ""),
+            blocked: Boolean(t.blocked),
+            blockerReason: t.blockerReason || ""
+          }))
+      : [];
+
+    const pastUnfinished = collectUnfinishedPastPlans(state.tasks || [], todayKey, 14).slice(0, 10).map((e) => ({
+      taskName: e.task.name,
+      fromDay: e.day,
+      title: e.item.title || e.item.content,
+      priority: e.task.priority
+    }));
+
+    const rangeLabel = startDay === endDay ? startDay : `${startDay}~${endDay}`;
+    return {
+      summary: `${targetName}（${rangeLabel}）：${schedule.length} 条排期、${activeTasks.length} 项进行中任务`,
+      data: {
+        member: {
+          name: targetName,
+          department: target.departmentName || "",
+          jobTitle: target.jobTitle || ""
+        },
+        startDay,
+        endDay,
+        schedule,
+        inbox,
+        activeTasks,
+        pastUnfinished
+      }
+    };
+  }
+
   if (name === "draft_work_report") {
     const scope = ["personal", "department", "project"].includes(safeArgs.scope) ? safeArgs.scope : "personal";
     const mode = ["daily", "weekly", "monthly"].includes(safeArgs.mode) ? safeArgs.mode : "daily";
@@ -1408,8 +1555,25 @@ export function createStreamRoundAccumulator() {
   };
 }
 
-async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, signal, onTextDelta }) {
+async function streamOneLlmRoundOnce({ baseUrl, apiKey, model, messages, tools, parentSignal, onTextDelta }) {
   const isDashScope = /dashscope\.aliyuncs\.com/i.test(String(baseUrl || ""));
+  const attemptController = new AbortController();
+  let timedOutReason = "";
+  let receivedFirstChunk = false;
+  let emittedAnyDelta = false;
+
+  const onParentAbort = () => attemptController.abort();
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  const firstByteTimer = setTimeout(() => {
+    if (!receivedFirstChunk) {
+      timedOutReason = "first_byte_timeout";
+      attemptController.abort();
+    }
+  }, AGENT_FIRST_BYTE_TIMEOUT_MS);
+  const totalTimer = setTimeout(() => {
+    timedOutReason = "round_timeout";
+    attemptController.abort();
+  }, AGENT_ROUND_TIMEOUT_MS);
 
   async function doFetch({ withStreamOptions, withDisableThinking }) {
     const body = {
@@ -1430,75 +1594,131 @@ async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, sign
       },
       body: JSON.stringify(body),
       redirect: "error",
-      signal
+      signal: attemptController.signal
     });
   }
 
-  let response = await doFetch({ withStreamOptions: true, withDisableThinking: isDashScope });
-  if (response.status === 400) {
-    // Some OpenAI-compatible gateways reject stream_options or enable_thinking; retry cleanly without optional fields
-    const errText = await response.text().catch(() => "");
-    if (/stream_options|enable_thinking|unknown|unsupported|invalid/i.test(errText)) {
-      response = await doFetch({ withStreamOptions: false, withDisableThinking: false });
-    } else {
-      throw Object.assign(new Error(`AI 接口请求参数异常（HTTP 400）`), { code: "AI_UPSTREAM_ERROR" });
-    }
-  }
-
-  if (!response.ok) {
-    const clientHint = response.status === 401 || response.status === 403
-      ? "模型 API Key 无效或权限不足，请在设置中心核对"
-      : response.status === 429
-        ? "上游模型调用频率受限，请稍后重试"
-        : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
-    throw Object.assign(new Error(clientHint), { code: "AI_UPSTREAM_ERROR" });
-  }
-
-  const contentType = String(response.headers.get("content-type") || "").toLowerCase();
-  if (!contentType.includes("text/event-stream") || !response.body) {
-    // Fallback if gateway returned a regular JSON response despite stream:true
-    const json = await response.json().catch(() => ({}));
-    const msg = json?.choices?.[0]?.message || {};
-    const text = typeof msg.content === "string" ? msg.content : "";
-    if (text) onTextDelta?.(text);
-    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-    return {
-      content: text,
-      toolCalls,
-      finishReason: json?.choices?.[0]?.finish_reason || "",
-      usage: {
-        promptTokens: Number(json?.usage?.prompt_tokens || 0),
-        completionTokens: Number(json?.usage?.completion_tokens || 0)
-      }
-    };
-  }
-
-  const acc = createStreamRoundAccumulator();
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder("utf-8");
-  let buffer = "";
-
   try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split(/\r?\n/);
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed.startsWith("data:")) continue;
-        acc.feedEventData(trimmed.slice(5), onTextDelta);
+    let response = await doFetch({ withStreamOptions: true, withDisableThinking: isDashScope });
+    if (response.status === 400) {
+      // Some OpenAI-compatible gateways reject stream_options or enable_thinking; retry cleanly without optional fields
+      const errText = await response.text().catch(() => "");
+      if (/stream_options|enable_thinking|unknown|unsupported|invalid/i.test(errText)) {
+        response = await doFetch({ withStreamOptions: false, withDisableThinking: false });
+      } else {
+        throw Object.assign(new Error(`AI 接口请求参数异常（HTTP 400）`), { code: "AI_UPSTREAM_ERROR" });
       }
     }
-    if (buffer.trim().startsWith("data:")) {
-      acc.feedEventData(buffer.trim().slice(5), onTextDelta);
-    }
-  } finally {
-    try { reader.releaseLock(); } catch { /* ignore */ }
-  }
 
-  return acc.result();
+    if (!response.ok) {
+      const clientHint = response.status === 401 || response.status === 403
+        ? "模型 API Key 无效或权限不足，请在设置中心核对"
+        : response.status === 429
+          ? "上游模型调用频率受限，请稍后重试"
+          : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
+      throw Object.assign(new Error(clientHint), { code: "AI_UPSTREAM_ERROR" });
+    }
+
+    const contentType = String(response.headers.get("content-type") || "").toLowerCase();
+    if (!contentType.includes("text/event-stream") || !response.body) {
+      // Fallback if gateway returned a regular JSON response despite stream:true
+      receivedFirstChunk = true;
+      clearTimeout(firstByteTimer);
+      const json = await response.json().catch(() => ({}));
+      const msg = json?.choices?.[0]?.message || {};
+      const text = typeof msg.content === "string" ? msg.content : "";
+      if (text) {
+        emittedAnyDelta = true;
+        onTextDelta?.(text);
+      }
+      const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+      return {
+        content: text,
+        toolCalls,
+        finishReason: json?.choices?.[0]?.finish_reason || "",
+        usage: {
+          promptTokens: Number(json?.usage?.prompt_tokens || 0),
+          completionTokens: Number(json?.usage?.completion_tokens || 0)
+        }
+      };
+    }
+
+    const acc = createStreamRoundAccumulator();
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+
+    const handleDelta = (chunk) => {
+      emittedAnyDelta = true;
+      onTextDelta?.(chunk);
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        if (!receivedFirstChunk) {
+          receivedFirstChunk = true;
+          clearTimeout(firstByteTimer);
+        }
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split(/\r?\n/);
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          acc.feedEventData(trimmed.slice(5), handleDelta);
+        }
+      }
+      if (buffer.trim().startsWith("data:")) {
+        acc.feedEventData(buffer.trim().slice(5), handleDelta);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+
+    return acc.result();
+  } catch (err) {
+    if (parentSignal?.aborted) throw err;
+    if (timedOutReason) {
+      throw Object.assign(
+        new Error("AI 模型响应超时，请稍后点击重试（如持续超时可在设置中心切换 qwen3.8-max 或 qwen4-max）"),
+        { code: "AI_UPSTREAM_TIMEOUT", retryable: !emittedAnyDelta, reason: timedOutReason }
+      );
+    }
+    if (err?.code === "AI_UPSTREAM_ERROR") throw err;
+    console.warn("[agent] upstream stream error:", err?.cause?.code || err?.name || "", err?.message || err);
+    throw Object.assign(
+      new Error("上游 AI 服务连接波动，请点击重试"),
+      { code: "AI_UPSTREAM_ERROR", retryable: !emittedAnyDelta }
+    );
+  } finally {
+    clearTimeout(firstByteTimer);
+    clearTimeout(totalTimer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
+  }
+}
+
+async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, signal, onTextDelta }) {
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      return await streamOneLlmRoundOnce({
+        baseUrl,
+        apiKey,
+        model,
+        messages,
+        tools,
+        parentSignal: signal,
+        onTextDelta
+      });
+    } catch (err) {
+      if (signal?.aborted || attempt >= 1 || !err?.retryable) {
+        throw err;
+      }
+      console.warn(`[agent] retrying stalled/transient LLM round (attempt=${attempt + 1}, model=${model}, reason=${err.reason || err.code})`);
+    }
+  }
+  throw Object.assign(new Error("AI 模型响应超时，请稍后重试"), { code: "AI_UPSTREAM_ERROR" });
 }
 
 // ---- Conversation Persistence ----
@@ -1691,28 +1911,17 @@ export async function runAgentChatStream({
     for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
       if (signal?.aborted) break;
 
-      const roundController = new AbortController();
-      const onParentAbort = () => roundController.abort();
-      signal?.addEventListener("abort", onParentAbort, { once: true });
-      const timeoutId = setTimeout(() => roundController.abort(), AGENT_ROUND_TIMEOUT_MS);
-
-      let roundRes;
-      try {
-        roundRes = await streamOneLlmRound({
-          baseUrl: safeBaseUrl,
-          apiKey: cfg.apiKey,
-          model: cfg.model,
-          messages: llmMessages,
-          tools: round === MAX_TOOL_ROUNDS - 1 ? [] : tools,
-          signal: roundController.signal,
-          onTextDelta: (chunk) => {
-            emit("delta", { text: chunk });
-          }
-        });
-      } finally {
-        clearTimeout(timeoutId);
-        signal?.removeEventListener("abort", onParentAbort);
-      }
+      const roundRes = await streamOneLlmRound({
+        baseUrl: safeBaseUrl,
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+        messages: llmMessages,
+        tools: round === MAX_TOOL_ROUNDS - 1 ? [] : tools,
+        signal,
+        onTextDelta: (chunk) => {
+          emit("delta", { text: chunk });
+        }
+      });
 
       totalPromptTokens += roundRes.usage?.promptTokens || 0;
       totalCompletionTokens += roundRes.usage?.completionTokens || 0;
