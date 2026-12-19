@@ -1,14 +1,6 @@
 import crypto from "node:crypto";
 
 import {
-  buildWorkReport,
-  collectUnfinishedPastPlans,
-  genId,
-  getCellItems,
-  normalizePlanItems,
-  normalizeTask
-} from "../src/data.js";
-import {
   loadAiRuntimeConfig,
   normalizeAiText,
   normalizeMentionTextToChinese,
@@ -24,6 +16,7 @@ import {
 } from "./auth-repository.js";
 import { getProjectBoard } from "./collab-repository.js";
 import {
+  beijingDateKeyFromValue,
   beijingTodayKey,
   diffIsoDays,
   getBeijingClock,
@@ -53,6 +46,7 @@ import {
   getTeamOverview,
   saveStateRecord
 } from "./state-repository.js";
+import { normalizePlanItemServer, normalizeTaskServer } from "./task-repository.js";
 
 const MAX_TOOL_ROUNDS = 5;
 const AGENT_ROUND_TIMEOUT_MS = 45000;
@@ -77,6 +71,164 @@ const TOOL_LABELS = {
 
 function genAgentId(prefix = "ag") {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
+}
+
+function genId() {
+  return Date.now().toString(36) + crypto.randomBytes(4).toString("hex").slice(0, 6);
+}
+
+function normalizePlanItems(rawItems) {
+  const arr = Array.isArray(rawItems) ? rawItems : (rawItems ? [rawItems] : []);
+  return arr.map(normalizePlanItemServer).filter(Boolean);
+}
+
+function getCellItems(task, day, { includeCanceled = false } = {}) {
+  if (!task || !day || !task.dailyActions) return null;
+  const raw = task.dailyActions[day];
+  if (!raw) return null;
+  const items = normalizePlanItems(raw);
+  const filtered = includeCanceled ? items : items.filter((item) => item.status !== "canceled");
+  return filtered.length ? filtered : null;
+}
+
+function normalizeTask(raw, categories = []) {
+  const fallbackCat = Array.isArray(categories) && categories.length ? categories[0] : "项目推进";
+  return normalizeTaskServer({ category: fallbackCat, ...raw });
+}
+
+function collectUnfinishedPastPlans(tasks, todayKey, lookbackDays = 14) {
+  if (!Array.isArray(tasks) || !isValidIsoDay(todayKey)) return [];
+  const startDay = shiftIsoDay(todayKey, -lookbackDays);
+  const entries = [];
+  for (const task of tasks) {
+    if (!task || task.status === "已完成") continue;
+    for (const day of Object.keys(task.dailyActions || {}).sort()) {
+      if (day < startDay || day >= todayKey) continue;
+      const items = getCellItems(task, day);
+      if (!items?.length) continue;
+      for (const item of items) {
+        if (item.status === "pending" || item.status === "waiting") {
+          entries.push({ task, day, item });
+        }
+      }
+    }
+  }
+  return entries;
+}
+
+function buildWorkReport(state, {
+  mode = "daily",
+  dayKey = "",
+  weekStart = "",
+  weekEnd = "",
+  monthStart = "",
+  monthEnd = "",
+  includeUpcoming = true,
+  includeRisks = true,
+  authorName = ""
+} = {}) {
+  const safeDay = isValidIsoDay(dayKey) ? dayKey : beijingTodayKey();
+  const defWeek = getWeekBoundsFromDay(safeDay);
+  const safeWeekStart = isValidIsoDay(weekStart) ? weekStart : defWeek.weekStart;
+  const safeWeekEnd = isValidIsoDay(weekEnd) ? weekEnd : defWeek.weekEnd;
+  const defMonth = getMonthBoundsFromDay(safeDay);
+  const safeMonthStart = isValidIsoDay(monthStart) ? monthStart : defMonth.monthStart;
+  const safeMonthEnd = isValidIsoDay(monthEnd) ? monthEnd : defMonth.monthEnd;
+
+  const isMonthly = mode === "monthly";
+  const isWeekly = mode === "weekly";
+  const rangeStart = isMonthly ? safeMonthStart : (isWeekly ? safeWeekStart : safeDay);
+  const rangeEnd = isMonthly ? safeMonthEnd : (isWeekly ? safeWeekEnd : safeDay);
+  const nextStart = isWeekly ? shiftIsoDay(safeWeekEnd, 1) : shiftIsoDay(safeDay, 1);
+  const nextEnd = isWeekly ? shiftIsoDay(safeWeekEnd, 7) : shiftIsoDay(safeDay, 1);
+
+  const tasks = Array.isArray(state?.tasks) ? state.tasks : [];
+  const archivedTasks = Array.isArray(state?.archivedTasks) ? state.archivedTasks : [];
+  const inbox = Array.isArray(state?.inbox) ? state.inbox : [];
+
+  const doneItems = [];
+  const inProgressItems = [];
+  const nextPlanItems = [];
+  const risks = [];
+
+  for (const task of tasks) {
+    if (!task) continue;
+    for (const day of Object.keys(task.dailyActions || {}).sort()) {
+      const items = getCellItems(task, day);
+      if (!items?.length) continue;
+      for (const item of items) {
+        const text = item.title && item.content ? `${item.title}（${item.content}）` : (item.title || item.content);
+        if (!text) continue;
+        if (day >= rangeStart && day <= rangeEnd) {
+          if (item.done || item.status === "done") {
+            doneItems.push({ task: task.name, day, text });
+          } else {
+            inProgressItems.push({ task: task.name, day, text });
+          }
+        } else if (includeUpcoming && day >= nextStart && day <= nextEnd && !item.done && item.status !== "done") {
+          nextPlanItems.push({ task: task.name, day, text });
+        }
+      }
+    }
+    if (includeRisks && task.status !== "已完成") {
+      if (task.blocked) {
+        risks.push(`${task.name}（阻塞中${task.blockerReason ? `：${task.blockerReason}` : ""}）`);
+      }
+      if (task.deadlineMode === "date" && isValidIsoDay(task.deadlineDate)) {
+        const delta = diffIsoDays(safeDay, task.deadlineDate);
+        if (delta < 0) risks.push(`${task.name}（已逾期 ${Math.abs(delta)} 天，截止 ${task.deadlineDate}）`);
+        else if (delta <= 3) risks.push(`${task.name}（${delta === 0 ? "今日截止" : `${delta} 天后截止`}，截止 ${task.deadlineDate}）`);
+      }
+    }
+  }
+
+  for (const task of archivedTasks) {
+    const archDay = task?.archivedAt ? beijingDateKeyFromValue(task.archivedAt) : "";
+    if (archDay && archDay >= rangeStart && archDay <= rangeEnd) {
+      doneItems.push({ task: task.name, day: archDay, text: "已完结归档" });
+    }
+  }
+
+  for (const item of inbox) {
+    const text = String(item?.text || "").trim();
+    if (!text) continue;
+    const itemDay = isValidIsoDay(item.day) ? item.day : "";
+    const doneDay = isValidIsoDay(item.doneDay) ? item.doneDay : itemDay;
+    if (item.done) {
+      if (doneDay && doneDay >= rangeStart && doneDay <= rangeEnd) {
+        doneItems.push({ task: "临时待办", day: doneDay, text });
+      }
+    } else if (itemDay && itemDay >= rangeStart && itemDay <= rangeEnd) {
+      inProgressItems.push({ task: "临时待办", day: itemDay, text });
+    } else if (includeUpcoming && itemDay && itemDay >= nextStart && itemDay <= nextEnd) {
+      nextPlanItems.push({ task: "临时待办", day: itemDay, text });
+    }
+  }
+
+  const label = isMonthly ? `月报（${rangeStart} ~ ${rangeEnd}）` : (isWeekly ? `周报（${rangeStart} ~ ${rangeEnd}）` : `日报（${safeDay}）`);
+  const lines = [`${authorName ? `${authorName} · ` : ""}${label}`];
+  lines.push(`\n【已完成（${doneItems.length}）】`);
+  lines.push(...(doneItems.length ? doneItems.map((i, idx) => `${idx + 1}. ${i.task}：${i.text}`) : ["暂无已完成记录"]));
+  lines.push(`\n【推进中 / 待完成（${inProgressItems.length}）】`);
+  lines.push(...(inProgressItems.length ? inProgressItems.map((i, idx) => `${idx + 1}. ${i.task}：${i.text}`) : ["暂无推进中事项"]));
+  if (includeUpcoming) {
+    lines.push(`\n【后续计划（${nextPlanItems.length}）】`);
+    lines.push(...(nextPlanItems.length ? nextPlanItems.map((i, idx) => `${idx + 1}. ${i.day} ${i.task}：${i.text}`) : ["暂无后续排期"]));
+  }
+  if (includeRisks) {
+    lines.push(`\n【风险与临期提醒（${risks.length}）】`);
+    lines.push(...(risks.length ? risks.map((r, idx) => `${idx + 1}. ${r}`) : ["暂无逾期或阻塞风险"]));
+  }
+
+  return {
+    text: lines.join("\n"),
+    stats: {
+      doneCount: doneItems.length,
+      inProgressCount: inProgressItems.length,
+      upcomingCount: nextPlanItems.length,
+      riskCount: risks.length
+    }
+  };
 }
 
 function safeParseJson(raw, fallback) {

@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
 import { describe, test } from "node:test";
 
 import {
@@ -494,5 +496,19 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(archived.nextState.tasks.length, 0);
     assert.equal(archived.nextState.archivedTasks.length, 1);
     assert.equal(archived.nextState.archivedTasks[0].status, "已完成");
+  });
+
+  test("server/ files are strictly self-contained and never import from ../src/ (production release package omits src/)", () => {
+    const serverDir = path.resolve("server");
+    const files = fs.readdirSync(serverDir).filter((f) => f.endsWith(".js"));
+    assert.equal(files.length > 0, true);
+    for (const file of files) {
+      const code = fs.readFileSync(path.join(serverDir, file), "utf8");
+      assert.equal(
+        /from\s+["']\.\.\/src\//.test(code),
+        false,
+        `server/${file} must not import from ../src/ because release packages only ship server/ and public/`
+      );
+    }
   });
 });
