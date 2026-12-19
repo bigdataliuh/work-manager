@@ -269,7 +269,7 @@ export function TodayView({
   });
 
   const unscheduledActiveTasks = useMemo(
-    () => activeTasks.filter((task) => getCellItems(task, todayKey).length === 0),
+    () => activeTasks.filter((task) => !getCellItems(task, todayKey)?.length),
     [activeTasks, todayKey]
   );
 
