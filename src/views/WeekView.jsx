@@ -266,7 +266,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
   );
 });
 
-const WORKDAYS_PREF_KEY = "wm_week_workdays_only_v1";
+const WORKDAYS_PREF_KEY = "wm_week_workdays_only_v2";
 
 function loadWorkdaysPref() {
   try {
@@ -276,7 +276,7 @@ function loadWorkdaysPref() {
   } catch {
     // ignore
   }
-  return typeof window !== "undefined" && window.innerWidth <= 1366;
+  return true;
 }
 
 export function WeekView({

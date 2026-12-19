@@ -169,10 +169,6 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
           )}
         </div>
         <form className="card-body" onSubmit={handleSave}>
-          <div style={{ padding: "10px 12px", borderRadius: 8, background: "var(--surface-subtle)", border: "1px solid var(--border)", fontSize: 12.5, color: "var(--ink-secondary)", marginBottom: 14, lineHeight: 1.6 }}>
-            由超级管理员统一配置一份大模型 <strong>API Key</strong>（推荐阿里云百炼 <strong>qwen3.7-plus</strong> 均衡主力、<strong>qwen4-max</strong> 深度推理或 <strong>qwen3.8-flash</strong> 极速响应，亦支持 DeepSeek、Kimi、智谱 GLM 及自定义 HTTPS 接口），全员不设个人使用限额，开箱即用工作台智能体、智能捕获、任务拆解与汇报润色。API Key 使用 AES-256-GCM 加密存储，绝不下发前端。
-          </div>
-
           <div className="toggle-row" style={{ marginBottom: 12 }} onClick={() => setForm((f) => ({ ...f, enabled: !f.enabled }))}>
             <span style={{ fontWeight: 600 }}>开启全员 AI 助手服务</span>
             <Switch checked={form.enabled} onChange={(val) => setForm((f) => ({ ...f, enabled: val }))} ariaLabel="开启全员 AI 助手服务" />

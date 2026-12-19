@@ -87,6 +87,7 @@ export function TodayView({
   onCreateTask,
   onLoadSample,
   onOpenNotifications,
+  onOpenAiAssistant,
   onJumpToNotification,
   onCompleteNotification,
   onGoToReport,
@@ -1214,14 +1215,14 @@ export function TodayView({
                       readOnly
                         ? "该成员今天暂未安排每日计划。"
                         : (canRunTodayPlanner
-                            ? `在上方直接写下临时待办（回车即加），或从现有的 ${activeTasks.length} 项任务中直接挑出今日重点。`
+                            ? `在上方直接写下临时待办（回车即加），或打开「AI 助手」帮你安排今日事项与重点。`
                             : "在上方直接记一条今天的临时待办，或点「新建任务」开始推进跨天工作。")
                     }
                     actions={!readOnly ? (
                       canRunTodayPlanner ? (
                         <>
-                          <button type="button" className="btn btn-ai-subtle" onClick={runInlineTodayPlanner}>
-                            <Icon.Sparkles size={14} /> 挑出今日重点
+                          <button type="button" className="btn btn-primary" onClick={() => onOpenAiAssistant?.()}>
+                            <Icon.Sparkles size={14} /> AI 助手
                           </button>
                           <button type="button" className="btn btn-secondary" onClick={onCreateTask}>
                             <Icon.Plus size={15} /> 新建任务

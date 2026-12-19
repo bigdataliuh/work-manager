@@ -480,7 +480,7 @@ export function TaskDrawer({
             value={draft.name}
             disabled={readOnly}
             onChange={(e) => update("name", e.target.value)}
-            placeholder="写下要推进的事，例如：完成大报恩寺方案初稿"
+            placeholder="写下要推进的事，例如：整理本周工作资料并按时提交"
             autoFocus={!readOnly}
           />
         </div>

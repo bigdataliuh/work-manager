@@ -20,6 +20,8 @@ function archivedMonthKey(task) {
   return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}`;
 }
 
+const ARCHIVE_PAGE_SIZE = 10;
+
 export function ArchiveView({
   archivedTasks = [],
   categories = [],
@@ -38,7 +40,7 @@ export function ArchiveView({
   const [projectFilter, setProjectFilter] = useState("全部");
   const [monthFilter, setMonthFilter] = useState("全部");
   const [sort, setSort] = useState("latest");
-  const [visibleCount, setVisibleCount] = useState(30);
+  const [page, setPage] = useState(1);
   const [detailTask, setDetailTask] = useState(null);
   const [detailComments, setDetailComments] = useState([]);
 
@@ -50,7 +52,7 @@ export function ArchiveView({
   }, [initialSearch, onClearInitialSearch]);
 
   useEffect(() => {
-    setVisibleCount(30);
+    setPage(1);
   }, [query, category, projectFilter, monthFilter, sort]);
 
   useEffect(() => {
@@ -104,7 +106,19 @@ export function ArchiveView({
       });
   }, [archivedTasks, query, category, projectFilter, monthFilter, sort]);
 
-  const visibleList = filtered.slice(0, visibleCount);
+  const totalPages = Math.max(1, Math.ceil(filtered.length / ARCHIVE_PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages);
+  const visibleList = filtered.slice((currentPage - 1) * ARCHIVE_PAGE_SIZE, currentPage * ARCHIVE_PAGE_SIZE);
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
+  const pageNumbers = useMemo(() => {
+    if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
+    const nums = new Set([1, totalPages, currentPage, currentPage - 1, currentPage + 1]);
+    return [...nums].filter((n) => n >= 1 && n <= totalPages).sort((a, b) => a - b);
+  }, [totalPages, currentPage]);
 
   const detailDays = useMemo(() => {
     if (!detailTask) return [];
@@ -225,11 +239,56 @@ export function ArchiveView({
                     </div>
                   );
                 })}
-                {filtered.length > visibleCount ? (
-                  <div style={{ padding: 14, textAlign: "center", borderTop: "1px solid var(--border-subtle)" }}>
-                    <button type="button" className="btn btn-secondary btn-sm" onClick={() => setVisibleCount((n) => n + 30)}>
-                      加载更多（剩余 {filtered.length - visibleCount} 条）
-                    </button>
+                {totalPages > 1 ? (
+                  <div
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      flexWrap: "wrap",
+                      gap: 10,
+                      padding: "12px 16px",
+                      borderTop: "1px solid var(--border-subtle)"
+                    }}
+                  >
+                    <span style={{ fontSize: 12, color: "var(--ink-muted)" }} className="tabular">
+                      第 {currentPage} / {totalPages} 页 · 每页 {ARCHIVE_PAGE_SIZE} 条（共 {filtered.length} 条）
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={currentPage <= 1}
+                        onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      >
+                        上一页
+                      </button>
+                      {pageNumbers.map((num, idx) => {
+                        const prev = pageNumbers[idx - 1];
+                        const needEllipsis = prev && num - prev > 1;
+                        return (
+                          <React.Fragment key={num}>
+                            {needEllipsis ? <span style={{ fontSize: 12, color: "var(--ink-faint)", padding: "0 2px" }}>…</span> : null}
+                            <button
+                              type="button"
+                              className={`btn btn-sm tabular ${num === currentPage ? "btn-primary" : "btn-secondary"}`}
+                              style={{ minWidth: 30, justifyContent: "center" }}
+                              onClick={() => setPage(num)}
+                            >
+                              {num}
+                            </button>
+                          </React.Fragment>
+                        );
+                      })}
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        disabled={currentPage >= totalPages}
+                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                      >
+                        下一页
+                      </button>
+                    </div>
                   </div>
                 ) : null}
               </>

@@ -1347,7 +1347,7 @@ export function AiAgentPanel({
             </div>
             <h3 className="agent-greeting">{getTimeGreeting()}，{displayName}</h3>
             <div className="agent-subline">
-              {aiStatus?.model ? `工作台智能体 · ${aiStatus.model}` : "直接对接你的任务、排期与汇报数据"}
+              {aiStatus?.configured ? "工作台智能体" : "直接对接你的任务、排期与汇报数据"}
             </div>
 
             {isImpersonating ? (

@@ -2744,6 +2744,7 @@ function App() {
                 onCreateTask={() => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null })}
                 onLoadSample={handleLoadSample}
                 onOpenNotifications={handleOpenNotifications}
+                onOpenAiAssistant={() => setAgentOpen(true)}
                 onJumpToNotification={handleJumpToNotification}
                 onCompleteNotification={handleCompleteNotification}
                 onGoToReport={() => { setReportTarget({ scope: "personal", mode: "daily", departmentId: null, projectId: null }); setView("report"); }}
