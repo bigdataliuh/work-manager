@@ -964,7 +964,7 @@ export function ProjectsView({
         onClose={() => setNewTaskOpen(false)}
         title={`在「${activeProject?.name || ""}」新建任务`}
         subtitle="可指派给项目组内任意成员并自动同步到协同看板，供全组共编"
-        width={490}
+        width={560}
         footer={(
           <>
             <span />

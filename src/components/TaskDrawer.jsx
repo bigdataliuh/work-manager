@@ -6,7 +6,7 @@ import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { MentionPicker } from "./MentionPicker.jsx";
-import { Avatar, Drawer } from "./UI.jsx";
+import { Avatar, Modal } from "./UI.jsx";
 
 function taskHasMentions(task) {
   return hasMentionSyntax([task?.name, task?.responsible, task?.participants, task?.description].filter(Boolean).join(" "));
@@ -328,7 +328,7 @@ export function TaskDrawer({
     : [];
 
   return (
-    <Drawer
+    <Modal
       open={open}
       onClose={handleCloseAttempt}
       title={mode === "edit" ? (readOnly ? "任务详情（只读预览）" : "任务详情") : "新建任务"}
@@ -337,7 +337,7 @@ export function TaskDrawer({
           ? "当前处于只读代管预览模式，如需编辑请在顶部横幅开启代管编辑"
           : (mode === "edit" ? "编辑任务信息、推进排期或协作评论" : "写个标题即可快速创建，需要时再展开补充更多细节")
       }
-      width={500}
+      width={isCreate ? 560 : 640}
       footer={(
         <>
           <div style={{ display: "flex", gap: 6 }}>
@@ -861,6 +861,6 @@ export function TaskDrawer({
           </form>
         </div>
       ) : null}
-    </Drawer>
+    </Modal>
   );
 }

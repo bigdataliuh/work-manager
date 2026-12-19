@@ -5,7 +5,7 @@ import { CustomDatePicker } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { MentionPicker } from "./MentionPicker.jsx";
-import { Drawer } from "./UI.jsx";
+import { Modal } from "./UI.jsx";
 
 function makeEditorItem(item = null) {
   return { ...(item || createEmptyPlanItem()), _editorKey: genId() };
@@ -166,11 +166,12 @@ export function PlanDrawer({
   }
 
   return (
-    <Drawer
+    <Modal
       open={open && Boolean(task)}
       onClose={handleCloseAttempt}
       title="编辑当日计划"
       subtitle={task ? `${task.name} · ${day}` : ""}
+      width={600}
       footer={(
         <>
           <button
@@ -319,6 +320,6 @@ export function PlanDrawer({
       >
         <Icon.Plus size={15} /> 添加一条当日计划
       </button>
-    </Drawer>
+    </Modal>
   );
 }

@@ -3,7 +3,7 @@ import { catColor, formatDateInput, formatDeadline, getCellItems } from "../data
 import { listTaskComments } from "../sync.js";
 import { CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
-import { Avatar, Drawer, EmptyState, PriorityBadge } from "../components/UI.jsx";
+import { Avatar, EmptyState, Modal, PriorityBadge } from "../components/UI.jsx";
 
 function safeExternalUrl(raw) {
   const s = String(raw || "").trim();
@@ -236,12 +236,12 @@ export function ArchiveView({
         </div>
       </div>
 
-      <Drawer
+      <Modal
         open={Boolean(detailTask)}
         onClose={() => setDetailTask(null)}
         title={detailTask ? detailTask.name : ""}
         subtitle={detailTask ? `${detailTask.category} · 归档任务完整快照` : ""}
-        width={500}
+        width={600}
       >
         {detailTask ? (
           <>
@@ -367,7 +367,7 @@ export function ArchiveView({
             ) : null}
           </>
         ) : null}
-      </Drawer>
+      </Modal>
     </>
   );
 }

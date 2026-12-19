@@ -6,7 +6,7 @@ import { CustomDatePicker, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { MentionInput } from "./MentionInput.jsx";
 import { MentionPicker } from "./MentionPicker.jsx";
-import { Avatar, DeadlineChip, Drawer, PriorityBadge, StatusBadge } from "./UI.jsx";
+import { Avatar, DeadlineChip, Modal, PriorityBadge, StatusBadge } from "./UI.jsx";
 
 function safeExternalUrl(raw) {
   const s = String(raw || "").trim();
@@ -283,7 +283,7 @@ export function CollabDetailDrawer({
   const links = Array.isArray(task?.links) ? task.links : [];
 
   return (
-    <Drawer
+    <Modal
       open={open}
       onClose={onClose}
       title={task ? task.name : "协同任务详情"}
@@ -292,7 +292,7 @@ export function CollabDetailDrawer({
           ? `归属 ${owner.displayName || owner.username}${owner.departmentName ? `（${owner.departmentName}）` : ""}${task?.version ? ` · v${task.version}` : ""}${task?.updatedByName ? ` · 最近编辑：${task.updatedByName}` : ""}`
           : "跨工作台协同视图"
       }
-      width={520}
+      width={640}
       footer={task ? (
         <>
           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
@@ -805,6 +805,6 @@ export function CollabDetailDrawer({
           </div>
         </>
       ) : null}
-    </Drawer>
+    </Modal>
   );
 }
