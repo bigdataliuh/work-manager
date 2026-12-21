@@ -200,19 +200,31 @@ export function ReportView({
   const [pushBusy, setPushBusy] = useState(false);
   const [lastPushInfo, setLastPushInfo] = useState(null);
 
-  const resetTransientState = useCallback(() => {
+  const cancelActiveAi = useCallback(() => {
+    aiSeqRef.current += 1;
     if (aiAbortRef.current) {
-      aiSeqRef.current += 1;
       aiAbortRef.current.abort();
       aiAbortRef.current = null;
-      setAiBusy(false);
     }
+    setAiBusy(false);
+  }, []);
+
+  const resetTransientState = useCallback(() => {
+    cancelActiveAi();
     setAiTextResult(null);
     setAiTableResult(null);
     setShowAiVersion(true);
     setInsightsExpanded(false);
     setEditedCells({});
     setEditedText(null);
+  }, [cancelActiveAi]);
+
+  useEffect(() => () => {
+    aiSeqRef.current += 1;
+    if (aiAbortRef.current) {
+      aiAbortRef.current.abort();
+      aiAbortRef.current = null;
+    }
   }, []);
 
   useEffect(() => {
@@ -317,14 +329,9 @@ export function ReportView({
     loadRemoteReport();
     return () => {
       reportSeqRef.current += 1;
-      aiSeqRef.current += 1;
       if (reportAbortRef.current) {
         reportAbortRef.current.abort();
         reportAbortRef.current = null;
-      }
-      if (aiAbortRef.current) {
-        aiAbortRef.current.abort();
-        aiAbortRef.current = null;
       }
     };
   }, [loadRemoteReport]);
@@ -471,6 +478,7 @@ export function ReportView({
   }
 
   function toggleItemSelection(itemId) {
+    cancelActiveAi();
     setExcludedIds((prev) => {
       const next = new Set(prev);
       if (next.has(itemId)) next.delete(itemId);
@@ -483,6 +491,7 @@ export function ReportView({
   }
 
   function toggleProjectSelection(projectItems, shouldSelect) {
+    cancelActiveAi();
     setExcludedIds((prev) => {
       const next = new Set(prev);
       for (const item of projectItems) {
@@ -497,6 +506,7 @@ export function ReportView({
   }
 
   function handleSelectAll() {
+    cancelActiveAi();
     setExcludedIds(new Set());
     setEditedText(null);
     setAiTextResult(null);
@@ -504,6 +514,7 @@ export function ReportView({
   }
 
   function handleSelectCoreOnly() {
+    cancelActiveAi();
     const next = new Set();
     for (const item of source.items) {
       if (item.kind === "inbox") next.add(item.id);
@@ -1160,6 +1171,7 @@ export function ReportView({
                         type="button"
                         className={`segmented-item ${groupByProject ? "active" : ""}`}
                         onClick={() => {
+                          cancelActiveAi();
                           setGroupByProject(true);
                           setEditedCells({});
                           setEditedText(null);
@@ -1173,6 +1185,7 @@ export function ReportView({
                         type="button"
                         className={`segmented-item ${!groupByProject ? "active" : ""}`}
                         onClick={() => {
+                          cancelActiveAi();
                           setGroupByProject(false);
                           setEditedCells({});
                           setEditedText(null);
@@ -1219,6 +1232,7 @@ export function ReportView({
                           type="button"
                           className={`segmented-item ${tone === opt.key ? "active" : ""}`}
                           onClick={() => {
+                            cancelActiveAi();
                             setTone(opt.key);
                             setEditedText(null);
                             setAiTextResult(null);
@@ -1268,7 +1282,7 @@ export function ReportView({
                         disabled={aiBusy || remoteLoading}
                         onClick={() => handleAiPolish(currentAiRefine === "compact" ? "" : "compact")}
                       >
-                        更精简
+                        {aiBusy ? "AI 提炼中…" : "更精简"}
                       </button>
                       <button
                         type="button"
@@ -1278,19 +1292,45 @@ export function ReportView({
                       >
                         突出成果
                       </button>
+                      {aiBusy ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost report-subbar-btn"
+                          onClick={() => {
+                            cancelActiveAi();
+                            onToast?.("已取消 AI 提炼");
+                          }}
+                        >
+                          取消
+                        </button>
+                      ) : null}
                     </>
                   ) : (
-                    <button
-                      type="button"
-                      className="btn btn-ai report-subbar-btn"
-                      disabled={aiBusy || remoteLoading || !rows.length}
-                      onClick={() => handleAiPolish("")}
-                    >
-                      <Icon.Sparkles size={13} />
-                      {aiBusy
-                        ? "AI 提炼中…"
-                        : (viewMode === "excel" ? "AI 提炼填入表格" : "AI 一键润色")}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-ai report-subbar-btn"
+                        disabled={aiBusy || remoteLoading || !rows.length}
+                        onClick={() => handleAiPolish("")}
+                      >
+                        <Icon.Sparkles size={13} />
+                        {aiBusy
+                          ? "AI 提炼中…"
+                          : (viewMode === "excel" ? "AI 提炼填入表格" : "AI 一键润色")}
+                      </button>
+                      {aiBusy ? (
+                        <button
+                          type="button"
+                          className="btn btn-ghost report-subbar-btn"
+                          onClick={() => {
+                            cancelActiveAi();
+                            onToast?.("已取消 AI 提炼");
+                          }}
+                        >
+                          取消
+                        </button>
+                      ) : null}
+                    </>
                   )}
                 </div>
               </div>

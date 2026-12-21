@@ -781,6 +781,7 @@ export function AiAgentPanel({
   const handleNewConversation = useCallback(() => {
     abortActiveStream();
     convSwitchSeqRef.current += 1;
+    setLoadingConv(false);
     setConversationId("");
     setConversationTitle("新会话");
     setMessages([]);
