@@ -231,7 +231,7 @@ function KbVisibilityBadge({ doc, compact = false }) {
   if (doc.scopeType === "department") {
     return (
       <span className="kb-scope-pill department">
-        <Icon.Building size={11} /> {doc.majorDepartmentName ? `${doc.majorDepartmentName}` : "本大部门"}
+        <Icon.Building size={11} /> {doc.majorDepartmentName ? `${doc.majorDepartmentName}` : "本部门"}
       </span>
     );
   }
@@ -440,11 +440,11 @@ function KbDocModal({
       return;
     }
     if (scopeType === "department" && !majorDeptId && !actorMajorDeptId) {
-      onToast?.("当前账号未归属大部门，请选择其他可见范围", "warning");
+      onToast?.("当前账号未归属部门，请选择其他可见范围", "warning");
       return;
     }
     if (scopeType === "custom" && selectedDeptIds.length === 0 && selectedUserIds.length === 0) {
-      onToast?.("自定义共享请至少选择一个大部门或一位同事", "warning");
+      onToast?.("自定义共享请至少选择一个部门或一位同事", "warning");
       return;
     }
 
@@ -497,15 +497,15 @@ function KbDocModal({
     {
       key: "company",
       title: "全员公开",
-      desc: "归入公司知识库（按大部门分文件夹），全员可查阅、AI 可问答",
+      desc: "归入公司知识库（按部门分文件夹），全员可查阅、AI 可问答",
       icon: <Icon.Globe size={16} />
     },
     {
       key: "department",
-      title: "大部门公开",
+      title: "部门公开",
       desc: ownMajorDept
-        ? `归入「${ownMajorDept.name}知识库」，本大部门及下属团队可见`
-        : (isSuperAdmin ? "选择归属的大部门知识库，仅该大部门全员可见" : "当前账号暂未分配大部门"),
+        ? `归入「${ownMajorDept.name}知识库」，本部门及下属团队可见`
+        : (isSuperAdmin ? "选择归属的部门知识库，仅该部门全员可见" : "当前账号暂未分配部门"),
       icon: <Icon.Building size={16} />,
       disabled: !canSelectDeptScope
     },
@@ -518,7 +518,7 @@ function KbDocModal({
     {
       key: "custom",
       title: "自定义共享",
-      desc: "精确指定可查看的大部门或同事，灵活跨部门定向共享",
+      desc: "精确指定可查看的部门或同事，灵活跨部门定向共享",
       icon: <Icon.Share2 size={16} />
     }
   ];
@@ -692,7 +692,7 @@ function KbDocModal({
         {scopeType === "company" ? (
           <div className="field-row" style={{ marginBottom: 0 }}>
             <div className="field" style={{ marginBottom: 0 }}>
-              <label className="field-label" htmlFor="kb-company-dept-select">归属大部门文件夹</label>
+              <label className="field-label" htmlFor="kb-company-dept-select">归属部门文件夹</label>
               <CustomSelect
                 id="kb-company-dept-select"
                 value={majorDeptId}
@@ -701,10 +701,10 @@ function KbDocModal({
                   setFolderId("");
                 }}
                 options={[
-                  { value: "", label: "通用 / 不分大部门" },
+                  { value: "", label: "通用 / 不分部门" },
                   ...majorDepartments.map((d) => ({ value: String(d.id), label: d.name }))
                 ]}
-                ariaLabel="选择公司知识库大部门文件夹"
+                ariaLabel="选择公司知识库部门文件夹"
               />
             </div>
             {availableFolders.length > 0 ? (
@@ -727,7 +727,7 @@ function KbDocModal({
           <div className="field-row" style={{ marginBottom: 0 }}>
             {isSuperAdmin && majorDepartments.length > 0 ? (
               <div className="field" style={{ marginBottom: 0 }}>
-                <label className="field-label" htmlFor="kb-major-dept-select">归属大部门知识库</label>
+                <label className="field-label" htmlFor="kb-major-dept-select">归属部门知识库</label>
                 <CustomSelect
                   id="kb-major-dept-select"
                   value={majorDeptId}
@@ -740,7 +740,7 @@ function KbDocModal({
                     label: d.name,
                     sub: d.subDeptNames?.length ? `含 ${d.subDeptNames.join("、")}` : undefined
                   }))}
-                  ariaLabel="选择归属大部门"
+                  ariaLabel="选择归属部门"
                 />
               </div>
             ) : null}
@@ -777,7 +777,7 @@ function KbDocModal({
           <div className="kb-acl-box">
             <div className="kb-acl-section">
               <div className="kb-acl-title">
-                <Icon.Building size={13} /> 指定可见大部门（已选 {selectedDeptIds.length} 个）
+                <Icon.Building size={13} /> 指定可见部门（已选 {selectedDeptIds.length} 个）
               </div>
               <div className="kb-acl-dept-chips">
                 {majorDepartments.map((dept) => {
@@ -1461,7 +1461,7 @@ export function KnowledgeView({
   }
 
   const tierTabs = [
-    { key: "company", label: "公司知识库", sub: "按大部门分类 · 全员公开", count: counts.company || 0, icon: <Icon.Globe size={15} /> },
+    { key: "company", label: "公司知识库", sub: "按部门分类 · 全员公开", count: counts.company || 0, icon: <Icon.Globe size={15} /> },
     { key: "department", label: "部门知识库", sub: "各部门自建目录 · 部门共享", count: counts.department || 0, icon: <Icon.Building size={15} /> },
     { key: "personal", label: "个人知识库", sub: "个人私密与自定义分享", count: counts.personal || 0, icon: <Icon.Lock size={15} /> },
     { key: "shared", label: "共享给我", sub: "同事或部门定向共享", count: counts.shared || 0, icon: <Icon.Share2 size={15} /> }
@@ -1478,7 +1478,7 @@ export function KnowledgeView({
       if (activeFolder) parts.push(activeFolder.name);
     } else if (scope === "department") {
       if (activeMajorDept) parts.push(activeMajorDept.name);
-      else if (isSuperAdmin) parts.push("全部大部门");
+      else if (isSuperAdmin) parts.push("全部部门");
       if (selectedFolderId === "unfiled") parts.push("未归类文档");
       else if (activeFolder) parts.push(activeFolder.name);
     } else if (scope === "personal") {
@@ -1548,7 +1548,7 @@ export function KnowledgeView({
               <div className="kb-dir-head-title">
                 <Icon.Folder size={14} style={{ color: "var(--accent)" }} />
                 <span>
-                  {scope === "company" ? "大部门目录" : scope === "department" ? "部门自定义目录" : scope === "personal" ? "个人目录" : "共享来源"}
+                  {scope === "company" ? "部门目录" : scope === "department" ? "部门自定义目录" : scope === "personal" ? "个人目录" : "共享来源"}
                 </span>
               </div>
               {canCreateFolderInCurrentTree ? (
@@ -1586,13 +1586,13 @@ export function KnowledgeView({
                     setPage(1);
                   }}
                   options={[
-                    { value: "", label: `全部大部门 (${counts.department || 0})` },
+                    { value: "", label: `全部部门 (${counts.department || 0})` },
                     ...majorDepartments.map((d) => ({
                       value: String(d.id),
                       label: `${d.name} (${counts.byMajorDept?.[d.id] || 0})`
                     }))
                   ]}
-                  ariaLabel="切换大部门知识库"
+                  ariaLabel="切换部门知识库"
                 />
               </div>
             ) : null}
@@ -1957,7 +1957,7 @@ export function KnowledgeView({
                     <div className="kb-dir-empty-hint">
                       {canCreateFolderInCurrentTree
                         ? "点右上角「新建」即可创建专题目录（如：客户方案、SOP、复盘）"
-                        : "请先在上方选择具体大部门以管理目录"}
+                        : "请先在上方选择具体部门以管理目录"}
                     </div>
                   )}
                 </>

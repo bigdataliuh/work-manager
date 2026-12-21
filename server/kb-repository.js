@@ -598,7 +598,7 @@ export async function createKbFolder(actor, { scopeType = "department", majorDep
   } else {
     const requested = majorDepartmentId ? resolveMajorDepartmentId(majorDepartmentId, departments) : actorMajorDeptId;
     if (!requested || !validMajorIds.has(requested)) {
-      throw Object.assign(new Error("请选择有效的一级大部门"), { code: "INVALID_FOLDER" });
+      throw Object.assign(new Error("请选择有效的部门"), { code: "INVALID_FOLDER" });
     }
     resolvedDeptId = requested;
   }
@@ -611,7 +611,7 @@ export async function createKbFolder(actor, { scopeType = "department", majorDep
   let resolvedParentId = null;
   if (parentId !== null && parentId !== undefined && parentId !== "") {
     if (cleanScope === "company") {
-      throw Object.assign(new Error("公司知识库大部门下最多支持一层子目录"), { code: "INVALID_FOLDER" });
+      throw Object.assign(new Error("公司知识库部门下最多支持一层子目录"), { code: "INVALID_FOLDER" });
     }
     const pid = Number(parentId);
     if (!Number.isInteger(pid) || pid <= 0) {
@@ -1138,7 +1138,7 @@ function normalizeScopeInput({ actor, departments, scopeType, majorDepartmentId,
     } else if (actorMajorDeptId && validMajorIds.has(actorMajorDeptId)) {
       resolvedMajorDeptId = actorMajorDeptId;
     } else {
-      throw Object.assign(new Error("你尚未归属具体大部门，请选择全员公开、个人私密或自定义共享"), { code: "NO_DEPARTMENT" });
+      throw Object.assign(new Error("你尚未归属具体部门，请选择全员公开、个人私密或自定义共享"), { code: "NO_DEPARTMENT" });
     }
   } else if (cleanScope === "custom") {
     const rawDepts = Array.isArray(sharedDepartmentIds) ? sharedDepartmentIds : [];
@@ -1154,7 +1154,7 @@ function normalizeScopeInput({ actor, departments, scopeType, majorDepartmentId,
       if (Number.isInteger(uid) && uid > 0 && uid !== Number(actor.id)) userSet.add(uid);
     }
     if (!deptSet.size && !userSet.size) {
-      throw Object.assign(new Error("自定义共享请至少选择一个大部门或一位同事"), { code: "EMPTY_CUSTOM_ACL" });
+      throw Object.assign(new Error("自定义共享请至少选择一个部门或一位同事"), { code: "EMPTY_CUSTOM_ACL" });
     }
     aclDepts.push(...deptSet);
     aclUsers.push(...userSet);
@@ -1182,7 +1182,7 @@ function buildMetaCardBuffer(doc) {
     `文件格式：${doc.fileExt || "未知"}`,
     `版本号：v${doc.versionNo || 1}`,
     `知识归属：${doc.scopeLabel || doc.scopeType}`,
-    doc.majorDepartmentName ? `所属大部门：${doc.majorDepartmentName}` : "",
+    doc.majorDepartmentName ? `所属部门：${doc.majorDepartmentName}` : "",
     doc.folderName ? `所属目录：${doc.folderName}` : "",
     doc.ownerName ? `上传人：${doc.ownerName}` : "",
     doc.tags ? `关键词标签：${doc.tags}` : "",
