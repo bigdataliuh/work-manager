@@ -35,10 +35,10 @@ wait_for_api() {
 }
 
 restart_api() {
-  if pm2 describe "$PM2_APP" >/dev/null 2>&1; then
+  if [ -f "$APP_DIR/deploy/pm2/ecosystem.config.cjs" ]; then
+    pm2 startOrRestart "$APP_DIR/deploy/pm2/ecosystem.config.cjs" --only "$PM2_APP" --update-env >/dev/null
+  elif pm2 describe "$PM2_APP" >/dev/null 2>&1; then
     pm2 restart "$PM2_APP" --update-env >/dev/null
-  elif [ -f "$APP_DIR/deploy/pm2/ecosystem.config.cjs" ]; then
-    pm2 start "$APP_DIR/deploy/pm2/ecosystem.config.cjs" --only "$PM2_APP" --update-env >/dev/null
   else
     fail "PM2 app $PM2_APP not found and ecosystem.config.cjs missing"
   fi
