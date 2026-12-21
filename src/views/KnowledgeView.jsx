@@ -745,7 +745,7 @@ function KbDocModal({
                   value={folderId}
                   onChange={setFolderId}
                   options={folderOptions}
-                  ariaLabel="选择部门目录"
+                  ariaLabel="选择目录"
                 />
               </div>
             ) : null}
@@ -755,13 +755,13 @@ function KbDocModal({
         {/* Personal Scope: Personal Custom Folder */}
         {scopeType === "personal" && availableFolders.length > 0 ? (
           <div className="field" style={{ marginBottom: 0 }}>
-            <label className="field-label" htmlFor="kb-personal-folder-select">个人目录（选填）</label>
+            <label className="field-label" htmlFor="kb-personal-folder-select">存放目录（选填）</label>
             <CustomSelect
               id="kb-personal-folder-select"
               value={folderId}
               onChange={setFolderId}
               options={folderOptions}
-              ariaLabel="选择个人目录"
+              ariaLabel="选择目录"
             />
           </div>
         ) : null}
@@ -1541,7 +1541,7 @@ export function KnowledgeView({
               <div className="kb-dir-head-title">
                 <Icon.Folder size={14} style={{ color: "var(--accent)" }} />
                 <span>
-                  {scope === "company" ? "部门目录" : scope === "department" ? "部门自定义目录" : scope === "personal" ? "个人目录" : "共享来源"}
+                  {scope === "shared" ? "共享来源" : "目录"}
                 </span>
               </div>
               {canCreateFolderInCurrentTree ? (
@@ -1556,7 +1556,7 @@ export function KnowledgeView({
                       scopeType: scope,
                       majorDepartmentId: scope === "department" ? (isSuperAdmin ? deptTierDeptId : actorMajorDeptId) : null,
                       parentId: null,
-                      title: scope === "personal" ? "新建个人目录" : `新建部门目录`,
+                      title: "新建目录",
                       subtitle: scope === "department" && activeMajorDept ? `归属：${activeMajorDept.name}知识库` : ""
                     }
                   })}
