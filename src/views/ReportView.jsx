@@ -186,6 +186,8 @@ export function ReportView({
 
   // AI Polish state (separate clean state for Excel table & Text, with instant Raw vs AI compare)
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiPendingRefine, setAiPendingRefine] = useState(null); // null | "" | "compact" | "result"
+  const [aiElapsedSec, setAiElapsedSec] = useState(0);
   const [aiTextResult, setAiTextResult] = useState(null); // { text, model, highlights, risks, nextSuggestions, refine }
   const [aiTableResult, setAiTableResult] = useState(null); // { rowsById, model, summary, layout, refine }
   const [showAiVersion, setShowAiVersion] = useState(true);
@@ -207,7 +209,20 @@ export function ReportView({
       aiAbortRef.current = null;
     }
     setAiBusy(false);
+    setAiPendingRefine(null);
   }, []);
+
+  useEffect(() => {
+    if (!aiBusy) {
+      setAiElapsedSec(0);
+      return undefined;
+    }
+    setAiElapsedSec(1);
+    const timer = window.setInterval(() => {
+      setAiElapsedSec((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [aiBusy]);
 
   const resetTransientState = useCallback(() => {
     cancelActiveAi();
@@ -593,6 +608,7 @@ export function ReportView({
     aiAbortRef.current = controller;
     const seq = ++aiSeqRef.current;
     setAiBusy(true);
+    setAiPendingRefine(refineDirective);
 
     try {
       if (viewMode === "excel") {
@@ -678,7 +694,10 @@ export function ReportView({
       onToast?.(err?.message || "AI 提炼失败", "error");
     } finally {
       if (aiAbortRef.current === controller) aiAbortRef.current = null;
-      if (seq === aiSeqRef.current) setAiBusy(false);
+      if (seq === aiSeqRef.current) {
+        setAiBusy(false);
+        setAiPendingRefine(null);
+      }
       onRefreshAiStatus?.();
     }
   }
@@ -1161,10 +1180,19 @@ export function ReportView({
 
             {/* Right Main Output Panel */}
             <div className="card report-main-card">
+              {/* Dedicated Document Title Row (never truncated, never collides with controls) */}
+              <div className="report-doc-header">
+                <span className="report-doc-title">{reportTitle}</span>
+                {hasManualEdits ? (
+                  <button type="button" className="btn btn-ghost btn-sm" onClick={handleResetEdits}>
+                    <Icon.RotateCcw size={13} /> 还原汇总
+                  </button>
+                ) : null}
+              </div>
+
+              {/* Clean Single-Row Options & AI Controls Bar */}
               <div className="report-subbar">
                 <div className="report-subbar-left">
-                  <span className="report-doc-title" title={reportTitle}>{reportTitle}</span>
-
                   {scope !== "project" ? (
                     <div className="segmented" role="tablist" aria-label="归并方式">
                       <button
@@ -1246,17 +1274,12 @@ export function ReportView({
                 </div>
 
                 <div className="report-subbar-right">
-                  {hasManualEdits ? (
-                    <button type="button" className="btn btn-ghost report-subbar-btn" onClick={handleResetEdits}>
-                      <Icon.RotateCcw size={13} /> 还原汇总
-                    </button>
-                  ) : null}
-
                   {hasActiveAi ? (
                     <>
                       <div className="segmented" role="tablist" aria-label="对比原稿与 AI 版本">
                         <button
                           type="button"
+                          disabled={aiBusy}
                           className={`segmented-item ${!showAiVersion ? "active" : ""}`}
                           onClick={() => {
                             setShowAiVersion(false);
@@ -1267,6 +1290,7 @@ export function ReportView({
                         </button>
                         <button
                           type="button"
+                          disabled={aiBusy}
                           className={`segmented-item ${showAiVersion ? "active" : ""}`}
                           onClick={() => {
                             setShowAiVersion(true);
@@ -1278,65 +1302,76 @@ export function ReportView({
                       </div>
                       <button
                         type="button"
-                        className={`btn report-subbar-btn ${currentAiRefine === "compact" ? "btn-primary" : "btn-secondary"}`}
+                        className={`btn report-subbar-btn ${aiBusy && aiPendingRefine === "compact" ? "btn-ai is-ai-working" : (currentAiRefine === "compact" ? "btn-primary" : "btn-secondary")}`}
                         disabled={aiBusy || remoteLoading}
                         onClick={() => handleAiPolish(currentAiRefine === "compact" ? "" : "compact")}
                       >
-                        {aiBusy ? "AI 提炼中…" : "更精简"}
+                        {aiBusy && aiPendingRefine === "compact" ? <span className="report-ai-spinner sm" aria-hidden="true" /> : null}
+                        更精简
                       </button>
                       <button
                         type="button"
-                        className={`btn report-subbar-btn ${currentAiRefine === "result" ? "btn-primary" : "btn-secondary"}`}
+                        className={`btn report-subbar-btn ${aiBusy && aiPendingRefine === "result" ? "btn-ai is-ai-working" : (currentAiRefine === "result" ? "btn-primary" : "btn-secondary")}`}
                         disabled={aiBusy || remoteLoading}
                         onClick={() => handleAiPolish(currentAiRefine === "result" ? "" : "result")}
                       >
+                        {aiBusy && aiPendingRefine === "result" ? <span className="report-ai-spinner sm" aria-hidden="true" /> : null}
                         突出成果
                       </button>
-                      {aiBusy ? (
-                        <button
-                          type="button"
-                          className="btn btn-ghost report-subbar-btn"
-                          onClick={() => {
-                            cancelActiveAi();
-                            onToast?.("已取消 AI 提炼");
-                          }}
-                        >
-                          取消
-                        </button>
-                      ) : null}
                     </>
                   ) : (
-                    <>
-                      <button
-                        type="button"
-                        className="btn btn-ai report-subbar-btn"
-                        disabled={aiBusy || remoteLoading || !rows.length}
-                        onClick={() => handleAiPolish("")}
-                      >
-                        <Icon.Sparkles size={13} />
-                        {aiBusy
-                          ? "AI 提炼中…"
-                          : (viewMode === "excel" ? "AI 提炼填入表格" : "AI 一键润色")}
-                      </button>
-                      {aiBusy ? (
-                        <button
-                          type="button"
-                          className="btn btn-ghost report-subbar-btn"
-                          onClick={() => {
-                            cancelActiveAi();
-                            onToast?.("已取消 AI 提炼");
-                          }}
-                        >
-                          取消
-                        </button>
-                      ) : null}
-                    </>
+                    <button
+                      type="button"
+                      className={`btn btn-ai report-subbar-btn ${aiBusy ? "is-ai-working" : ""}`}
+                      disabled={aiBusy || remoteLoading || !rows.length}
+                      onClick={() => handleAiPolish("")}
+                    >
+                      {aiBusy ? <span className="report-ai-spinner sm" aria-hidden="true" /> : <Icon.Sparkles size={13} />}
+                      {aiBusy
+                        ? "AI 提炼中…"
+                        : (viewMode === "excel" ? "AI 提炼填入表格" : "AI 一键润色")}
+                    </button>
                   )}
                 </div>
               </div>
 
-              {/* Compact AI Strip at TOP (never buried below the fold!) */}
-              {hasActiveAi && showAiVersion ? (
+              {/* Prominent Live AI Progress Banner (replaces subtle disabled button as primary feedback) */}
+              {aiBusy ? (
+                <div className="report-ai-loading-banner" role="status" aria-live="polite">
+                  <div className="report-ai-loading-row">
+                    <div className="report-ai-loading-main">
+                      <span className="report-ai-spinner" aria-hidden="true" />
+                      <div className="report-ai-loading-copy">
+                        <strong>
+                          {aiPendingRefine === "compact"
+                            ? "AI 正在按「更精简」口径重新提炼…"
+                            : aiPendingRefine === "result"
+                              ? "AI 正在按「突出成果」口径重新提炼…"
+                              : viewMode === "excel"
+                                ? `AI 正在提炼并去重 ${Math.min(rows.length, 80)} 行表格内容…`
+                                : "AI 正在润色汇报正文并提炼核心亮点…"}
+                        </strong>
+                        <span className="report-ai-elapsed tabular">
+                          已进行 {aiElapsedSec}s · 完成后将自动更新下方内容
+                        </span>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm report-ai-cancel-btn"
+                      onClick={() => {
+                        cancelActiveAi();
+                        onToast?.("已取消 AI 提炼");
+                      }}
+                    >
+                      取消提炼
+                    </button>
+                  </div>
+                  <div className="report-ai-progress-track" aria-hidden="true">
+                    <div className="report-ai-progress-bar" />
+                  </div>
+                </div>
+              ) : hasActiveAi && showAiVersion ? (
                 <div className="report-ai-banner">
                   <div className="report-ai-banner-top">
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--accent)", fontWeight: 600 }}>
@@ -1399,7 +1434,7 @@ export function ReportView({
                       : "当前时间范围内暂无任务排期或今日小事，可切换上方周期或范围查看。"}
                   </div>
                 ) : isMonthlyAssessment ? (
-                  <div className="report-excel-wrap">
+                  <div className={`report-excel-wrap ${aiBusy ? "report-body-busy" : ""}`}>
                     <table className="report-excel-table monthly-assessment">
                       <thead>
                         <tr>
@@ -1496,7 +1531,7 @@ export function ReportView({
                   </div>
                 ) : (
                   <>
-                    <div className="report-excel-wrap">
+                    <div className={`report-excel-wrap ${aiBusy ? "report-body-busy" : ""}`}>
                       <table className="report-excel-table standard-table">
                       <thead>
                         <tr>
@@ -1577,7 +1612,7 @@ export function ReportView({
                   </>
                 )
               ) : (
-                <div className="report-text-wrap">
+                <div className={`report-text-wrap ${aiBusy ? "report-body-busy" : ""}`}>
                   <textarea
                     className="report-textarea"
                     aria-label="汇报内容"

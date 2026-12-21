@@ -2620,8 +2620,23 @@ textarea:focus-visible,
   overflow: hidden;
 }
 
+.report-doc-header {
+  padding: 11px 16px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.report-doc-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-primary);
+  line-height: 1.4;
+}
+
 .report-subbar {
-  padding: 11px 16px;
+  padding: 0 16px 11px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-wrap: wrap;
@@ -2645,14 +2660,115 @@ textarea:focus-visible,
   font-size: 12.5px;
 }
 
-.report-doc-title {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink-primary);
-  max-width: 320px;
+.btn.is-ai-working,
+.btn.is-ai-working:disabled {
+  opacity: 0.92;
+  cursor: wait;
+  box-shadow: 0 0 0 3px rgba(109, 40, 217, 0.16);
+}
+
+.report-ai-loading-banner {
+  position: relative;
+  background: linear-gradient(90deg, rgba(109, 40, 217, 0.10) 0%, rgba(37, 99, 235, 0.09) 100%);
+  border-left: 3px solid #6d28d9;
+  border-bottom: 1px solid rgba(109, 40, 217, 0.22);
   overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+.report-ai-loading-row {
+  padding: 11px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.report-ai-loading-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+}
+
+.report-ai-loading-copy {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  font-size: 13px;
+  color: #5b21b6;
+}
+
+[data-theme="dark"] .report-ai-loading-copy {
+  color: #c4b5fd;
+}
+
+.report-ai-elapsed {
+  font-size: 12px;
+  color: var(--ink-secondary);
+  font-weight: 500;
+}
+
+.report-ai-cancel-btn {
+  flex-shrink: 0;
+  background: var(--surface);
+}
+
+.report-ai-spinner {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  border: 2.2px solid rgba(109, 40, 217, 0.24);
+  border-top-color: #6d28d9;
+  animation: reportAiSpin 0.75s linear infinite;
+  flex-shrink: 0;
+}
+
+.report-ai-spinner.sm {
+  width: 13px;
+  height: 13px;
+  border-width: 2px;
+  border-color: rgba(255, 255, 255, 0.35);
+  border-top-color: #fff;
+}
+
+.report-ai-progress-track {
+  position: relative;
+  height: 3px;
+  width: 100%;
+  background: rgba(109, 40, 217, 0.14);
+  overflow: hidden;
+}
+
+.report-ai-progress-bar {
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 38%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #6d28d9, #2563eb, #8b5cf6);
+  animation: reportAiSlide 1.45s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.report-body-busy {
+  opacity: 0.52;
+  pointer-events: none;
+  transition: opacity 0.2s ease;
+}
+
+@keyframes reportAiSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes reportAiSlide {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(310%);
+  }
 }
 
 .report-ai-banner {
