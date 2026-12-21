@@ -267,6 +267,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
 });
 
 const WORKDAYS_PREF_KEY = "wm_week_workdays_only_v2";
+const INBOX_COLLAPSED_PREF_KEY = "wm_week_inbox_collapsed_v1";
 
 function loadWorkdaysPref() {
   try {
@@ -277,6 +278,14 @@ function loadWorkdaysPref() {
     // ignore
   }
   return true;
+}
+
+function loadInboxCollapsedPref() {
+  try {
+    return localStorage.getItem(INBOX_COLLAPSED_PREF_KEY) === "1";
+  } catch {
+    return false;
+  }
 }
 
 const WeekCollabRow = React.memo(function WeekCollabRow({
@@ -408,7 +417,12 @@ export function WeekView({
   onOpenCollabTask,
   onOpenPlanDrawer,
   onToggleItemDone,
+  onAddInboxItem,
   onToggleInboxItem,
+  onEditInboxItem,
+  onDeleteInboxItem,
+  onConvertInboxToTask,
+  onMoveInboxItemDay,
   onQuickAddPlan,
   onDropMovePlan,
   onCreateTask,
@@ -418,6 +432,13 @@ export function WeekView({
   const [dragSource, setDragSource] = useState(null);
   const [dragTarget, setDragTarget] = useState(null);
   const [workdaysOnly, setWorkdaysOnly] = useState(() => loadWorkdaysPref());
+  const [inboxCollapsed, setInboxCollapsed] = useState(() => loadInboxCollapsedPref());
+  const [inboxAddingDay, setInboxAddingDay] = useState(null);
+  const [inboxAddText, setInboxAddText] = useState("");
+  const [editingInboxId, setEditingInboxId] = useState(null);
+  const [editingInboxText, setEditingInboxText] = useState("");
+  const [dragInboxId, setDragInboxId] = useState(null);
+  const [dragInboxDay, setDragInboxDay] = useState(null);
 
   function updateWorkdaysOnly(next) {
     setWorkdaysOnly(next);
@@ -426,6 +447,44 @@ export function WeekView({
     } catch {
       // ignore
     }
+  }
+
+  function toggleInboxCollapsed() {
+    setInboxCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(INBOX_COLLAPSED_PREF_KEY, next ? "1" : "0");
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  }
+
+  function submitInboxAdd(day) {
+    const clean = inboxAddText.trim();
+    setInboxAddText("");
+    setInboxAddingDay(null);
+    if (clean && !readOnly) onAddInboxItem?.(clean, day);
+  }
+
+  function commitInboxEdit(item) {
+    const clean = editingInboxText.trim();
+    setEditingInboxId(null);
+    setEditingInboxText("");
+    if (!clean || clean === item.text || readOnly) return;
+    onEditInboxItem?.(item.id, clean);
+  }
+
+  function handleInboxDrop(targetDay) {
+    setDragInboxDay(null);
+    if (!dragInboxId || readOnly) return;
+    const movingId = dragInboxId;
+    setDragInboxId(null);
+    const existing = (Array.isArray(inbox) ? inbox : []).find((i) => i.id === movingId);
+    const currentDay = existing ? ((existing.done && existing.doneDay) ? existing.doneDay : (existing.day || "")) : "";
+    if (currentDay === targetDay) return;
+    onMoveInboxItemDay?.(movingId, targetDay);
   }
 
   const visibleDays = useMemo(() => (workdaysOnly ? days.slice(0, 5) : days), [days, workdaysOnly]);
@@ -490,6 +549,14 @@ export function WeekView({
     [weekInboxByDay]
   );
 
+  const weekInboxDone = useMemo(
+    () => Object.values(weekInboxByDay).reduce((sum, arr) => sum + arr.filter((i) => i.done).length, 0),
+    [weekInboxByDay]
+  );
+
+  const showInboxLane = filterCat === "全部" && (!readOnly || weekInboxTotal > 0);
+  const effectiveInboxCollapsed = inboxCollapsed && !(query && weekInboxTotal > 0);
+
   const filteredCollabTasks = useMemo(() => {
     const list = Array.isArray(collabTasks) ? collabTasks : [];
     return list.filter((task) => {
@@ -547,13 +614,15 @@ export function WeekView({
           done += items.filter((i) => i.done).length;
         }
       });
-      const dayInbox = weekInboxByDay[key] || [];
-      count += dayInbox.length;
-      done += dayInbox.filter((i) => i.done).length;
+      if (filterCat === "全部") {
+        const dayInbox = weekInboxByDay[key] || [];
+        count += dayInbox.length;
+        done += dayInbox.filter((i) => i.done).length;
+      }
       map[key] = { count, done, pending: count - done };
     });
     return map;
-  }, [days, filteredTasks, filteredCollabTasks, weekInboxByDay]);
+  }, [days, filteredTasks, filteredCollabTasks, weekInboxByDay, filterCat]);
 
   function isSilentExpanded(category) {
     if (query) return true;
@@ -669,41 +738,226 @@ export function WeekView({
           })}
         </div>
 
-        {weekInboxTotal > 0 ? (
-          <div className="week-grid-row week-task-row" style={{ background: "var(--surface-subtle)" }}>
-            <div className="week-task-cell" style={{ borderLeftColor: "var(--accent)", cursor: "default" }}>
-              <div className="week-task-name" style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <Icon.Inbox size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
-                <span>本周临时待办</span>
-              </div>
-              <div className="week-task-meta">
-                <span className="badge badge-neutral tabular">{weekInboxTotal} 项</span>
-                <span style={{ fontSize: 11, color: "var(--ink-muted)" }}>勾完自动进周报</span>
+        {showInboxLane ? (
+          effectiveInboxCollapsed ? (
+            <div className="week-grid-row">
+              <div className="week-inbox-collapsed-bar">
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <span className="week-inbox-title" style={{ fontSize: 12.5 }}>
+                    <Icon.Zap size={13} className="week-inbox-icon" /> 今日小事
+                  </span>
+                  <span className="badge badge-neutral tabular">
+                    {weekInboxTotal > 0 ? `本周 ${weekInboxDone}/${weekInboxTotal} 已完成` : "本周暂无小事"}
+                  </span>
+                </div>
+                <button type="button" className="btn btn-ghost btn-sm" onClick={toggleInboxCollapsed}>
+                  <Icon.ChevronDown size={13} /> 展开泳道
+                </button>
               </div>
             </div>
-            {visibleDays.map((date) => {
-              const day = dateKey(date);
-              const items = weekInboxByDay[day] || [];
-              return (
-                <div key={day} className={`week-day-cell ${day === todayKey ? "today" : ""}`} style={{ cursor: "default" }}>
-                  {items.map((item) => (
-                    <div key={item.id} className={`week-plan-pill ${item.done ? "done" : ""}`} style={{ cursor: "default" }}>
-                      <button
-                        type="button"
-                        disabled={readOnly}
-                        className={`check-circle sm ${item.done ? "done" : ""}`}
-                        aria-label={item.done ? "取消完成" : "标记完成"}
-                        onClick={() => onToggleInboxItem?.(item.id)}
-                      >
-                        {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
-                      </button>
-                      <span className="week-plan-text">{item.text}</span>
-                    </div>
-                  ))}
+          ) : (
+            <div className={`week-grid-row week-inbox-row ${weekInboxTotal === 0 && !inboxAddingDay ? "compact" : ""}`}>
+              <div className="week-inbox-cell">
+                <div className="week-inbox-head">
+                  <span className="week-inbox-title">
+                    <Icon.Zap size={14} className="week-inbox-icon" />
+                    <span>今日小事</span>
+                  </span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                    {weekInboxTotal > 0 ? (
+                      <span className="badge badge-neutral tabular">{weekInboxDone}/{weekInboxTotal}</span>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-sm"
+                      style={{ height: 22, padding: "0 6px", fontSize: 11 }}
+                      title="收起今日小事泳道"
+                      onClick={toggleInboxCollapsed}
+                    >
+                      收起
+                    </button>
+                  </div>
                 </div>
-              );
-            })}
-          </div>
+                {weekInboxTotal > 0 || inboxAddingDay ? (
+                  <div className="week-inbox-sub">
+                    <span>零散碎事 · 勾完进汇报</span>
+                  </div>
+                ) : null}
+              </div>
+
+              {visibleDays.map((date) => {
+                const day = dateKey(date);
+                const items = weekInboxByDay[day] || [];
+                const isAddingHere = !readOnly && inboxAddingDay === day;
+                const isDropHere = !readOnly && dragInboxDay === day;
+                return (
+                  <div
+                    key={day}
+                    className={`week-inbox-day-cell ${day === todayKey ? "today" : ""} ${isDropHere ? "drop-over" : ""}`}
+                    onDragOver={(event) => {
+                      if (readOnly || !dragInboxId) return;
+                      event.preventDefault();
+                      if (dragInboxDay !== day) setDragInboxDay(day);
+                    }}
+                    onDragLeave={(event) => {
+                      if (readOnly || !dragInboxId) return;
+                      if (event.currentTarget.contains(event.relatedTarget)) return;
+                      if (dragInboxDay === day) setDragInboxDay(null);
+                    }}
+                    onDrop={(event) => {
+                      if (readOnly || !dragInboxId) return;
+                      event.preventDefault();
+                      handleInboxDrop(day);
+                    }}
+                    onClick={() => {
+                      if (readOnly || isAddingHere || editingInboxId) return;
+                      setInboxAddText("");
+                      setInboxAddingDay(day);
+                    }}
+                  >
+                    {items.map((item) => {
+                      const isEditing = !readOnly && editingInboxId === item.id;
+                      return (
+                        <div
+                          key={item.id}
+                          className={`week-inbox-pill ${item.done ? "done" : ""}`}
+                          draggable={!readOnly && !isEditing}
+                          title={readOnly ? item.text : `${item.text}\n拖拽可改期 · 点击文字修改`}
+                          onDragStart={(event) => {
+                            if (readOnly || isEditing) return;
+                            event.stopPropagation();
+                            event.dataTransfer.effectAllowed = "move";
+                            event.dataTransfer.setData("text/plain", `inbox:${item.id}`);
+                            setDragInboxId(item.id);
+                          }}
+                          onDragEnd={() => {
+                            setDragInboxId(null);
+                            setDragInboxDay(null);
+                          }}
+                          onClick={(event) => event.stopPropagation()}
+                        >
+                          <button
+                            type="button"
+                            disabled={readOnly}
+                            className={`check-circle sm ${item.done ? "done" : ""}`}
+                            aria-label={item.done ? "取消完成" : "标记完成"}
+                            onClick={() => onToggleInboxItem?.(item.id)}
+                          >
+                            {item.done ? <Icon.Check size={10} strokeWidth={2.8} /> : null}
+                          </button>
+
+                          {isEditing ? (
+                            <input
+                              className="inline-add-input"
+                              style={{ padding: "2px 6px", fontSize: 12 }}
+                              autoFocus
+                              value={editingInboxText}
+                              onChange={(e) => setEditingInboxText(e.target.value)}
+                              onBlur={() => commitInboxEdit(item)}
+                              onKeyDown={(e) => {
+                                if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  commitInboxEdit(item);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setEditingInboxId(null);
+                                  setEditingInboxText("");
+                                }
+                              }}
+                            />
+                          ) : (
+                            <>
+                              <span
+                                className={`week-plan-text ${!readOnly ? "clickable-text" : ""}`}
+                                onClick={() => {
+                                  if (readOnly) return;
+                                  setEditingInboxId(item.id);
+                                  setEditingInboxText(item.text || "");
+                                }}
+                              >
+                                {item.text}
+                              </span>
+                              {!readOnly ? (
+                                <div className="week-inbox-pill-actions">
+                                  {!item.done && onConvertInboxToTask ? (
+                                    <button
+                                      type="button"
+                                      className="week-inbox-action-btn"
+                                      title="转为正式任务（支持跨天排期与协作）"
+                                      aria-label="转为正式任务"
+                                      onClick={() => onConvertInboxToTask(item)}
+                                    >
+                                      <Icon.ArrowUp size={11} />
+                                    </button>
+                                  ) : null}
+                                  {onDeleteInboxItem ? (
+                                    <button
+                                      type="button"
+                                      className="week-inbox-action-btn danger"
+                                      title="删除小事"
+                                      aria-label="删除小事"
+                                      onClick={() => onDeleteInboxItem(item.id)}
+                                    >
+                                      <Icon.X size={11} />
+                                    </button>
+                                  ) : null}
+                                </div>
+                              ) : null}
+                            </>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {isAddingHere ? (
+                      <div
+                        className="inline-add-box"
+                        onClick={(event) => event.stopPropagation()}
+                        onBlur={(event) => {
+                          if (event.currentTarget.contains(event.relatedTarget)) return;
+                          submitInboxAdd(day);
+                        }}
+                      >
+                        <input
+                          className="inline-add-input"
+                          autoFocus
+                          value={inboxAddText}
+                          placeholder="记一条小事，回车添加…"
+                          onChange={(e) => setInboxAddText(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+                            if (e.key === "Enter") {
+                              e.preventDefault();
+                              submitInboxAdd(day);
+                            } else if (e.key === "Escape") {
+                              e.preventDefault();
+                              setInboxAddText("");
+                              setInboxAddingDay(null);
+                            }
+                          }}
+                        />
+                        <div className="inline-add-hint">
+                          <span>Enter 添加</span>
+                          <span>Esc 取消</span>
+                        </div>
+                      </div>
+                    ) : !readOnly ? (
+                      items.length > 0 ? (
+                        <div className="week-inbox-footer-add">
+                          <Icon.Plus size={11} /> 再记一条
+                        </div>
+                      ) : (
+                        <div className="week-inbox-add-hint">
+                          <Icon.Plus size={11} /> 记小事
+                        </div>
+                      )
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+          )
         ) : null}
 
         {!sections.length && weekInboxTotal === 0 && !collabSection ? (

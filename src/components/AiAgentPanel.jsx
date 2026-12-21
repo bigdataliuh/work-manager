@@ -19,7 +19,7 @@ const OP_TYPE_META = {
   update_task: { label: "更新任务", tone: "accent" },
   update_checklist: { label: "子清单", tone: "accent" },
   archive_task: { label: "完结归档", tone: "muted" },
-  toggle_inbox_done: { label: "临时待办", tone: "success" },
+  toggle_inbox_done: { label: "今日小事", tone: "success" },
   add_comment: { label: "发表评论", tone: "accent" },
   complete_notification: { label: "处理提醒", tone: "success" }
 };
@@ -395,7 +395,7 @@ function ProposalCard({
                   </div>
                   <div className="agent-proposal-meta">
                     {isInbox ? (
-                      <span>临时待办 · {item.day || "今天"}</span>
+                      <span>今日小事 · {item.day || "今天"}</span>
                     ) : (
                       <>
                         {item.category ? <span>{item.category}</span> : null}
@@ -597,7 +597,7 @@ export function AiAgentPanel({
         id: "today-tasks",
         icon: <Icon.Search size={16} />,
         label: "今天有哪些任务和临期提醒",
-        prompt: "帮我查一下今天有哪些任务、临时待办和临期/逾期提醒？",
+        prompt: "帮我查一下今天有哪些任务、今日小事和临期/逾期提醒？",
         autoSend: true
       },
       {

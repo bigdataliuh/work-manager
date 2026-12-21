@@ -532,7 +532,7 @@ export function buildLeadershipDashboardPayload({
           day: ib.day,
           weekday: weekdayShortLabel(ib.day),
           taskId: "",
-          taskName: "临时待办",
+          taskName: "今日小事",
           text: cleanText,
           done: Boolean(ib.done),
           isInbox: true

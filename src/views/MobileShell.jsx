@@ -325,7 +325,7 @@ export function MobileShell({
                     className="field-input"
                     value={quickText}
                     onChange={(e) => setQuickText(e.target.value)}
-                    placeholder={effectiveTaskId === "__inbox__" ? "写一条今日临时待办（勾完自动进日报）…" : `快速记录${isSelectedToday ? "今日" : "当日"}计划…`}
+                    placeholder={effectiveTaskId === "__inbox__" ? "写一条今日小事（勾完自动进日报）…" : `快速记录${isSelectedToday ? "今日" : "当日"}计划…`}
                   />
                   <button type="submit" className="btn btn-primary" style={{ height: 36 }} disabled={!quickText.trim()}>添加</button>
                 </div>
@@ -335,7 +335,7 @@ export function MobileShell({
                     value={effectiveTaskId}
                     onChange={setQuickTaskId}
                     options={[
-                      { value: "__inbox__", label: "⚡ 临时待办（默认）" },
+                      { value: "__inbox__", label: "⚡ 今日小事（默认）" },
                       ...activeTasks.map((t) => ({ value: t.id, label: `关联到：${t.name}`, color: catColor(t.category, data.categoryColors) }))
                     ]}
                     ariaLabel="选择归属位置"
@@ -347,7 +347,7 @@ export function MobileShell({
             {activeInbox.length > 0 ? (
               <div className="card" style={{ marginBottom: 10, padding: "10px 12px" }}>
                 <div style={{ fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", marginBottom: 6, display: "flex", alignItems: "center", gap: 6 }}>
-                  <Icon.Inbox size={13} /> 临时待办 ({activeInbox.filter((i) => !i.done).length} 待完成)
+                  <Icon.Zap size={13} style={{ color: "#d97706" }} /> 今日小事 ({activeInbox.filter((i) => !i.done).length} 待完成)
                   <span className="badge badge-neutral" style={{ fontWeight: 500, fontSize: 10 }}>自动进汇报</span>
                 </div>
                 {activeInbox.map((item) => {

@@ -238,7 +238,7 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd } = 
   const safeWeekEnd = isValidIsoDay(weekEnd) ? String(weekEnd) : defaultWeek.weekEnd;
 
   const [metaRows] = await pool.query(
-    "SELECT user_id, revision, updated_at FROM user_states WHERE user_id IN (?)",
+    "SELECT user_id, data_json, revision, updated_at FROM user_states WHERE user_id IN (?)",
     [ids]
   );
   const metaByUser = new Map(metaRows.map((r) => [Number(r.user_id), r]));
@@ -346,6 +346,34 @@ export async function getTeamOverview(users, { todayKey, weekStart, weekEnd } = 
     if (r.day_key >= safeWeekStart && r.day_key <= safeWeekEnd) {
       s.weekPlanTotal += 1;
       if (isDone) s.weekPlanDone += 1;
+    }
+  }
+
+  // Include lightweight daily items ("今日小事" / inbox) so team stats match personal/leadership/report counts
+  for (const mRow of metaRows) {
+    let parsed = null;
+    try {
+      parsed = JSON.parse(mRow.data_json || "{}");
+    } catch {
+      parsed = null;
+    }
+    const inboxList = Array.isArray(parsed?.inbox) ? parsed.inbox : [];
+    if (!inboxList.length) continue;
+    const s = getStats(Number(mRow.user_id));
+    for (const item of inboxList) {
+      if (!String(item?.text || "").trim()) continue;
+      const isDone = Boolean(item.done);
+      const itemDay = isValidIsoDay(item.day) ? item.day : "";
+      const effectiveDay = isDone && isValidIsoDay(item.doneDay) ? item.doneDay : itemDay;
+      if (!effectiveDay) continue;
+      if (effectiveDay === safeToday) {
+        s.todayPlanTotal += 1;
+        if (isDone) s.todayPlanDone += 1;
+      }
+      if (effectiveDay >= safeWeekStart && effectiveDay <= safeWeekEnd) {
+        s.weekPlanTotal += 1;
+        if (isDone) s.weekPlanDone += 1;
+      }
     }
   }
 
@@ -591,14 +619,14 @@ export async function buildTeamReport({
           if (item.done) {
             if (doneDay && doneDay >= rangeStart && doneDay <= rangeEnd) {
               activeMembers.add(user.id);
-              doneEntries.push({ member: memberLabel, deptSuffix, task: "临时待办", category: "临时待办", day: doneDay, text, waiting: false });
+              doneEntries.push({ member: memberLabel, deptSuffix, task: "今日小事", category: "今日小事", day: doneDay, text, waiting: false });
             }
           } else if (itemDay) {
             if (itemDay >= rangeStart && itemDay <= rangeEnd) {
               activeMembers.add(user.id);
-              inProgressEntries.push({ member: memberLabel, deptSuffix, task: "临时待办", category: "临时待办", day: itemDay, text, waiting: false });
+              inProgressEntries.push({ member: memberLabel, deptSuffix, task: "今日小事", category: "今日小事", day: itemDay, text, waiting: false });
             } else if (includeUpcoming && nextStart && nextEnd && itemDay >= nextStart && itemDay <= nextEnd) {
-              nextEntries.push({ member: memberLabel, deptSuffix, task: "临时待办", category: "临时待办", day: itemDay, text });
+              nextEntries.push({ member: memberLabel, deptSuffix, task: "今日小事", category: "今日小事", day: itemDay, text });
             }
           }
         }

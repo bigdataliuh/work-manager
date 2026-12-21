@@ -258,7 +258,7 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     const daily = buildWorkReport(data, { mode: "daily", dayKey: "2026-12-18", includeRisks: false });
     assert.equal(daily.stats.doneCount, 1);
     assert.equal(daily.stats.inProgressCount, 1);
-    assert.match(daily.text, /临时待办/);
+    assert.match(daily.text, /今日小事/);
     assert.match(daily.text, /寄出南京文旅项目合同原件/);
     assert.match(daily.text, /确认下周一评审会投影设备/);
 

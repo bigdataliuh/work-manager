@@ -259,6 +259,22 @@ function dataReducer(state, action) {
         inbox: (state.inbox || []).filter((item) => item.id !== action.id)
       });
 
+    case "moveInboxItemDay": {
+      const targetDay = String(action.day || "").trim();
+      if (!targetDay || !action.id) return state;
+      return updateTimestamp({
+        ...state,
+        inbox: (state.inbox || []).map((item) => {
+          if (item.id !== action.id) return item;
+          return {
+            ...item,
+            day: targetDay,
+            ...(item.done && item.doneDay ? { doneDay: targetDay } : {})
+          };
+        })
+      });
+    }
+
     case "convertInboxToTask": {
       const target = (state.inbox || []).find((i) => i.id === action.id);
       if (!target) return state;
@@ -2207,7 +2223,7 @@ function App() {
   );
 
   const viewTitles = {
-    today: { title: "今日聚焦", sub: `${todayKey} · 临时待办、今日推进与协同提醒` },
+    today: { title: "今日聚焦", sub: `${todayKey} · 今日小事、今日推进与协同提醒` },
     week: { title: "周历排期", sub: `${fmtDate(days[0])} - ${fmtDate(days[6])}` },
     tasks: { title: "全部任务", sub: `共 ${data.tasks.length} 项活跃任务` },
     projects: {
@@ -2268,7 +2284,7 @@ function App() {
           onAddInboxItem={(text, day) => {
             if (isReadOnlyWorkspace) return;
             dispatch({ type: "addInboxItem", text, day });
-            pushToast("已加入临时待办（勾选后自动计入汇报）", "success", { onUndo: makeBoundUndo() });
+            pushToast("已加入今日小事（勾选后自动计入汇报）", "success", { onUndo: makeBoundUndo() });
           }}
           onToggleInboxItem={(id) => {
             if (isReadOnlyWorkspace) return;
@@ -2277,12 +2293,12 @@ function App() {
           onEditInboxItem={(id, text) => {
             if (isReadOnlyWorkspace) return;
             dispatch({ type: "editInboxItem", id, text });
-            pushToast("临时待办已更新", "success", { onUndo: makeBoundUndo() });
+            pushToast("今日小事已更新", "success", { onUndo: makeBoundUndo() });
           }}
           onDeleteInboxItem={(id) => {
             if (isReadOnlyWorkspace) return;
             dispatch({ type: "deleteInboxItem", id });
-            pushToast("已删除临时待办", "warning", { onUndo: makeBoundUndo() });
+            pushToast("已删除今日小事", "warning", { onUndo: makeBoundUndo() });
           }}
           onConvertInboxToTask={(item) => {
             if (isReadOnlyWorkspace) return;
@@ -2578,7 +2594,7 @@ function App() {
                 onAddInboxItem={(text, day) => {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "addInboxItem", text, day });
-                  pushToast("已加入临时待办（勾选后自动计入汇报）", "success", { onUndo: makeBoundUndo() });
+                  pushToast("已加入今日小事（勾选后自动计入汇报）", "success", { onUndo: makeBoundUndo() });
                 }}
                 onToggleInboxItem={(id) => {
                   if (isReadOnlyWorkspace) return;
@@ -2587,17 +2603,17 @@ function App() {
                 onEditInboxItem={(id, text) => {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "editInboxItem", id, text });
-                  pushToast("临时待办已更新", "success", { onUndo: makeBoundUndo() });
+                  pushToast("今日小事已更新", "success", { onUndo: makeBoundUndo() });
                 }}
                 onClearCompletedInbox={() => {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "clearCompletedInbox" });
-                  pushToast("已清理已完成临时待办", "success", { onUndo: makeBoundUndo() });
+                  pushToast("已清理已完成今日小事", "success", { onUndo: makeBoundUndo() });
                 }}
                 onDeleteInboxItem={(id) => {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "deleteInboxItem", id });
-                  pushToast("已删除临时待办", "warning", { onUndo: makeBoundUndo() });
+                  pushToast("已删除今日小事", "warning", { onUndo: makeBoundUndo() });
                 }}
                 onConvertInboxToTask={(item) => {
                   if (isReadOnlyWorkspace) return;
@@ -2650,9 +2666,34 @@ function App() {
                 onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
                 onOpenPlanDrawer={handleOpenPlanDrawer}
                 onToggleItemDone={handleToggleItemDone}
+                onAddInboxItem={(text, day) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "addInboxItem", text, day });
+                  pushToast("已加入今日小事（勾选后自动计入汇报）", "success", { onUndo: makeBoundUndo() });
+                }}
                 onToggleInboxItem={(id) => {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "toggleInboxItem", id, todayKey });
+                }}
+                onEditInboxItem={(id, text) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "editInboxItem", id, text });
+                  pushToast("今日小事已更新", "success", { onUndo: makeBoundUndo() });
+                }}
+                onDeleteInboxItem={(id) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "deleteInboxItem", id });
+                  pushToast("已删除今日小事", "warning", { onUndo: makeBoundUndo() });
+                }}
+                onConvertInboxToTask={(item) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "convertInboxToTask", id: item.id, day: item.day || todayKey });
+                  pushToast("已升级为正式任务并保留排期", "success", { onUndo: makeBoundUndo() });
+                }}
+                onMoveInboxItemDay={(id, day) => {
+                  if (isReadOnlyWorkspace) return;
+                  dispatch({ type: "moveInboxItemDay", id, day });
+                  pushToast(`已将小事移至 ${day}`, "success", { onUndo: makeBoundUndo() });
                 }}
                 onQuickAddPlan={handleQuickAddPlan}
                 onDropMovePlan={handleDropMovePlan}

@@ -191,7 +191,7 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", fontSize: 12.5 }}>
               <span className="badge badge-active tabular">活跃任务 {(previewData.tasks || []).length}</span>
               <span className="badge badge-neutral tabular">已归档 {(previewData.archivedTasks || []).length}</span>
-              <span className="badge badge-neutral tabular">临时待办 {(previewData.inbox || []).length}</span>
+              <span className="badge badge-neutral tabular">今日小事 {(previewData.inbox || []).length}</span>
             </div>
             <div>
               <div style={{ fontSize: 12.5, fontWeight: 700, marginBottom: 6 }}>活跃任务列表</div>

@@ -211,12 +211,12 @@ function buildWorkReport(state, {
     const doneDay = isValidIsoDay(item.doneDay) ? item.doneDay : itemDay;
     if (item.done) {
       if (doneDay && doneDay >= rangeStart && doneDay <= rangeEnd) {
-        doneItems.push({ task: "临时待办", day: doneDay, text });
+        doneItems.push({ task: "今日小事", day: doneDay, text });
       }
     } else if (itemDay && itemDay >= rangeStart && itemDay <= rangeEnd) {
-      inProgressItems.push({ task: "临时待办", day: itemDay, text });
+      inProgressItems.push({ task: "今日小事", day: itemDay, text });
     } else if (includeUpcoming && itemDay && itemDay >= nextStart && itemDay <= nextEnd) {
-      nextPlanItems.push({ task: "临时待办", day: itemDay, text });
+      nextPlanItems.push({ task: "今日小事", day: itemDay, text });
     }
   }
 
@@ -372,8 +372,8 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       function: {
         name: "query_workspace",
         description: canAccessTeam
-          ? "统一查询本人、指定一位或多位团队成员（或全团队）在任意日期区间（最长31天）内的排期计划、任务清单、临时待办与近14天未完成顺延项。一次调用可完成日程查询、多成员对比、或跨团队检索任务（如查下周某人安排、查多人谁比较闲、查全团队逾期/阻塞/关键词任务）。"
-          : "统一查询本人在任意日期区间（最长31天）内的排期计划、临时待办、近14天未完成顺延项，以及按关键词/状态/优先级/项目/逾期/阻塞/归档筛选本人正式任务。不传筛选参数可一次获取今日排期与全部活跃任务。",
+          ? "统一查询本人、指定一位或多位团队成员（或全团队）在任意日期区间（最长31天）内的排期计划、任务清单、今日小事与近14天未完成顺延项。一次调用可完成日程查询、多成员对比、或跨团队检索任务（如查下周某人安排、查多人谁比较闲、查全团队逾期/阻塞/关键词任务）。"
+          : "统一查询本人在任意日期区间（最长31天）内的排期计划、今日小事、近14天未完成顺延项，以及按关键词/状态/优先级/项目/逾期/阻塞/归档筛选本人正式任务。不传筛选参数可一次获取今日排期与全部活跃任务。",
         parameters: {
           type: "object",
           properties: {
@@ -398,7 +398,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
             includeArchived: { type: "boolean", description: "是否包含已完结归档任务，默认 false" },
             includeSchedule: { type: "boolean", description: "是否返回日期区间内的每日排期，默认 true" },
             includeTasks: { type: "boolean", description: "是否返回任务列表，默认 true" },
-            includeInbox: { type: "boolean", description: "是否返回临时待办，默认 true" },
+            includeInbox: { type: "boolean", description: "是否返回今日小事，默认 true" },
             includePastUnfinished: { type: "boolean", description: "是否返回近 14 天未完成顺延项，默认 true" }
           }
         }
@@ -502,11 +502,11 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       type: "function",
       function: {
         name: "propose_create_items",
-        description: "当用户要求新建正式任务、从自然语言/会议纪要批量提取任务、或添加临时待办时直接调用。本工具本身仅生成只读确认卡片，绝不静默写库。",
+        description: "当用户要求新建正式任务、从自然语言/会议纪要批量提取任务、或添加今日小事时直接调用。本工具本身仅生成只读确认卡片，绝不静默写库。",
         parameters: {
           type: "object",
           properties: {
-            mode: { type: "string", enum: ["tasks", "inbox"], description: "tasks=建正式任务（支持排期/截止日/优先级/项目/清单/@同事），inbox=记简单临时待办" },
+            mode: { type: "string", enum: ["tasks", "inbox"], description: "tasks=建正式任务（支持排期/截止日/优先级/项目/清单/@同事），inbox=记简单今日小事" },
             summary: { type: "string", description: "一句话说明要创建什么" },
             ...(canAccessTeam
               ? {
@@ -522,7 +522,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
               items: {
                 type: "object",
                 properties: {
-                  name: { type: "string", description: "任务名称或临时待办内容" },
+                  name: { type: "string", description: "任务名称或今日小事内容" },
                   category: { type: "string", description: "分类名（mode=tasks 时填写）" },
                   priority: { type: "string", enum: ["高", "中", "低"] },
                   projectId: { type: ["number", "null"], description: "匹配到的项目数字 ID，无则 null" },
@@ -569,7 +569,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       type: "function",
       function: {
         name: "propose_update_workspace",
-        description: "当用户要求修改已有任务/排期/清单、完结归档、勾选临时待办、在任务下发表评论（可 @同事）、或把某条协作 @提醒标为已处理时直接调用。所有 taskId / workspaceUserId / inboxId / notificationId 必须来自本轮读工具返回或当前界面上下文，严禁凭上轮对话文本猜测 ID（如不确定请先调 query_workspace / get_my_notifications 查询）；archive_task 会自动设为已完成并归档，无需重复搭配 update_task。本工具本身仅生成确认卡片，绝不静默写库。",
+        description: "当用户要求修改已有任务/排期/清单、完结归档、勾选今日小事、在任务下发表评论（可 @同事）、或把某条协作 @提醒标为已处理时直接调用。所有 taskId / workspaceUserId / inboxId / notificationId 必须来自本轮读工具返回或当前界面上下文，严禁凭上轮对话文本猜测 ID（如不确定请先调 query_workspace / get_my_notifications 查询）；archive_task 会自动设为已完成并归档，无需重复搭配 update_task。本工具本身仅生成确认卡片，绝不静默写库。",
         parameters: {
           type: "object",
           properties: {
@@ -633,7 +633,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
                   description: { type: "string", description: "update_task 新任务说明" },
                   blocked: { type: "boolean" },
                   blockerReason: { type: "string" },
-                  inboxId: { type: "string", description: "临时待办 ID（toggle_inbox_done）" },
+                  inboxId: { type: "string", description: "今日小事 ID（toggle_inbox_done）" },
                   reason: { type: "string", description: "简短推荐/变更理由（15字以内）" }
                 },
                 required: ["op"]
@@ -789,7 +789,7 @@ export function applyProposalOperationsToState(state, proposal, { todayKey, ment
       return {
         nextState: { ...state, inbox: [...added, ...nextInbox], _lastModified: Date.now() },
         appliedCount,
-        summary: `已添加 ${appliedCount} 条临时待办`
+        summary: `已添加 ${appliedCount} 条今日小事`
       };
     }
 
@@ -1160,7 +1160,7 @@ async function executeAgentTool(name, args, ctx) {
         const slice = await buildUserSlice(target);
         const tName = target.displayName || target.username;
         return {
-          summary: `${tName}（${rangeLabel}）：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务、${slice.inbox.length} 条临时待办`,
+          summary: `${tName}（${rangeLabel}）：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务、${slice.inbox.length} 条今日小事`,
           data: {
             member: { id: target.id, name: tName, department: target.departmentName || "", jobTitle: target.jobTitle || "" },
             startDay,
@@ -1184,7 +1184,7 @@ async function executeAgentTool(name, args, ctx) {
     // Case C: Self workspace
     const slice = await buildUserSlice(actor);
     return {
-      summary: `${rangeLabel}：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务、${slice.inbox.length} 条临时待办`,
+      summary: `${rangeLabel}：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务、${slice.inbox.length} 条今日小事`,
       data: { startDay, endDay, ...slice }
     };
   }
@@ -1597,8 +1597,8 @@ async function executeAgentTool(name, args, ctx) {
     const proposal = {
       id: genAgentId("prop"),
       type: "create_items",
-      title: (mode === "inbox" ? `添加 ${normalizedItems.length} 条临时待办` : `创建 ${normalizedItems.length} 项正式任务`) + targetSuffix,
-      summary: String(safeArgs.summary || "").trim() || (targetUserName ? `确认后将写入「${targetUserName}」的工作台` : (mode === "inbox" ? "将写入今日临时待办（勾选自动进汇报）" : "将写入本人工作台与周历排期")),
+      title: (mode === "inbox" ? `添加 ${normalizedItems.length} 条今日小事` : `创建 ${normalizedItems.length} 项正式任务`) + targetSuffix,
+      summary: String(safeArgs.summary || "").trim() || (targetUserName ? `确认后将写入「${targetUserName}」的工作台` : (mode === "inbox" ? "将写入今日今日小事（勾选自动进汇报）" : "将写入本人工作台与周历排期")),
       status: "pending",
       payload: {
         mode,
@@ -1693,7 +1693,7 @@ async function executeAgentTool(name, args, ctx) {
           ? inboxById.get(String(opItem.inboxId))
           : (state.inbox || []).find((i) => opItem.title && String(i.text || "").includes(String(opItem.title).trim()));
         if (!foundInbox) {
-          invalidErrors.push(`未找到临时待办（${opItem.inboxId || opItem.title || "未指定"}）`);
+          invalidErrors.push(`未找到今日小事（${opItem.inboxId || opItem.title || "未指定"}）`);
           continue;
         }
         const nextDone = typeof opItem.done === "boolean" ? opItem.done : !foundInbox.done;
@@ -1702,7 +1702,7 @@ async function executeAgentTool(name, args, ctx) {
           inboxId: foundInbox.id,
           title: foundInbox.text,
           done: nextDone,
-          label: `${nextDone ? "勾选完成" : "取消完成"}临时待办：${foundInbox.text}`
+          label: `${nextDone ? "勾选完成" : "取消完成"}今日小事：${foundInbox.text}`
         });
         continue;
       }

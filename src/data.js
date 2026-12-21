@@ -855,13 +855,13 @@ export function buildWorkReport(data, {
     const doneDay = item.doneDay && isValidDayKey(item.doneDay) ? item.doneDay : itemDay;
     if (item.done) {
       if (doneDay && doneDay >= rangeStart && doneDay <= rangeEnd) {
-        doneItems.push({ task: "临时待办", category: "临时待办", day: doneDay, text });
+        doneItems.push({ task: "今日小事", category: "今日小事", day: doneDay, text });
       }
     } else if (itemDay) {
       if (itemDay >= rangeStart && itemDay <= rangeEnd) {
-        inProgressItems.push({ task: "临时待办", category: "临时待办", day: itemDay, text, waiting: false });
+        inProgressItems.push({ task: "今日小事", category: "今日小事", day: itemDay, text, waiting: false });
       } else if (includeUpcoming && itemDay >= nextStart && itemDay <= nextEnd) {
-        nextPlanItems.push({ task: "临时待办", category: "临时待办", day: itemDay, text });
+        nextPlanItems.push({ task: "今日小事", category: "今日小事", day: itemDay, text });
       }
     }
   }

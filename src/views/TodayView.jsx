@@ -361,8 +361,8 @@ export function TodayView({
               <div className="onboarding-step">
                 <span className="onboarding-step-num">1</span>
                 <div>
-                  <div className="onboarding-step-title">零散小事 · 临时待办</div>
-                  <div className="onboarding-step-desc">在下方直接输入回车，勾完自动计入日报与周报，不用填表单。</div>
+                  <div className="onboarding-step-title">零散碎事 · 今日小事</div>
+                  <div className="onboarding-step-desc">在下方直接输入回车，同步进周历顶部泳道，勾完自动计入日报与周报，不用填表单。</div>
                 </div>
               </div>
               <div className="onboarding-step">
@@ -482,7 +482,7 @@ export function TodayView({
                       onChange={setQuickTitle}
                       placeholder={
                         effectiveTargetId === "__inbox__"
-                          ? "写一条今日临时待办，回车即加（勾完自动计入汇报）…"
+                          ? "写一条今日小事，回车即加（勾完自动计入汇报）…"
                           : "为所选任务加一条今日推进，打 @ 可提及同事…"
                       }
                     />
@@ -508,7 +508,7 @@ export function TodayView({
                       value={effectiveTargetId}
                       onChange={setSelectedTaskId}
                       options={[
-                        { value: "__inbox__", label: "⚡ 临时待办" },
+                        { value: "__inbox__", label: "⚡ 今日小事" },
                         ...activeTasks.map((task) => ({
                           value: task.id,
                           label: task.name,
@@ -529,7 +529,7 @@ export function TodayView({
                 <div style={{ borderBottom: todayGroups.length ? "1px solid var(--border)" : "none" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px 6px", fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", flexWrap: "wrap", gap: 6 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Icon.Inbox size={13} /> 临时待办 ({activeInbox.filter((i) => !i.done).length} 待完成)
+                      <Icon.Zap size={13} style={{ color: "#d97706" }} /> 今日小事 ({activeInbox.filter((i) => !i.done).length} 待完成)
                       <span className="badge badge-neutral" style={{ fontWeight: 500, fontSize: 10.5 }}>勾完自动进汇报</span>
                     </span>
                     <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -614,7 +614,7 @@ export function TodayView({
                               type="button"
                               className="btn btn-ghost btn-icon btn-sm"
                               title="修改文字"
-                              aria-label="修改临时待办"
+                              aria-label="修改今日小事"
                               onClick={() => startEditInbox(item)}
                             >
                               <Icon.Edit size={13} />
@@ -632,7 +632,7 @@ export function TodayView({
                             <button
                               type="button"
                               className="btn btn-ghost btn-icon btn-sm"
-                              aria-label="删除临时待办"
+                              aria-label="删除今日小事"
                               onClick={() => onDeleteInboxItem?.(item.id)}
                             >
                               <Icon.X size={13} />
@@ -652,7 +652,7 @@ export function TodayView({
                   description={
                     readOnly
                       ? "该成员今天暂未安排每日计划。"
-                      : "在上方直接写下临时待办（回车即加），或通过「新建任务」「AI 助手」安排今日事项。"
+                      : "在上方直接写下今日小事（回车即加），或通过「新建任务」「AI 助手」安排今日事项。"
                   }
                   actions={!readOnly ? (
                     <>
