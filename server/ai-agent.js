@@ -57,6 +57,7 @@ import {
   getTeamOverview,
   saveStateRecord
 } from "./state-repository.js";
+import { searchKnowledgeBaseForActor } from "./kb-repository.js";
 import {
   materializeRecurringPlansForTaskServer,
   normalizePlanItemServer,
@@ -79,6 +80,7 @@ const TOOL_LABELS = {
   query_org_and_projects: "查看项目与团队组织",
   get_my_notifications: "查询同事 @ 协作提醒",
   draft_work_report: "汇总工作汇报数据",
+  search_knowledge_base: "检索知识库文档",
   propose_create_items: "生成创建确认卡片",
   propose_update_workspace: "生成变更确认卡片",
   propose_push_dingtalk: "生成钉钉推送确认卡片"
@@ -497,6 +499,29 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       }
     },
 
+    // 5b. Knowledge Base Search (Company / Major Dept / Personal / Shared — Strict Server-Side ACL!)
+    {
+      type: "function",
+      function: {
+        name: "search_knowledge_base",
+        description: "检索公司知识库、大部门知识库、个人知识库及定向共享给当前用户的文档（如财务报销制度、行政流程、公司介绍与资质、部门技术/业务资料、个人沉淀笔记与附件等）。凡用户询问公司制度、流程、文档资料、历史方案或某份文件在哪里时，必须优先调用本工具。服务端严格按用户权限过滤，绝不泄露无权文档。",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "检索问题或关键词（例如：上海出差住宿报销标准、咪咕接口文档、朝天宫展陈方案）" },
+            scope: {
+              type: "string",
+              enum: ["all", "company", "department", "personal", "shared"],
+              description: "检索范围：all=全部有权查看的知识库（默认）；company=仅公司知识库；department=仅大部门知识库；personal=仅本人个人知识库；shared=仅他人定向共享给我的文档"
+            },
+            departmentId: { type: "number", description: "可选，限定某一级大部门 ID（仅本人有权查看该部门时生效）" },
+            topK: { type: "number", description: "返回最相关片段数（1~10，默认 6）" }
+          },
+          required: ["query"]
+        }
+      }
+    },
+
     // 6. Write Proposal: Create Tasks or Inbox Items (Confirmation Card!)
     {
       type: "function",
@@ -701,6 +726,7 @@ export function buildAgentSystemPrompt({
     week: "周历排期",
     tasks: "全部任务",
     projects: "项目空间",
+    kb: "知识库",
     report: "工作汇报",
     team: "团队总览",
     archive: "已完结归档",
@@ -743,6 +769,7 @@ ${orgContextLine}${webhookLine}
    - 查本人/下属/多人对比/全团队的日程与任务 → 统一一次调 \`query_workspace\`（查下周传入 ${nextWeekStart}~${nextWeekEnd}）；
    - 查某条任务的详细描述、检查清单、链接或同事评论 → 调 \`get_task_detail\`；
    - 查项目看板、团队某区间负荷（谁忙谁闲）或部门人员花名册 → 调 \`query_org_and_projects\`；
+   - 查公司制度、财务报销、行政流程、部门沉淀文档、个人资料或找某份附件 → 调 \`search_knowledge_base\`；回答知识库问题时必须严格依据召回的文档原文片段，明确标注来源文档名（如《文档标题》及所属知识库），找不到对应文档时诚实说明，绝不编造公司制度或数据；
    - 当用户说“这个项目 / 这个任务 / 她下周忙不忙”时，优先结合上方“当前界面”上下文直接定位，无需反问。
 3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的只读确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、勾选完成、改字段/清单、发评论 @同事、处理 @提醒、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
 4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，一次调 \`query_workspace({ startDay: "${todayKey}", endDay: "${todayKey}" })\` 拿到已有排期、全部活跃任务、逾期、阻塞和顺延项，挑出最值得聚焦的 3~5 件事，调用 \`propose_update_workspace\`（\`add_daily_plan\`）生成确认卡片。
@@ -1517,6 +1544,30 @@ async function executeAgentTool(name, args, ctx) {
     return {
       summary: `已汇总「${scopeLabel}」汇报（完成 ${report.stats.doneCount} 项）`,
       data: { scope: "department", scopeLabel, mode, stats: report.stats, rawReport: report.text.slice(0, 9000) }
+    };
+  }
+
+  // 5b. Knowledge Base Semantic + Metadata Search (Strict ACL)
+  if (name === "search_knowledge_base") {
+    const query = String(safeArgs.query || "").trim();
+    if (!query) {
+      return { summary: "缺少知识库检索词", data: { error: "请提供具体的查询关键词或问题" } };
+    }
+    const allowedScopes = new Set(["all", "company", "department", "personal", "shared"]);
+    const scope = allowedScopes.has(safeArgs.scope) ? safeArgs.scope : "all";
+    const result = await searchKnowledgeBaseForActor(actor, {
+      query,
+      scope,
+      departmentId: safeArgs.departmentId ? Number(safeArgs.departmentId) : null,
+      topK: safeArgs.topK ? Number(safeArgs.topK) : 6
+    });
+    const hitCount = (result.hits || []).length;
+    const fileCount = (result.matchedFiles || []).length;
+    return {
+      summary: hitCount > 0
+        ? `命中 ${hitCount} 条知识库原文片段`
+        : (fileCount > 0 ? `匹配到 ${fileCount} 份知识库文件` : `在 ${result.totalAccessibleDocs} 份可见文档中未命中相关内容`),
+      data: result
     };
   }
 

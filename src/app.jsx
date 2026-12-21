@@ -60,6 +60,7 @@ import { PlanDrawer } from "./components/PlanDrawer.jsx";
 import { TaskDrawer } from "./components/TaskDrawer.jsx";
 import { Avatar, CommandPalette, ConfirmDialog, ToastStack, hasOpenOverlay } from "./components/UI.jsx";
 import { ArchiveView } from "./views/ArchiveView.jsx";
+import { KnowledgeView } from "./views/KnowledgeView.jsx";
 import { ForcePasswordChangeView, LoadingScreen, LoginView, ServiceUnavailableScreen, checkStrongPassword } from "./views/LoginView.jsx";
 import { MobileShell } from "./views/MobileShell.jsx";
 import { ProjectsView } from "./views/ProjectsView.jsx";
@@ -70,9 +71,9 @@ import { TeamView } from "./views/TeamView.jsx";
 import { TodayView } from "./views/TodayView.jsx";
 import { WeekView } from "./views/WeekView.jsx";
 
-const VALID_VIEWS = new Set(["today", "week", "tasks", "projects", "report", "team", "archive", "settings"]);
+const VALID_VIEWS = new Set(["today", "week", "tasks", "projects", "report", "kb", "team", "archive", "settings"]);
 // Self-perspective pages: navigating here while previewing/impersonating another colleague automatically exits preview.
-const SELF_ONLY_VIEWS = new Set(["team", "settings"]);
+const SELF_ONLY_VIEWS = new Set(["kb", "team", "settings"]);
 
 function parseRouteHash(fallbackView = "today") {
   try {
@@ -1585,6 +1586,8 @@ function App() {
         setView("projects");
       } else if (key === "5") {
         setView("report");
+      } else if (key === "6") {
+        navigateToView("kb");
       } else if (key === "t") {
         setWeekOffset(0);
         setMobileDay(todayKey);
@@ -1596,7 +1599,7 @@ function App() {
     }
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [currentUser, mustChangePassword, view, todayKey, isReadOnlyWorkspace, taskDrawer.open, planDrawer.open, collabDrawer.open, showNotifications, showCommandPalette, confirmState, handleUndo, handleRedo]);
+  }, [currentUser, mustChangePassword, view, todayKey, isReadOnlyWorkspace, taskDrawer.open, planDrawer.open, collabDrawer.open, showNotifications, showCommandPalette, confirmState, handleUndo, handleRedo, navigateToView]);
 
   const openAgentWithPrompt = useCallback((prompt = "", { autoSend = false, newChat = false } = {}) => {
     setAgentOpen(true);
@@ -1645,6 +1648,7 @@ function App() {
       { id: "act-ai-today", group: "AI 智能体", label: "AI 规划今日聚焦安排", icon: <Icon.Target size={15} />, action: () => openAgentWithPrompt("结合我的未完成顺延、高优任务和临期风险，帮我规划今天最值得聚焦的 3~5 件事", { autoSend: true, newChat: true }) },
       { id: "act-ai-meeting", group: "AI 智能体", label: "AI 从会议纪要提取任务并排期", icon: <Icon.ListTodo size={15} />, action: () => openAgentWithPrompt("请帮我把下面这段纪要拆解成正式任务并排期：\n", { autoSend: false, newChat: true }) },
       { id: "act-ai-report", group: "AI 智能体", label: "AI 汇总今日工作并起草日报", icon: <Icon.FileText size={15} />, action: () => openAgentWithPrompt("帮我汇总一下今天的工作进展，起草一份简洁清晰的日报", { autoSend: true, newChat: true }) },
+      { id: "act-ai-kb", group: "AI 智能体", label: "AI 检索公司 / 部门 / 个人知识库", icon: <Icon.BookOpen size={15} />, action: () => openAgentWithPrompt("帮我在知识库里查一下：", { autoSend: false, newChat: true }) },
       ...(!isReadOnlyWorkspace ? [
         { id: "act-new", group: "快捷操作", label: "新建任务", sub: "N", icon: <Icon.Plus size={15} />, action: () => setTaskDrawer({ open: true, mode: "create", taskId: null, task: null }) }
       ] : []),
@@ -1653,6 +1657,7 @@ function App() {
       { id: "act-week", group: "导航视图", label: "前往：周历排期", sub: "2", icon: <Icon.Calendar size={15} />, action: () => setView("week") },
       { id: "act-tasks", group: "导航视图", label: "前往：全部任务", sub: "3", icon: <Icon.ListTodo size={15} />, action: () => setView("tasks") },
       { id: "act-projects", group: "导航视图", label: "前往：项目空间（跨部门协作）", sub: "4", icon: <Icon.Briefcase size={15} />, action: () => setView("projects") },
+      { id: "act-kb", group: "导航视图", label: "前往：知识库（公司 / 部门 / 个人）", sub: "6", icon: <Icon.BookOpen size={15} />, action: () => navigateToView("kb") },
       ...(canAccessTeam ? [{ id: "act-team", group: "导航视图", label: "前往：团队总览", icon: <Icon.Users size={15} />, action: () => navigateToView("team") }] : []),
       { id: "act-archive", group: "导航视图", label: "前往：已完结归档", icon: <Icon.Archive size={15} />, action: () => navigateToView("archive") },
       { id: "act-settings", group: "导航视图", label: isSuperAdmin ? "打开：设置中心（钉钉 / AI / 数据容灾）" : "打开：设置中心（账号安全 / 钉钉推送 / 偏好）", icon: <Icon.Settings size={15} />, action: () => navigateToView("settings") },
@@ -2095,6 +2100,21 @@ function App() {
     />
   );
 
+  const renderKnowledge = () => (
+    <KnowledgeView
+      currentUser={currentUser}
+      isSuperAdmin={isSuperAdmin}
+      mentionUsers={mentionUsers}
+      onAskAi={(prompt, opts) => openAgentWithPrompt(prompt, opts)}
+      onOpenKbSettings={() => {
+        setSettingsTab("ai");
+        navigateToView("settings");
+      }}
+      onAskConfirm={(cfg) => askConfirm({ ...cfg, onConfirm: async () => { await cfg.onConfirm?.(); setConfirmState(null); } })}
+      onToast={pushToast}
+    />
+  );
+
   const renderTeam = () => (
     <TeamView
       todayKey={todayKey}
@@ -2234,6 +2254,7 @@ function App() {
         : `已加入 ${projects.length} 个项目组`
     },
     report: { title: "工作汇报", sub: "日报 / 周报 / 月报 · 按项目归并 · Excel 表格导出与 AI 润色" },
+    kb: { title: "知识库", sub: "公司 / 大部门 / 个人三级沉淀 · 灵活可见范围 · AI 助手直接调用问答" },
     team: { title: "团队总览", sub: isSuperAdmin ? "全公司成员负荷、阻塞与风险穿透" : `${currentUser.departmentName || "本部门"}成员负荷与进展` },
     archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
     settings: { title: "设置中心", sub: isSuperAdmin ? "账号安全、钉钉推送、AI 助手与数据容灾" : "账号安全、钉钉推送与个人偏好" }
@@ -2311,6 +2332,7 @@ function App() {
           onLoadSample={handleLoadSample}
           renderProjects={renderProjects}
           renderReport={renderReport}
+          renderKnowledge={renderKnowledge}
           renderTeam={renderTeam}
           renderArchive={renderArchive}
           renderSettings={renderSettings}
@@ -2395,6 +2417,11 @@ function App() {
               <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="工作汇报：日报 / 周报 / 月报 (5)" onClick={() => { setReportTarget({ scope: "personal", mode: "weekly", departmentId: null, projectId: null }); setView("report"); }}>
                 <Icon.FileText size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">工作汇报</span> : null}
+              </button>
+
+              <button type="button" className={`nav-item ${view === "kb" ? "active" : ""}`} title="知识库：公司 / 部门 / 个人 (6)" onClick={() => navigateToView("kb")}>
+                <Icon.BookOpen size={16} />
+                {!sidebarCollapsed ? <span className="nav-item-label">知识库</span> : null}
               </button>
 
               {canAccessTeam ? (
@@ -2536,7 +2563,7 @@ function App() {
                   </div>
                 ) : null}
 
-                {canAccessTeam && adminUsers.length > 0 && view !== "team" && view !== "projects" ? (
+                {canAccessTeam && adminUsers.length > 0 && view !== "team" && view !== "projects" && view !== "kb" ? (
                   <CustomSelect
                     variant="compact"
                     value={workspaceUser?.id ? String(workspaceUser.id) : ""}
@@ -2732,6 +2759,7 @@ function App() {
 
             {view === "projects" ? renderProjects() : null}
             {view === "report" ? renderReport() : null}
+            {view === "kb" ? renderKnowledge() : null}
             {view === "team" && canAccessTeam ? renderTeam() : null}
             {view === "archive" ? renderArchive() : null}
             {view === "settings" ? renderSettings() : null}

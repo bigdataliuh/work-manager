@@ -1,7 +1,22 @@
 import React, { useCallback, useEffect, useState } from "react";
-import { getAdminAiConfig, listAdminAiModels, saveAdminAiConfig, testAdminAiConfig } from "../sync.js";
+import {
+  getAdminAiConfig,
+  getAdminKbConfig,
+  listAdminAiModels,
+  saveAdminAiConfig,
+  saveAdminKbConfig,
+  testAdminAiConfig,
+  testAdminKbConfig
+} from "../sync.js";
 import { Checkbox, CustomSelect, Switch } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
+
+const BAILIAN_PRESET_IDS = {
+  endpoint: "bailian.cn-beijing.aliyuncs.com",
+  workspaceId: "llm-w2yksw8kbujgc7td",
+  indexId: "n7jruzmr9l",
+  categoryId: "cate_8482dfdc571b42e88f983e34caa6709a_10025326"
+};
 
 const FEATURE_LABELS = {
   agent_chat: "工作台智能体",
@@ -14,12 +29,17 @@ const FEATURE_LABELS = {
 
 export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   const [config, setConfig] = useState(null);
+  const [kbConfig, setKbConfig] = useState(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const [fetchingModels, setFetchingModels] = useState(false);
   const [liveModels, setLiveModels] = useState([]);
   const [testResult, setTestResult] = useState(null);
+
+  const [kbSaving, setKbSaving] = useState(false);
+  const [kbTesting, setKbTesting] = useState(false);
+  const [kbTestResult, setKbTestResult] = useState(null);
 
   const [form, setForm] = useState({
     provider: "dashscope",
@@ -30,10 +50,24 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
     enabled: true
   });
 
+  const [kbForm, setKbForm] = useState({
+    enabled: true,
+    endpoint: BAILIAN_PRESET_IDS.endpoint,
+    workspaceId: "",
+    indexId: "",
+    categoryId: "default",
+    accessKeyId: "",
+    accessKeySecret: "",
+    clearAccessKey: false
+  });
+
   const loadConfig = useCallback(async () => {
     setLoading(true);
     try {
-      const res = await getAdminAiConfig();
+      const [res, kbRes] = await Promise.all([
+        getAdminAiConfig(),
+        getAdminKbConfig().catch(() => null)
+      ]);
       setConfig(res);
       setForm({
         provider: res.provider || "dashscope",
@@ -43,6 +77,19 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         clearApiKey: false,
         enabled: res.enabled !== false
       });
+      if (kbRes) {
+        setKbConfig(kbRes);
+        setKbForm({
+          enabled: kbRes.enabled !== false,
+          endpoint: kbRes.endpoint || BAILIAN_PRESET_IDS.endpoint,
+          workspaceId: kbRes.workspaceId || "",
+          indexId: kbRes.indexId || "",
+          categoryId: kbRes.categoryId || "default",
+          accessKeyId: "",
+          accessKeySecret: "",
+          clearAccessKey: false
+        });
+      }
     } catch (err) {
       onToast?.(err?.message || "加载 AI 配置失败", "error");
     } finally {
@@ -125,6 +172,75 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
     }
   }
 
+  const kbIsDirty = Boolean(
+    kbConfig && (
+      kbForm.enabled !== (kbConfig.enabled !== false) ||
+      kbForm.endpoint.trim() !== (kbConfig.endpoint || BAILIAN_PRESET_IDS.endpoint) ||
+      kbForm.workspaceId.trim() !== (kbConfig.workspaceId || "") ||
+      kbForm.indexId.trim() !== (kbConfig.indexId || "") ||
+      kbForm.categoryId.trim() !== (kbConfig.categoryId || "default") ||
+      Boolean(kbForm.accessKeyId.trim()) ||
+      Boolean(kbForm.accessKeySecret.trim()) ||
+      kbForm.clearAccessKey
+    )
+  );
+
+  async function handleSaveKb(event) {
+    event.preventDefault();
+    setKbSaving(true);
+    setKbTestResult(null);
+    try {
+      const updated = await saveAdminKbConfig({
+        enabled: kbForm.enabled,
+        endpoint: kbForm.endpoint.trim() || BAILIAN_PRESET_IDS.endpoint,
+        workspaceId: kbForm.workspaceId.trim(),
+        indexId: kbForm.indexId.trim(),
+        categoryId: kbForm.categoryId.trim() || "default",
+        accessKeyId: kbForm.clearAccessKey ? undefined : (kbForm.accessKeyId.trim() || undefined),
+        accessKeySecret: kbForm.clearAccessKey ? undefined : (kbForm.accessKeySecret.trim() || undefined),
+        clearAccessKey: kbForm.clearAccessKey || undefined
+      });
+      setKbConfig(updated);
+      setKbForm({
+        enabled: updated.enabled !== false,
+        endpoint: updated.endpoint || BAILIAN_PRESET_IDS.endpoint,
+        workspaceId: updated.workspaceId || "",
+        indexId: updated.indexId || "",
+        categoryId: updated.categoryId || "default",
+        accessKeyId: "",
+        accessKeySecret: "",
+        clearAccessKey: false
+      });
+      onToast?.("百炼知识库配置已保存（AccessKey 已加密落库）");
+    } catch (err) {
+      onToast?.(err?.message || "保存知识库配置失败", "error");
+    } finally {
+      setKbSaving(false);
+    }
+  }
+
+  async function handleTestKb() {
+    if (kbIsDirty) {
+      onToast?.("检测到未保存的知识库修改，请先点击「保存知识库配置」后再测试连通性", "warning");
+      return;
+    }
+    setKbTesting(true);
+    setKbTestResult(null);
+    try {
+      const res = await testAdminKbConfig();
+      setKbTestResult({
+        ok: true,
+        message: `百炼知识库 ${res.indexId} 连通成功！当前云端已索引 ${res.totalIndexedDocuments} 份文档（耗时 ${res.durationMs} ms）`
+      });
+      onToast?.("阿里云百炼知识库连通测试通过！");
+    } catch (err) {
+      setKbTestResult({ ok: false, message: err?.message || "知识库连通测试失败" });
+      onToast?.(err?.message || "知识库连通测试失败", "error");
+    } finally {
+      setKbTesting(false);
+    }
+  }
+
   async function handleTest() {
     if (isDirty) {
       onToast?.("检测到未保存的表单修改，请先点击「保存配置」后再测试连通性", "warning");
@@ -154,6 +270,11 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   const keySourceLabel = config?.keySource === "db"
     ? "数据库加密配置"
     : config?.keySource === "env"
+      ? "环境变量兜底"
+      : "未配置";
+  const kbKeySourceLabel = kbConfig?.keySource === "db"
+    ? "数据库加密配置"
+    : kbConfig?.keySource === "env"
       ? "环境变量兜底"
       : "未配置";
 
@@ -314,6 +435,170 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
             {isDirty ? (
               <span style={{ fontSize: 12, color: "var(--warn-text)" }}>配置已修改，请先保存再测试连通性</span>
             ) : null}
+          </div>
+        </form>
+      </div>
+
+      {/* Alibaba Cloud Bailian Knowledge Base (RAG) Configuration */}
+      <div className="card">
+        <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
+          <div className="card-title"><Icon.BookOpen size={15} /> 阿里云百炼知识库（RAG）配置</div>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            {!kbForm.workspaceId && !kbForm.indexId ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setKbForm((f) => ({
+                  ...f,
+                  endpoint: BAILIAN_PRESET_IDS.endpoint,
+                  workspaceId: BAILIAN_PRESET_IDS.workspaceId,
+                  indexId: BAILIAN_PRESET_IDS.indexId,
+                  categoryId: BAILIAN_PRESET_IDS.categoryId
+                }))}
+              >
+                一键填入已建百炼资源 ID
+              </button>
+            ) : null}
+            {kbConfig?.ready ? (
+              <span className="badge badge-done">已就绪 · {kbConfig.indexId}</span>
+            ) : (
+              <span className="badge badge-hold">未配置 / 已停用</span>
+            )}
+          </div>
+        </div>
+        <form className="card-body" onSubmit={handleSaveKb}>
+          <div className="toggle-row" style={{ marginBottom: 12 }} onClick={() => setKbForm((f) => ({ ...f, enabled: !f.enabled }))}>
+            <div>
+              <div style={{ fontWeight: 600 }}>开启知识库 AI 文档解析与 RAG 检索</div>
+              <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
+                开启后，员工上传至公司/部门/个人知识库的文档将自动同步百炼解析，AI 助手严格按权限检索并引用原文回答
+              </div>
+            </div>
+            <Switch checked={kbForm.enabled} onChange={(val) => setKbForm((f) => ({ ...f, enabled: val }))} ariaLabel="开启知识库 AI 检索" />
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field-label" htmlFor="kb-endpoint">百炼服务接入点（Endpoint）</label>
+              <input
+                id="kb-endpoint"
+                className="field-input"
+                value={kbForm.endpoint}
+                onChange={(e) => setKbForm((f) => ({ ...f, endpoint: e.target.value }))}
+                placeholder="bailian.cn-beijing.aliyuncs.com"
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="kb-workspace">业务空间 ID（WorkspaceId）</label>
+              <input
+                id="kb-workspace"
+                className="field-input"
+                value={kbForm.workspaceId}
+                onChange={(e) => setKbForm((f) => ({ ...f, workspaceId: e.target.value }))}
+                placeholder={BAILIAN_PRESET_IDS.workspaceId}
+              />
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field-label" htmlFor="kb-index">知识库 ID（IndexId）</label>
+              <input
+                id="kb-index"
+                className="field-input"
+                value={kbForm.indexId}
+                onChange={(e) => setKbForm((f) => ({ ...f, indexId: e.target.value }))}
+                placeholder={BAILIAN_PRESET_IDS.indexId}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="kb-category">数据类目 ID（CategoryId）</label>
+              <input
+                id="kb-category"
+                className="field-input"
+                value={kbForm.categoryId}
+                onChange={(e) => setKbForm((f) => ({ ...f, categoryId: e.target.value }))}
+                placeholder={BAILIAN_PRESET_IDS.categoryId}
+              />
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label className="field-label" htmlFor="kb-ak-id">
+                RAM AccessKey ID（来源：{kbKeySourceLabel}{kbConfig?.accessKeyIdMasked ? ` · ${kbConfig.accessKeyIdMasked}` : ""}）
+              </label>
+              <input
+                id="kb-ak-id"
+                type="password"
+                className="field-input"
+                autoComplete="new-password"
+                disabled={kbForm.clearAccessKey}
+                value={kbForm.accessKeyId}
+                onChange={(e) => setKbForm((f) => ({ ...f, accessKeyId: e.target.value }))}
+                placeholder={kbConfig?.accessKeyIdMasked ? "留空保持已加密的 AccessKey ID" : "LTAI5t..."}
+              />
+            </div>
+            <div className="field">
+              <label className="field-label" htmlFor="kb-ak-secret">
+                RAM AccessKey Secret{kbConfig?.accessKeySecretMasked ? `（${kbConfig.accessKeySecretMasked}）` : ""}
+              </label>
+              <input
+                id="kb-ak-secret"
+                type="password"
+                className="field-input"
+                autoComplete="new-password"
+                disabled={kbForm.clearAccessKey}
+                value={kbForm.accessKeySecret}
+                onChange={(e) => setKbForm((f) => ({ ...f, accessKeySecret: e.target.value }))}
+                placeholder={kbConfig?.accessKeySecretMasked ? "留空保持已加密的 Secret" : "粘贴子账号 AccessKey Secret"}
+              />
+            </div>
+          </div>
+
+          {kbConfig?.keySource === "db" ? (
+            <div
+              style={{ display: "inline-flex", alignItems: "center", gap: 6, marginBottom: 12, fontSize: 12, color: "var(--ink-secondary)", cursor: "pointer" }}
+              onClick={() => setKbForm((f) => ({
+                ...f,
+                clearAccessKey: !f.clearAccessKey,
+                accessKeyId: !f.clearAccessKey ? "" : f.accessKeyId,
+                accessKeySecret: !f.clearAccessKey ? "" : f.accessKeySecret
+              }))}
+            >
+              <Checkbox checked={kbForm.clearAccessKey} readOnly ariaLabel="清除已保存的百炼 AccessKey" />
+              <span>清除已保存的百炼 AccessKey</span>
+            </div>
+          ) : null}
+
+          {kbTestResult ? (
+            <div
+              style={{
+                padding: "9px 12px",
+                borderRadius: 8,
+                marginBottom: 12,
+                fontSize: 12.5,
+                background: kbTestResult.ok ? "var(--success-soft)" : "var(--danger-soft)",
+                color: kbTestResult.ok ? "var(--success-text)" : "var(--danger-text)"
+              }}
+            >
+              {kbTestResult.ok ? "✅ " : "❌ "}{kbTestResult.message}
+            </div>
+          ) : null}
+
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center" }}>
+            <button type="submit" className="btn btn-primary" disabled={kbSaving}>
+              <Icon.Check size={14} /> {kbSaving ? "保存中…" : "保存知识库配置"}
+            </button>
+            <button type="button" className="btn btn-ai" disabled={kbTesting || kbIsDirty || !kbConfig?.configured} onClick={handleTestKb}>
+              <Icon.BookOpen size={14} /> {kbTesting ? "测试中…" : "测试知识库连通性"}
+            </button>
+            {kbIsDirty ? (
+              <span style={{ fontSize: 12, color: "var(--warn-text)" }}>配置已修改，请先保存再测试连通性</span>
+            ) : null}
+          </div>
+          <div className="field-help" style={{ marginTop: 8 }}>
+            安全提示：全公司仅共用 1 个百炼索引，所有三级隔离与自定义白名单均由本系统服务端强制鉴权，个人私密文档严禁跨账号泄露。
           </div>
         </form>
       </div>

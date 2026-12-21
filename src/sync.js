@@ -420,6 +420,147 @@ export async function listAdminAiModels() {
   return request("/admin/ai-config/models");
 }
 
+// ---- Knowledge Base (3-Tier + Custom ACL + Bailian RAG) ----
+
+function encodeUtf8Base64(text) {
+  const bytes = new TextEncoder().encode(String(text || ""));
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export function getKbDocumentUrl(documentId, kind = "download") {
+  const safeKind = kind === "preview" ? "preview" : "download";
+  return `${getApiBase()}/kb/documents/${encodeURIComponent(documentId)}/${safeKind}`;
+}
+
+export async function getAdminKbConfig() {
+  return request("/admin/kb-config");
+}
+
+export async function saveAdminKbConfig(data) {
+  return request("/admin/kb-config", { method: "PUT", body: JSON.stringify(data) });
+}
+
+export async function testAdminKbConfig() {
+  return request("/admin/kb-config/test", { method: "POST", timeoutMs: AI_TIMEOUT_MS });
+}
+
+export async function listKbDocuments({ scope = "all", majorDepartmentId = null, query = "", fileGroup = "all" } = {}) {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
+  if (majorDepartmentId) params.set("majorDepartmentId", String(majorDepartmentId));
+  if (query) params.set("query", query);
+  if (fileGroup && fileGroup !== "all") params.set("fileGroup", fileGroup);
+  const qs = params.toString();
+  return request(`/kb/documents${qs ? `?${qs}` : ""}`);
+}
+
+export async function uploadKbDocument(file, meta = {}, { signal } = {}) {
+  const controller = new AbortController();
+  let timedOut = false;
+  const onExternalAbort = () => controller.abort();
+  if (signal) {
+    if (signal.aborted) controller.abort();
+    else signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timerId = globalThis.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, 120000);
+
+  const metaPayload = {
+    fileName: meta.fileName || file?.name || "document",
+    mimeType: meta.mimeType || file?.type || "application/octet-stream",
+    title: meta.title || "",
+    description: meta.description || "",
+    tags: meta.tags || "",
+    scopeType: meta.scopeType || "personal",
+    majorDepartmentId: meta.majorDepartmentId ?? null,
+    sharedDepartmentIds: Array.isArray(meta.sharedDepartmentIds) ? meta.sharedDepartmentIds : [],
+    sharedUserIds: Array.isArray(meta.sharedUserIds) ? meta.sharedUserIds : []
+  };
+
+  let response;
+  let payload = null;
+  try {
+    response = await fetch(`${getApiBase()}/kb/documents/upload`, {
+      method: "POST",
+      credentials: "include",
+      signal: controller.signal,
+      headers: {
+        "Content-Type": "application/octet-stream",
+        "X-Requested-With": "fetch",
+        "X-KB-Meta": encodeUtf8Base64(JSON.stringify(metaPayload))
+      },
+      body: file
+    });
+    try {
+      payload = await response.json();
+    } catch {
+      payload = null;
+    }
+  } catch (err) {
+    if (timedOut) {
+      const timeoutErr = new Error("文件上传超时，请检查网络或文件大小后重试");
+      timeoutErr.code = "REQUEST_TIMEOUT";
+      throw timeoutErr;
+    }
+    if (err?.name === "AbortError" || signal?.aborted) {
+      const abortErr = new Error("上传已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    globalThis.clearTimeout(timerId);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
+  }
+
+  if (!response.ok) {
+    const error = new Error(payload?.message || `上传失败 (${response.status})`);
+    error.status = response.status;
+    error.payload = payload;
+    if (response.status === 401) unauthorizedHandler?.(error);
+    throw error;
+  }
+
+  return payload?.document || payload;
+}
+
+export async function updateKbDocument(documentId, patch) {
+  const json = await request(`/kb/documents/${encodeURIComponent(documentId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch || {})
+  });
+  return json.document;
+}
+
+export async function retryKbDocumentIndex(documentId) {
+  const json = await request(`/kb/documents/${encodeURIComponent(documentId)}/retry-index`, {
+    method: "POST"
+  });
+  return json.document;
+}
+
+export async function deleteKbDocument(documentId) {
+  return request(`/kb/documents/${encodeURIComponent(documentId)}`, {
+    method: "DELETE"
+  });
+}
+
+export async function searchKbDocuments({ query = "", scope = "all", departmentId = null, topK = 6 } = {}) {
+  return request("/kb/search", {
+    method: "POST",
+    body: JSON.stringify({ query, scope, departmentId, topK }),
+    timeoutMs: AI_TIMEOUT_MS
+  });
+}
+
 // ---- Workbench AI Agent ----
 
 export async function listAgentConversations(limit = 25) {

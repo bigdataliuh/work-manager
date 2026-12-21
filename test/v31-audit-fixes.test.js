@@ -22,6 +22,19 @@ import {
 } from "../server/ai-agent.js";
 import { getHierarchyRank, readSessionCookie } from "../server/auth-repository.js";
 import {
+  classifyBailianFileSupport,
+  signAliyunRoaV3Request,
+  validateBailianEndpoint
+} from "../server/bailian-kb-client.js";
+import {
+  buildMajorDepartmentList,
+  canActorManageKbDoc,
+  canActorViewKbDoc,
+  inferSafeMimeType,
+  isPreviewableMime,
+  resolveMajorDepartmentId
+} from "../server/kb-repository.js";
+import {
   beijingDateKeyFromValue,
   clampInt,
   diffIsoDays,
@@ -327,12 +340,15 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.8-max"), true);
     assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.7-plus"), true);
 
-    // 2. Orthogonal 8-tool RBAC isolation (no bloated duplicate tools; member schema strips team params)
+    // 2. Orthogonal 9-tool RBAC isolation (including search_knowledge_base; member schema strips team params)
     const memberToolDefs = buildAgentToolDefinitions({ canAccessTeam: false });
     const managerToolDefs = buildAgentToolDefinitions({ canAccessTeam: true });
-    assert.equal(memberToolDefs.length, 8);
-    assert.equal(managerToolDefs.length, 8);
+    assert.equal(memberToolDefs.length, 9);
+    assert.equal(managerToolDefs.length, 9);
     const memberTools = memberToolDefs.map((t) => t.function.name);
+    const managerTools = managerToolDefs.map((t) => t.function.name);
+    assert.equal(memberTools.includes("search_knowledge_base"), true);
+    assert.equal(managerTools.includes("search_knowledge_base"), true);
     const memberQueryProps = memberToolDefs.find((t) => t.function.name === "query_workspace")?.function?.parameters?.properties;
     const managerQueryProps = managerToolDefs.find((t) => t.function.name === "query_workspace")?.function?.parameters?.properties;
     assert.equal(memberQueryProps?.members, undefined);
@@ -1071,5 +1087,92 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(std.activeRows.length, 1);
     assert.equal(std.passthroughRows.length, 1);
     assert.equal(std.passthroughRows[0].id, "s2");
+  });
+
+  test("knowledge base enforces 3-tier major-department roll-up, strict personal privacy, custom ACL, and safe Bailian signing", () => {
+    // 1. Top-level major department roll-up (3-level hierarchy rolls up to root department)
+    const depts = [
+      { id: 1, name: "数智产品部", parentId: null, sortOrder: 10, memberCount: 2 },
+      { id: 2, name: "数智拓展", parentId: 1, sortOrder: 11, memberCount: 5 },
+      { id: 3, name: "AI 研发小组", parentId: 2, sortOrder: 12, memberCount: 3 },
+      { id: 4, name: "财务部", parentId: null, sortOrder: 20, memberCount: 4 }
+    ];
+    assert.equal(resolveMajorDepartmentId(1, depts), 1);
+    assert.equal(resolveMajorDepartmentId(2, depts), 1);
+    assert.equal(resolveMajorDepartmentId(3, depts), 1);
+    assert.equal(resolveMajorDepartmentId(4, depts), 4);
+    assert.equal(resolveMajorDepartmentId(999, depts), null);
+
+    const majors = buildMajorDepartmentList(depts);
+    assert.equal(majors.length, 2);
+    assert.equal(majors[0].name, "数智产品部");
+    assert.equal(majors[0].memberCount, 10);
+    assert.deepEqual(majors[0].subDeptNames, ["数智拓展", "AI 研发小组"]);
+    assert.equal(majors[1].name, "财务部");
+
+    // 2. Strict 3-tier + custom ACL matrix
+    const superAdmin = { id: 1, username: "admin", role: "admin", isSuperAdmin: true, deptRole: "member" };
+    const deptMgr = { id: 10, username: "mgr", role: "user", departmentId: 1, deptRole: "manager" };
+    const deptMember = { id: 11, username: "dev", role: "user", departmentId: 3, deptRole: "member" };
+    const financeMember = { id: 20, username: "fin", role: "user", departmentId: 4, deptRole: "member" };
+
+    const companyDoc = { id: 101, scopeType: "company", majorDepartmentId: 4, ownerUserId: 20 };
+    assert.equal(canActorViewKbDoc(deptMember, companyDoc, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorManageKbDoc(deptMember, companyDoc, { actorMajorDeptId: 1 }), false);
+    assert.equal(canActorManageKbDoc(superAdmin, companyDoc, { actorMajorDeptId: null }), true);
+    assert.equal(canActorManageKbDoc(financeMember, companyDoc, { actorMajorDeptId: 4 }), true);
+
+    const deptDoc = { id: 102, scopeType: "department", majorDepartmentId: 1, ownerUserId: 11 };
+    assert.equal(canActorViewKbDoc(deptMember, deptDoc, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorViewKbDoc(deptMgr, deptDoc, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorViewKbDoc(financeMember, deptDoc, { actorMajorDeptId: 4 }), false);
+    assert.equal(canActorViewKbDoc(superAdmin, deptDoc, { actorMajorDeptId: null }), true);
+    assert.equal(canActorManageKbDoc(deptMgr, deptDoc, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorManageKbDoc(financeMember, deptDoc, { actorMajorDeptId: 4 }), false);
+
+    // Personal doc is STRICTLY private — even super-admin cannot read or manage it!
+    const personalDoc = { id: 103, scopeType: "personal", majorDepartmentId: 1, ownerUserId: 11 };
+    assert.equal(canActorViewKbDoc(deptMember, personalDoc, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorViewKbDoc(deptMgr, personalDoc, { actorMajorDeptId: 1 }), false);
+    assert.equal(canActorViewKbDoc(superAdmin, personalDoc, { actorMajorDeptId: null }), false);
+    assert.equal(canActorManageKbDoc(superAdmin, personalDoc, { actorMajorDeptId: null }), false);
+
+    // Custom ACL doc shared to Finance major dept + specific user #10
+    const customDoc = { id: 104, scopeType: "custom", majorDepartmentId: 1, ownerUserId: 11 };
+    const aclOpts = { aclDeptIds: new Set([4]), aclUserIds: new Set([10]) };
+    assert.equal(canActorViewKbDoc(deptMember, customDoc, { ...aclOpts, actorMajorDeptId: 1 }), true); // owner
+    assert.equal(canActorViewKbDoc(deptMgr, customDoc, { ...aclOpts, actorMajorDeptId: 1 }), true); // explicit user
+    assert.equal(canActorViewKbDoc(financeMember, customDoc, { ...aclOpts, actorMajorDeptId: 4 }), true); // explicit dept
+    assert.equal(canActorViewKbDoc({ id: 99, role: "user" }, customDoc, { ...aclOpts, actorMajorDeptId: 1 }), false);
+
+    // 3. File classification, safe MIME inference (blocks inline HTML/SVG XSS), endpoint SSRF guard & ROA v3 signing
+    assert.equal(classifyBailianFileSupport("报销制度.pdf", 2 * 1024 * 1024).nativeSupported, true);
+    assert.equal(classifyBailianFileSupport("预算明细.xlsx", 5 * 1024 * 1024).nativeSupported, true);
+    assert.equal(classifyBailianFileSupport("超大表格.xlsx", 12 * 1024 * 1024).nativeSupported, false);
+    assert.equal(classifyBailianFileSupport("展厅模型.zip", 1024).nativeSupported, false);
+    assert.equal(inferSafeMimeType("evil.svg", "image/svg+xml"), "application/octet-stream");
+    assert.equal(isPreviewableMime("text/html", ".html"), false);
+    assert.equal(isPreviewableMime("application/pdf", ".pdf"), true);
+
+    assert.equal(validateBailianEndpoint("https://bailian.cn-beijing.aliyuncs.com/"), "bailian.cn-beijing.aliyuncs.com");
+    assert.throws(() => validateBailianEndpoint("169.254.169.254"), /aliyuncs\.com/);
+    assert.throws(() => validateBailianEndpoint("evil.example.com"), /aliyuncs\.com/);
+
+    const signed = signAliyunRoaV3Request({
+      method: "GET",
+      endpoint: "bailian.cn-beijing.aliyuncs.com",
+      pathname: "/llm-demo/index/list_index_documents",
+      action: "ListIndexDocuments",
+      query: { IndexId: "idx1", PageNumber: 1, PageSize: 5 },
+      accessKeyId: "LTAI_TEST_ID",
+      accessKeySecret: "TEST_SECRET_VALUE",
+      isoDate: "2026-12-21T08:00:00Z",
+      nonce: "fixednonce123456"
+    });
+    assert.match(signed.headers.Authorization, /^ACS3-HMAC-SHA256 Credential=LTAI_TEST_ID,SignedHeaders=.+,Signature=[0-9a-f]{64}$/);
+    assert.equal(
+      signed.url,
+      "https://bailian.cn-beijing.aliyuncs.com/llm-demo/index/list_index_documents?IndexId=idx1&PageNumber=1&PageSize=5"
+    );
   });
 });

@@ -252,3 +252,43 @@ CREATE TABLE IF NOT EXISTS app_state (
   revision BIGINT UNSIGNED NOT NULL DEFAULT 1,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS kb_documents (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  title VARCHAR(200) NOT NULL,
+  description VARCHAR(1000) NOT NULL DEFAULT '',
+  tags VARCHAR(300) NOT NULL DEFAULT '',
+  file_name VARCHAR(255) NOT NULL,
+  file_ext VARCHAR(24) NOT NULL DEFAULT '',
+  mime_type VARCHAR(120) NOT NULL DEFAULT 'application/octet-stream',
+  file_size BIGINT UNSIGNED NOT NULL DEFAULT 0,
+  file_sha256 CHAR(64) NOT NULL DEFAULT '',
+  storage_key VARCHAR(255) NOT NULL,
+  scope_type VARCHAR(20) NOT NULL DEFAULT 'personal',
+  major_department_id INT UNSIGNED NULL DEFAULT NULL,
+  owner_user_id INT UNSIGNED NOT NULL,
+  index_mode VARCHAR(20) NOT NULL DEFAULT 'native',
+  bailian_file_id VARCHAR(128) NULL DEFAULT NULL,
+  bailian_job_id VARCHAR(128) NULL DEFAULT NULL,
+  index_status VARCHAR(24) NOT NULL DEFAULT 'pending',
+  index_error VARCHAR(500) NOT NULL DEFAULT '',
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_kb_scope_dept (scope_type, major_department_id, updated_at),
+  INDEX idx_kb_owner (owner_user_id, updated_at),
+  INDEX idx_kb_bailian_file (bailian_file_id),
+  INDEX idx_kb_status (index_status),
+  CONSTRAINT fk_kb_doc_dept FOREIGN KEY (major_department_id) REFERENCES departments(id) ON DELETE SET NULL,
+  CONSTRAINT fk_kb_doc_owner FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS kb_doc_acl (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  document_id BIGINT UNSIGNED NOT NULL,
+  target_type VARCHAR(16) NOT NULL,
+  target_id INT UNSIGNED NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uniq_kb_acl (document_id, target_type, target_id),
+  INDEX idx_kb_acl_target (target_type, target_id),
+  CONSTRAINT fk_kb_acl_doc FOREIGN KEY (document_id) REFERENCES kb_documents(id) ON DELETE CASCADE
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

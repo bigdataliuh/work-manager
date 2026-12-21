@@ -116,6 +116,24 @@ import {
 } from "./state-repository.js";
 import { getLeadershipDashboard } from "./leadership-repository.js";
 import {
+  getAdminKbConfigView,
+  saveKbConfig,
+  testKbConnection
+} from "./bailian-kb-client.js";
+import {
+  KB_MAX_FILE_BYTES,
+  createKbDocument,
+  deleteKbDocument,
+  ensureKbSchema,
+  listKbOverviewAndDocs,
+  readKbDocumentFileForActor,
+  retryKbDocumentIndex,
+  searchKnowledgeBaseForActor,
+  startKbIndexPoller,
+  stopKbIndexPoller,
+  updateKbDocument
+} from "./kb-repository.js";
+import {
   createAssignedTaskRelational,
   createProjectTaskRelational,
   ensureTaskSchema,
@@ -1789,6 +1807,199 @@ app.post("/api/ai/polish-report-table", requireAuth, async (request, response, n
   }
 });
 
+// ---- Knowledge Base (3-Tier Company / Major Dept / Personal + Custom ACL + Bailian RAG) ----
+
+function handleKbError(error, response, next) {
+  const code = error?.code || "";
+  if (code === "FORBIDDEN") {
+    response.status(403).json({ message: error.message, code });
+    return;
+  }
+  if (code === "NOT_FOUND" || code === "FILE_MISSING") {
+    response.status(404).json({ message: error.message, code });
+    return;
+  }
+  if (code === "FILE_TOO_LARGE" || error?.type === "entity.too.large") {
+    response.status(413).json({ message: "单个文件不能超过 50 MB", code: "FILE_TOO_LARGE" });
+    return;
+  }
+  if ([
+    "INVALID_KB_CONFIG", "KB_NOT_CONFIGURED", "EMPTY_FILE", "INVALID_FILE_NAME",
+    "INVALID_TITLE", "INVALID_SCOPE", "NO_DEPARTMENT", "EMPTY_CUSTOM_ACL",
+    "INVALID_DOCUMENT_ID", "INVALID_STORAGE_KEY", "INVALID_META"
+  ].includes(code)) {
+    response.status(400).json({ message: error.message, code });
+    return;
+  }
+  if (code === "BAILIAN_TIMEOUT" || code === "BAILIAN_API_ERROR" || code === "BAILIAN_LEASE_ERROR" || code === "BAILIAN_UPLOAD_ERROR" || code === "BAILIAN_ADD_FILE_ERROR" || code === "BAILIAN_INDEX_JOB_ERROR") {
+    response.status(502).json({ message: error.message || "百炼知识库接口调用失败", code });
+    return;
+  }
+  next(error);
+}
+
+app.get("/api/admin/kb-config", requireAuth, requireSuperAdmin, async (_request, response, next) => {
+  try {
+    const config = await getAdminKbConfigView();
+    response.json(config);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.put("/api/admin/kb-config", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const config = await saveKbConfig(request.body || {}, request.user.id);
+    console.warn(`[audit] super_admin=${request.user.id} updated bailian kb config workspace=${config.workspaceId} index=${config.indexId} enabled=${config.enabled}`);
+    response.json(config);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/admin/kb-config/test", requireAuth, requireSuperAdmin, async (_request, response, next) => {
+  try {
+    const result = await testKbConnection();
+    response.json(result);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.get("/api/kb/documents", requireAuth, async (request, response, next) => {
+  try {
+    const data = await listKbOverviewAndDocs(request.user, {
+      scope: String(request.query.scope || "all"),
+      majorDepartmentId: request.query.majorDepartmentId ? Number(request.query.majorDepartmentId) : null,
+      query: String(request.query.query || ""),
+      fileGroup: String(request.query.fileGroup || "all")
+    });
+    response.json(data);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+const kbUploadRawMiddleware = express.raw({
+  type: () => true,
+  limit: KB_MAX_FILE_BYTES + 1024 * 1024
+});
+
+app.post("/api/kb/documents/upload", requireAuth, kbUploadRawMiddleware, async (request, response, next) => {
+  try {
+    const rawMetaB64 = String(request.headers["x-kb-meta"] || "").trim();
+    if (!rawMetaB64) {
+      throw Object.assign(new Error("缺少文件元数据头"), { code: "INVALID_META" });
+    }
+    let meta;
+    try {
+      meta = JSON.parse(Buffer.from(rawMetaB64, "base64").toString("utf8"));
+    } catch {
+      throw Object.assign(new Error("文件元数据格式错误"), { code: "INVALID_META" });
+    }
+    const buffer = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+    const created = await createKbDocument(request.user, {
+      fileName: meta?.fileName || "",
+      mimeType: meta?.mimeType || "",
+      buffer,
+      title: meta?.title || "",
+      description: meta?.description || "",
+      tags: meta?.tags || "",
+      scopeType: meta?.scopeType || "personal",
+      majorDepartmentId: meta?.majorDepartmentId ?? null,
+      sharedDepartmentIds: Array.isArray(meta?.sharedDepartmentIds) ? meta.sharedDepartmentIds : [],
+      sharedUserIds: Array.isArray(meta?.sharedUserIds) ? meta.sharedUserIds : []
+    });
+    response.status(201).json({ document: created });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.patch("/api/kb/documents/:id", requireAuth, async (request, response, next) => {
+  try {
+    const updated = await updateKbDocument(request.user, request.params.id, request.body || {});
+    response.json({ document: updated });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/documents/:id/retry-index", requireAuth, async (request, response, next) => {
+  try {
+    const updated = await retryKbDocumentIndex(request.user, request.params.id);
+    response.json({ document: updated });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.delete("/api/kb/documents/:id", requireAuth, async (request, response, next) => {
+  try {
+    const result = await deleteKbDocument(request.user, request.params.id);
+    response.json(result);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.get("/api/kb/documents/:id/download", requireAuth, async (request, response, next) => {
+  try {
+    const { doc, fullPath } = await readKbDocumentFileForActor(request.user, request.params.id);
+    const encoded = encodeURIComponent(doc.fileName);
+    response.setHeader("Content-Type", "application/octet-stream");
+    response.setHeader("Content-Disposition", `attachment; filename="download"; filename*=UTF-8''${encoded}`);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Cache-Control", "private, no-store");
+    response.sendFile(fullPath, (err) => {
+      if (err && !response.headersSent) next(err);
+    });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.get("/api/kb/documents/:id/preview", requireAuth, async (request, response, next) => {
+  try {
+    const { doc, fullPath } = await readKbDocumentFileForActor(request.user, request.params.id);
+    if (!doc.canPreview) {
+      response.status(400).json({ message: "该文件格式暂不支持浏览器在线预览，请下载查看" });
+      return;
+    }
+    const encoded = encodeURIComponent(doc.fileName);
+    const baseMime = String(doc.mimeType || "").split(";")[0].trim().toLowerCase();
+    const previewCsp = baseMime === "application/pdf"
+      ? "default-src 'none'; object-src 'self'; frame-ancestors 'self'"
+      : baseMime.startsWith("image/")
+        ? "default-src 'none'; img-src 'self'; frame-ancestors 'self'"
+        : "default-src 'none'; style-src 'unsafe-inline'; sandbox; frame-ancestors 'self'";
+    response.setHeader("Content-Type", doc.mimeType);
+    response.setHeader("Content-Disposition", `inline; filename="preview"; filename*=UTF-8''${encoded}`);
+    response.setHeader("X-Content-Type-Options", "nosniff");
+    response.setHeader("Content-Security-Policy", previewCsp);
+    response.setHeader("Cache-Control", "private, no-store");
+    response.sendFile(fullPath, (err) => {
+      if (err && !response.headersSent) next(err);
+    });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/search", requireAuth, async (request, response, next) => {
+  try {
+    const result = await searchKnowledgeBaseForActor(request.user, {
+      query: String(request.body?.query || ""),
+      scope: String(request.body?.scope || "all"),
+      departmentId: request.body?.departmentId ? Number(request.body.departmentId) : null,
+      topK: request.body?.topK ? Number(request.body.topK) : 6
+    });
+    response.json(result);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
 app.post("/api/admin/users", requireAuth, requireAdmin, async (request, response, next) => {
   try {
     const user = await createUser(await normalizeCreateUserBody(request.user, request.body || {}));
@@ -1888,6 +2099,7 @@ async function initializeDatabase() {
       await ensureActivitySchema();
       await ensureDingTalkSchema();
       await ensureAiSchema();
+      await ensureKbSchema();
       await migrateLegacyStateToAdmin();
       await migrateJsonWorkspacesToRelational();
       return;
@@ -1909,6 +2121,7 @@ await initializeDatabase();
 const server = app.listen(port, host, () => {
   console.log(`work-manager api listening on ${host}:${port}`);
   startDingTalkScheduler();
+  startKbIndexPoller();
 });
 
 let shuttingDown = false;
@@ -1917,6 +2130,7 @@ function shutdown(signal) {
   shuttingDown = true;
   console.log(`[process] ${signal} received, shutting down`);
   stopDingTalkScheduler();
+  stopKbIndexPoller();
   const forceExit = setTimeout(() => {
     server.closeAllConnections?.();
     process.exit(1);

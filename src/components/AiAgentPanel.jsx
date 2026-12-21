@@ -592,7 +592,15 @@ export function AiAgentPanel({
   }, [tasks, isImpersonating]);
 
   const starterPrompts = useMemo(() => {
+    const kbPrompt = {
+      id: "kb-search",
+      icon: <Icon.BookOpen size={16} />,
+      label: "检索公司 / 部门 / 个人知识库",
+      prompt: "帮我在知识库里查一下：",
+      autoSend: false
+    };
     const items = [
+      ...(currentView === "kb" ? [kbPrompt] : []),
       {
         id: "today-tasks",
         icon: <Icon.Search size={16} />,
@@ -615,6 +623,9 @@ export function AiAgentPanel({
         autoSend: true
       }
     ];
+    if (currentView !== "kb") {
+      items.push(kbPrompt);
+    }
     if (canAccessTeam) {
       items.push({
         id: "team-risks",
@@ -632,7 +643,7 @@ export function AiAgentPanel({
       autoSend: false
     });
     return items;
-  }, [canAccessTeam]);
+  }, [canAccessTeam, currentView]);
 
   const stopSpeech = useCallback(() => {
     const rec = recognitionRef.current;

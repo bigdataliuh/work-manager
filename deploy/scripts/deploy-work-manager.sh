@@ -50,6 +50,8 @@ secure_permissions() {
   find "$APP_DIR" -path "$APP_DIR/node_modules" -prune -o -type d -exec chmod 755 {} +
   find "$APP_DIR" -path "$APP_DIR/node_modules" -prune -o -type f -exec chmod 644 {} +
   if [ -f "$APP_DIR/.env" ]; then chmod 600 "$APP_DIR/.env"; fi
+  mkdir -p /var/lib/work-manager/kb-files
+  chmod 750 /var/lib/work-manager/kb-files
 }
 
 # Remove everything except server-only state (.env) and installed dependencies.

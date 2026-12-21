@@ -13,7 +13,7 @@ const SHORTCUTS = [
   { keys: "Ctrl / ⌘ + K", label: "打开命令面板 / 全局搜索" },
   { keys: "Ctrl / ⌘ + J", label: "唤起 AI 智能助手" },
   { keys: "N", label: "新建任务" },
-  { keys: "1 / 2 / 3 / 4 / 5", label: "切换核心视图（今日/周历/任务/项目/汇报）" },
+  { keys: "1 / 2 / 3 / 4 / 5 / 6", label: "切换核心视图（今日/周历/任务/项目/汇报/知识库）" },
   { keys: "T", label: "跳回今天 / 本周" },
   { keys: "← / →", label: "周历切上一周 / 下一周" },
   { keys: "Ctrl / ⌘ + Z", label: "撤销上一次操作" },

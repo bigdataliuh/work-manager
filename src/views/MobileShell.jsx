@@ -42,6 +42,7 @@ export function MobileShell({
   onLoadSample,
   renderProjects,
   renderReport,
+  renderKnowledge,
   renderTeam,
   renderArchive,
   renderSettings,
@@ -217,6 +218,16 @@ export function MobileShell({
               <Icon.Briefcase size={17} />
             </button>
           ) : null}
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon btn-sm"
+            style={view === "kb" ? { color: "var(--accent)", background: "var(--accent-soft)" } : undefined}
+            aria-label="知识库"
+            title="知识库"
+            onClick={() => setView("kb")}
+          >
+            <Icon.BookOpen size={17} />
+          </button>
           <button
             type="button"
             className="btn btn-ghost btn-icon btn-sm"
@@ -587,6 +598,7 @@ export function MobileShell({
 
       {view === "projects" ? <div className="mobile-content" style={{ padding: 0 }}>{renderProjects?.()}</div> : null}
       {view === "report" ? <div className="mobile-content" style={{ padding: 0 }}>{renderReport()}</div> : null}
+      {view === "kb" ? <div className="mobile-content" style={{ padding: 0 }}>{renderKnowledge?.()}</div> : null}
       {view === "team" && hasTeamAccess ? <div className="mobile-content" style={{ padding: 0 }}>{renderTeam()}</div> : null}
       {view === "archive" ? <div className="mobile-content" style={{ padding: 0 }}>{renderArchive()}</div> : null}
       {view === "settings" ? (
@@ -605,6 +617,9 @@ export function MobileShell({
               </div>
             ) : null}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+              <button type="button" className="btn btn-secondary" onClick={() => setView("kb")}>
+                <Icon.BookOpen size={14} /> 知识库
+              </button>
               <button type="button" className="btn btn-secondary" onClick={() => setView("projects")}>
                 <Icon.Briefcase size={14} /> 项目空间 ({projects.length})
               </button>
@@ -612,7 +627,7 @@ export function MobileShell({
                 <Icon.Archive size={14} /> 已完结 ({data.archivedTasks.length})
               </button>
               {hasTeamAccess ? (
-                <button type="button" className="btn btn-secondary" style={{ gridColumn: "1 / -1" }} onClick={() => setView("team")}>
+                <button type="button" className="btn btn-secondary" onClick={() => setView("team")}>
                   <Icon.Users size={14} /> 团队总览
                 </button>
               ) : null}
@@ -645,7 +660,7 @@ export function MobileShell({
           <Icon.FileText size={19} />
           <span>汇报</span>
         </button>
-        <button type="button" className={`mobile-tab ${view === "settings" || view === "team" || view === "archive" || view === "projects" ? "active" : ""}`} onClick={() => setView("settings")}>
+        <button type="button" className={`mobile-tab ${view === "settings" || view === "team" || view === "archive" || view === "projects" || view === "kb" ? "active" : ""}`} onClick={() => setView("settings")}>
           <Icon.Settings size={19} />
           <span>更多</span>
         </button>
