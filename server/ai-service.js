@@ -45,7 +45,9 @@ export const AI_PROVIDER_PRESETS = {
   }
 };
 
-const AI_TIMEOUT_MS = 40000;
+const AI_TIMEOUT_MS = 60000;
+const AI_REPORT_TIMEOUT_MS = 90000;
+const AI_TABLE_BATCH_TIMEOUT_MS = 65000;
 const MAX_CONCURRENT_AI_PER_USER = 4;
 const activeAiCallsByUser = new Map();
 
@@ -509,7 +511,31 @@ export async function recordAiUsage({ userId, feature, model, promptTokens = 0, 
   }
 }
 
-async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, expectJson = true, temperature = 0.25, maxTokens = 2000, bypassLimit = false }) {
+function buildCombinedSignal(timeoutMs, parentSignal = null) {
+  const safeTimeout = Math.max(5000, Number(timeoutMs) || AI_TIMEOUT_MS);
+  const timeoutSignal = AbortSignal.timeout(safeTimeout);
+  if (!parentSignal) return timeoutSignal;
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([timeoutSignal, parentSignal]);
+  }
+  return timeoutSignal;
+}
+
+async function callChatCompletion({
+  userId,
+  feature,
+  systemPrompt,
+  userPrompt,
+  expectJson = true,
+  temperature = 0.25,
+  maxTokens = 2000,
+  bypassLimit = false,
+  timeoutMs = AI_TIMEOUT_MS,
+  signal = null
+}) {
+  if (signal?.aborted) {
+    throw Object.assign(new Error("请求已取消"), { code: "CLIENT_ABORTED" });
+  }
   const cfg = await loadAiRuntimeConfig();
   if (!cfg.configured || !cfg.enabled) {
     throw Object.assign(new Error("AI 服务尚未配置或已关闭，请联系超级管理员在设置中心配置模型 API Key"), { code: "AI_NOT_CONFIGURED" });
@@ -525,6 +551,9 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
 
   activeAiCallsByUser.set(userId, inFlight + 1);
   const started = Date.now();
+  const effectiveTimeout = Math.max(10000, Number(timeoutMs) || AI_TIMEOUT_MS);
+  const deadlineAt = started + effectiveTimeout;
+
   try {
     const isDashScope = /dashscope\.aliyuncs\.com/i.test(safeBaseUrl);
     const buildBody = ({ withDisableThinking, withResponseFormat }) => {
@@ -542,16 +571,19 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
       return payload;
     };
 
-    const doRequest = (opts) => fetch(`${safeBaseUrl}/chat/completions`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${cfg.apiKey}`
-      },
-      body: JSON.stringify(buildBody(opts)),
-      redirect: "error",
-      signal: AbortSignal.timeout(AI_TIMEOUT_MS)
-    });
+    const doRequest = (opts) => {
+      const remaining = Math.max(8000, deadlineAt - Date.now());
+      return fetch(`${safeBaseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.apiKey}`
+        },
+        body: JSON.stringify(buildBody(opts)),
+        redirect: "error",
+        signal: buildCombinedSignal(remaining, signal)
+      });
+    };
 
     let response;
     let usedDisableThinking = isDashScope;
@@ -569,9 +601,16 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
         }
       }
     } catch (error) {
-      console.warn(`[ai] upstream network error feature=${feature}:`, error?.message || error);
-      await recordAiUsage({ userId, feature, model: cfg.model, durationMs: Date.now() - started, status: "network_error" });
-      throw Object.assign(new Error("AI 服务连接超时或网络异常，请稍后重试"), { code: "AI_UPSTREAM_ERROR" });
+      if (signal?.aborted) {
+        throw Object.assign(new Error("请求已取消"), { code: "CLIENT_ABORTED" });
+      }
+      const isTimeout = error?.name === "TimeoutError" || /timed out|timeout|aborted/i.test(String(error?.message || ""));
+      console.warn(`[ai] upstream ${isTimeout ? "timeout" : "network error"} feature=${feature} ms=${Date.now() - started}:`, error?.message || error);
+      await recordAiUsage({ userId, feature, model: cfg.model, durationMs: Date.now() - started, status: isTimeout ? "timeout" : "network_error" });
+      throw Object.assign(
+        new Error(isTimeout ? "AI 响应超时，请稍后重试" : "AI 服务连接异常，请稍后重试"),
+        { code: "AI_UPSTREAM_ERROR", isTimeout }
+      );
     }
 
     const data = await response.json().catch(() => ({}));
@@ -596,7 +635,7 @@ async function callChatCompletion({ userId, feature, systemPrompt, userPrompt, e
     let completionTokens = Number(data?.usage?.completion_tokens || 0);
 
     // Guard against upstream models returning empty content under response_format=json_object
-    if (usedResponseFormat && !content.trim()) {
+    if (usedResponseFormat && !content.trim() && (deadlineAt - Date.now()) > 12000 && !signal?.aborted) {
       console.warn(
         `[ai] empty content under json_object mode feature=${feature} model=${cfg.model} finish=${finishReason || "unknown"} hasReasoning=${Boolean(message?.reasoning_content)}; retrying without response_format`
       );
@@ -693,7 +732,7 @@ export function normalizeMentionTextToChinese(text, mentionUsers = []) {
 
 // ---- 2. AI Task Breakdown ----
 
-export async function aiBreakdownTask(user, { name, description = "", category = "", deadlineDate = "", todayKey }) {
+export async function aiBreakdownTask(user, { name, description = "", category = "", deadlineDate = "", todayKey }, { signal = null } = {}) {
   const cleanName = String(name || "").trim().slice(0, 200);
   if (!cleanName) throw Object.assign(new Error("请先填写任务名称"), { code: "INVALID_INPUT" });
   const safeToday = resolveSafeTodayKey(todayKey);
@@ -718,17 +757,20 @@ export async function aiBreakdownTask(user, { name, description = "", category =
 截止日期：${safeDeadline || "未指定"}
 任务说明：${safeDesc || "无"}`;
 
+  const started = Date.now();
   let result = await callChatCompletion({
     userId: user.id,
     feature: "breakdown",
     systemPrompt,
     userPrompt,
     expectJson: true,
-    maxTokens: 1600
+    maxTokens: 1600,
+    timeoutMs: AI_TIMEOUT_MS,
+    signal
   });
 
   let parsed = extractJsonFromText(result.content);
-  if (!parsed) {
+  if (!parsed && (Date.now() - started) < 75000 && !signal?.aborted) {
     result = await callChatCompletion({
       userId: user.id,
       feature: "breakdown",
@@ -736,7 +778,9 @@ export async function aiBreakdownTask(user, { name, description = "", category =
       userPrompt,
       expectJson: false,
       temperature: 0.1,
-      maxTokens: 1600
+      maxTokens: 1600,
+      timeoutMs: Math.max(20000, 95000 - (Date.now() - started)),
+      signal
     });
     parsed = extractJsonFromText(result.content);
   }
@@ -813,13 +857,15 @@ JSON 格式要求：
 }`;
 }
 
-export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人", refine = "" }) {
+export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人", refine = "" }, { signal = null } = {}) {
   const cleanRaw = String(rawReport || "").trim();
   if (!cleanRaw || cleanRaw.length > 16000) {
     throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
   }
 
   const systemPrompt = buildReportPolishSystemPrompt({ mode, style, format, scope, scopeLabel, refine });
+  const started = Date.now();
+  const totalBudgetMs = 105000;
 
   let result = await callChatCompletion({
     userId: user.id,
@@ -827,11 +873,14 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
     systemPrompt,
     userPrompt: cleanRaw,
     expectJson: true,
-    maxTokens: 2500
+    maxTokens: 2500,
+    timeoutMs: AI_REPORT_TIMEOUT_MS,
+    signal
   });
 
   let parsed = extractJsonFromText(result.content);
-  if (!parsed?.polishedText) {
+  const remaining = totalBudgetMs - (Date.now() - started);
+  if (!parsed?.polishedText && remaining > 15000 && !signal?.aborted) {
     result = await callChatCompletion({
       userId: user.id,
       feature: "polish_report",
@@ -839,7 +888,9 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
       userPrompt: cleanRaw,
       expectJson: false,
       temperature: 0.1,
-      maxTokens: 2500
+      maxTokens: 2500,
+      timeoutMs: remaining,
+      signal
     });
     parsed = extractJsonFromText(result.content);
   }
@@ -854,138 +905,260 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
   };
 }
 
+/**
+ * Slim table rows before sending to the LLM:
+ * - In monthly assessment mode, keep ONLY non-empty week entries as `{ i, p, d }` and omit redundant progress/next fields.
+ * - Separates all-empty rows so they never consume LLM tokens.
+ */
+export function compactTableRowsForAi(rows = [], { isAssessment = false, weekCount = 4 } = {}) {
+  const safeWeekCount = Math.max(1, Math.min(6, Number(weekCount) || 4));
+  const activeRows = [];
+  const passthroughRows = [];
+
+  for (const r of Array.isArray(rows) ? rows : []) {
+    const id = String(r?.id || "").slice(0, 120);
+    const name = String(r?.name || "").trim().slice(0, 160);
+    if (!id || !name) continue;
+
+    if (isAssessment) {
+      const compactWeeks = [];
+      if (Array.isArray(r?.weeks)) {
+        r.weeks.forEach((w, idx) => {
+          if (!w || typeof w !== "object") return;
+          const wi = Number.isInteger(Number(w.i)) ? Number(w.i) : idx;
+          if (wi < 0 || wi >= safeWeekCount) return;
+          const p = String(w.p ?? w.plan ?? "").trim().slice(0, 360);
+          const d = String(w.d ?? w.done ?? "").trim().slice(0, 360);
+          if (p || d) compactWeeks.push({ i: wi, p, d });
+        });
+      }
+      if (!compactWeeks.length) {
+        passthroughRows.push({
+          id,
+          weeks: Array.from({ length: safeWeekCount }, () => ({ plan: "", done: "" }))
+        });
+      } else {
+        activeRows.push({ id, name, w: compactWeeks });
+      }
+    } else {
+      const p = String(r?.progress ?? r?.p ?? "").trim().slice(0, 900);
+      const n = String(r?.next ?? r?.n ?? "").trim().slice(0, 400);
+      const s = String(r?.status ?? r?.s ?? "").trim().slice(0, 20);
+      const hasProgress = Boolean(p && p !== "—" && p !== "-");
+      const hasNext = Boolean(n && n !== "—" && n !== "-");
+      if (!hasProgress && !hasNext) {
+        passthroughRows.push({ id, progress: p || "—", next: n || "—" });
+      } else {
+        activeRows.push({ id, name, s, p: p || "—", n: n || "—" });
+      }
+    }
+  }
+
+  return { activeRows, passthroughRows, weekCount: safeWeekCount };
+}
+
+async function runWithConcurrency(items, maxWorkers, workerFn) {
+  const results = new Array(items.length);
+  let nextIdx = 0;
+  const workerCount = Math.max(1, Math.min(maxWorkers, items.length));
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (nextIdx < items.length) {
+        const current = nextIdx;
+        nextIdx += 1;
+        results[current] = await workerFn(items[current], current);
+      }
+    })
+  );
+  return results;
+}
+
 export async function aiPolishReportTable(user, {
   rows = [],
   mode = "weekly",
   scopeLabel = "个人",
   layout = "standard", // "standard" | "assessment"
   weekLabels = [],
+  weekCount = 0,
   refine = "" // "" | "compact" | "result"
-} = {}) {
-  if (!Array.isArray(rows) || !rows.length || rows.length > 40) {
-    throw Object.assign(new Error("表格汇报项数量需在 1~40 项之间"), { code: "INVALID_INPUT" });
+} = {}, { signal = null } = {}) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 80) {
+    throw Object.assign(new Error("表格汇报项数量需在 1~80 项之间"), { code: "INVALID_INPUT" });
   }
 
   const isAssessment = mode === "monthly" && layout === "assessment";
-  const safeScope = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
-  const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
+  const inferredWeekCount = Number(weekCount) || (Array.isArray(weekLabels) && weekLabels.length ? weekLabels.length : 4);
+  const { activeRows, passthroughRows, weekCount: safeWeekCount } = compactTableRowsForAi(rows, {
+    isAssessment,
+    weekCount: inferredWeekCount
+  });
 
-  const sanitizedRows = rows.map((r) => {
-    const base = {
-      id: String(r?.id || "").slice(0, 120),
-      name: String(r?.name || "").trim().slice(0, 160),
-      status: String(r?.status || "").trim().slice(0, 20),
-      progress: String(r?.progress || "").trim().slice(0, 1200),
-      next: String(r?.next || "").trim().slice(0, 600)
-    };
-    if (isAssessment && Array.isArray(r?.weeks)) {
-      base.weeks = r.weeks.slice(0, 6).map((w) => ({
-        plan: String(w?.plan || "").trim().slice(0, 400),
-        done: String(w?.done || "").trim().slice(0, 400)
-      }));
-    }
-    return base;
-  }).filter((r) => r.id && r.name);
-
-  if (!sanitizedRows.length) {
+  if (!activeRows.length && !passthroughRows.length) {
     throw Object.assign(new Error("没有可提炼的表格内容"), { code: "INVALID_INPUT" });
   }
 
-  const refineInstruction = refine === "compact"
-    ? "精简要求：每个单元格尽量压到 1 句凝练短语（15~45字），去掉一切冗余字眼。"
-    : refine === "result"
-      ? "成果要求：优先突出已交付成果、完成数量和推进状态，结论前置。"
-      : "提炼要求：将同项目多日零散流水账压缩为适合直接填进 Excel 考核表的干练中文短句，去除重复与口语词。";
+  if (!activeRows.length) {
+    return {
+      model: "",
+      summary: "当前表格项暂无待提炼的进展文本",
+      rows: passthroughRows
+    };
+  }
 
-  const systemPrompt = isAssessment
-    ? `你是企业运营与 Excel 月报提炼助手。请把用户提供的${safeScope}${modeLabel}表格行内容提炼为干净、紧凑、可直接填进公司月报考核表的表述。
+  // Reserve a single outer concurrency slot so internal parallel chunks never exceed per-user guard
+  const inFlight = activeAiCallsByUser.get(user.id) || 0;
+  if (inFlight >= MAX_CONCURRENT_AI_PER_USER) {
+    throw Object.assign(new Error("你有多个 AI 请求正在处理中，请稍候完成后再试"), { code: "AI_RATE_LIMITED" });
+  }
+  activeAiCallsByUser.set(user.id, inFlight + 1);
+
+  try {
+    const safeScope = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
+    const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
+    const refineInstruction = refine === "compact"
+      ? "精简要求：每个单元格压到 1 句凝练短语（15~40字），去掉一切冗余过程词。"
+      : refine === "result"
+        ? "成果要求：优先突出已交付成果、量化结果和推进状态，结论前置。"
+        : "提炼要求：将多日零散流水账压缩为适合直接填进 Excel 考核表的干练中文短句，去除重复与口语词。";
+
+    const weekIndexHint = Array.isArray(weekLabels) && weekLabels.length
+      ? weekLabels.slice(0, safeWeekCount).map((lbl, idx) => `${idx}=${lbl}`).join("，")
+      : `0..${safeWeekCount - 1}`;
+
+    const systemPrompt = isAssessment
+      ? `你是企业运营与 Excel 月报提炼助手。请把用户提供的${safeScope}${modeLabel}表格行中非空周次提炼为干净、紧凑、可直接填进公司月报考核表的表述。
+输入格式：每行含 id、name 与仅包含非空周次的数组 w（元素字段 i=周次索引[${weekIndexHint}]，p=工作计划，d=完成情况）。
 规则：
-1. 严守事实边界，绝不编造不存在的数据或进度；原本为空的周次保持空字符串 ""。
+1. 严守事实边界，绝不编造不存在的数据或进度。
 2. ${refineInstruction}
-3. 严格保留输入里的每条 id 和 weeks 数组长度（共 ${Array.isArray(weekLabels) ? weekLabels.length : 4} 周：${(weekLabels || []).join(" / ")}），严禁 Markdown 符号（###、** 等）。
+3. 严格保留输入每条 id 及每个非空周次的索引 i，严禁 Markdown 符号（###、** 等）。
 4. 严格输出合法 JSON：
 {
-  "summary": "一句话概括本次提炼重点（25字内）",
+  "summary": "一句话概括提炼重点（25字内）",
   "rows": [
-    {
-      "id": "原样返回输入id",
-      "weeks": [
-        { "plan": "提炼后的该周工作计划（原为空则空串）", "done": "提炼后的该周完成情况（原为空则空串）" }
-      ]
-    }
+    { "id": "原样id", "w": [{ "i": 0, "p": "提炼后的计划", "d": "提炼后的完成情况" }] }
   ]
 }`
-    : `你是企业运营与 Excel 汇报提炼助手。请把用户提供的${safeScope}${modeLabel}表格行内容提炼为干净、紧凑、可直接填进公司工作汇报 Excel 表的表述。
+      : `你是企业运营与 Excel 汇报提炼助手。请把用户提供的${safeScope}${modeLabel}表格行内容提炼为干净、紧凑、可直接填进公司工作汇报 Excel 表的表述。
+输入格式：每行含 id、name、s(状态)、p(本期进展)、n(下阶段计划)。
 规则：
-1. 严守事实边界，绝不编造不存在的数据或完成状态；原本为 "—" 或空的计划保持 "—"。
+1. 严守事实边界，绝不编造不存在的数据或完成状态；原为 "—" 的计划保持 "—"。
 2. ${refineInstruction}
-3. 严格保留输入里的每条 id，严禁 Markdown 符号（###、** 等）。
+3. 严格保留输入每条 id，严禁 Markdown 符号（###、** 等）。
 4. 严格输出合法 JSON：
 {
-  "summary": "一句话概括本次提炼重点（25字内）",
+  "summary": "一句话概括提炼重点（25字内）",
   "rows": [
-    {
-      "id": "原样返回输入id",
-      "progress": "提炼后的本期进展与完成情况",
-      "next": "提炼后的下阶段计划（无则写 —）"
-    }
+    { "id": "原样id", "p": "提炼后的本期进展与完成情况", "n": "提炼后的下阶段计划（无则写 —）" }
   ]
 }`;
 
-  const userPrompt = JSON.stringify({ rows: sanitizedRows });
-
-  let result = await callChatCompletion({
-    userId: user.id,
-    feature: "polish_report_table",
-    systemPrompt,
-    userPrompt,
-    expectJson: true,
-    maxTokens: 3200
-  });
-
-  let parsed = extractJsonFromText(result.content);
-  if (!Array.isArray(parsed?.rows)) {
-    result = await callChatCompletion({
-      userId: user.id,
-      feature: "polish_report_table",
-      systemPrompt,
-      userPrompt,
-      expectJson: false,
-      temperature: 0.1,
-      maxTokens: 3200
-    });
-    parsed = extractJsonFromText(result.content);
-  }
-  if (!Array.isArray(parsed?.rows)) {
-    throw Object.assign(new Error("AI 表格提炼结果格式异常，请重试"), { code: "AI_PARSE_ERROR" });
-  }
-
-  const allowedIds = new Set(sanitizedRows.map((r) => r.id));
-  const outRows = [];
-  for (const r of parsed.rows) {
-    const id = String(r?.id || "");
-    if (!allowedIds.has(id)) continue;
-    if (isAssessment) {
-      const weeks = Array.isArray(r?.weeks)
-        ? r.weeks.slice(0, 6).map((w) => ({
-            plan: normalizeAiText(w?.plan || "", { stripMarkdown: true }),
-            done: normalizeAiText(w?.done || "", { stripMarkdown: true })
-          }))
-        : [];
-      outRows.push({ id, weeks });
-    } else {
-      outRows.push({
-        id,
-        progress: normalizeAiText(r?.progress || "", { stripMarkdown: true }),
-        next: normalizeAiText(r?.next || "—", { stripMarkdown: true }) || "—"
-      });
+    const batchSize = isAssessment ? 6 : 8;
+    const chunks = [];
+    for (let i = 0; i < activeRows.length; i += batchSize) {
+      chunks.push(activeRows.slice(i, i + batchSize));
     }
-  }
 
-  return {
-    model: result.model,
-    summary: normalizeAiText(parsed.summary || "已完成表格内容提炼去重", { stripMarkdown: true }),
-    rows: outRows
-  };
+    const totalStart = Date.now();
+    const totalDeadlineAt = totalStart + 105000;
+
+    const processChunk = async (chunk) => {
+      const userPrompt = JSON.stringify({ rows: chunk });
+      const callOnce = async (expectJson, temperature) => {
+        const remaining = totalDeadlineAt - Date.now();
+        if (remaining < 6000) {
+          throw Object.assign(new Error("AI 表格提炼超时，请稍后重试"), { code: "AI_UPSTREAM_ERROR", isTimeout: true });
+        }
+        return callChatCompletion({
+          userId: user.id,
+          feature: "polish_report_table",
+          systemPrompt,
+          userPrompt,
+          expectJson,
+          temperature,
+          maxTokens: 2200,
+          bypassLimit: true,
+          timeoutMs: Math.min(AI_TABLE_BATCH_TIMEOUT_MS, remaining),
+          signal
+        });
+      };
+
+      let result;
+      try {
+        result = await callOnce(true, 0.2);
+      } catch (err) {
+        if (signal?.aborted || err?.code === "CLIENT_ABORTED") throw err;
+        // One automatic retry on transient timeout/upstream hiccup if enough time budget remains
+        if ((totalDeadlineAt - Date.now()) > 18000) {
+          result = await callOnce(true, 0.15);
+        } else {
+          throw err;
+        }
+      }
+
+      let parsed = extractJsonFromText(result.content);
+      if (!Array.isArray(parsed?.rows) && (totalDeadlineAt - Date.now()) > 15000 && !signal?.aborted) {
+        result = await callOnce(false, 0.1);
+        parsed = extractJsonFromText(result.content);
+      }
+      if (!Array.isArray(parsed?.rows)) {
+        throw Object.assign(new Error("AI 表格提炼结果格式异常，请重试"), { code: "AI_PARSE_ERROR" });
+      }
+
+      const chunkAllowedIds = new Set(chunk.map((r) => r.id));
+      const chunkOut = [];
+      for (const r of parsed.rows) {
+        const id = String(r?.id || "");
+        if (!chunkAllowedIds.has(id)) continue;
+        if (isAssessment) {
+          const fullWeeks = Array.from({ length: safeWeekCount }, () => ({ plan: "", done: "" }));
+          const rawWeeks = Array.isArray(r?.w) ? r.w : (Array.isArray(r?.weeks) ? r.weeks : []);
+          rawWeeks.forEach((w, idx) => {
+            if (!w || typeof w !== "object") return;
+            const wi = Number.isInteger(Number(w.i)) ? Number(w.i) : idx;
+            if (wi < 0 || wi >= safeWeekCount) return;
+            fullWeeks[wi] = {
+              plan: normalizeAiText(w.p ?? w.plan ?? "", { stripMarkdown: true }),
+              done: normalizeAiText(w.d ?? w.done ?? "", { stripMarkdown: true })
+            };
+          });
+          chunkOut.push({ id, weeks: fullWeeks });
+        } else {
+          chunkOut.push({
+            id,
+            progress: normalizeAiText(r?.p ?? r?.progress ?? "", { stripMarkdown: true }),
+            next: normalizeAiText(r?.n ?? r?.next ?? "—", { stripMarkdown: true }) || "—"
+          });
+        }
+      }
+
+      return {
+        model: result.model,
+        summary: normalizeAiText(parsed.summary || "", { stripMarkdown: true }),
+        rows: chunkOut
+      };
+    };
+
+    const batchResults = await runWithConcurrency(chunks, 3, processChunk);
+    const outRows = [...passthroughRows];
+    let model = "";
+    let summary = "";
+
+    for (const br of batchResults) {
+      if (!model && br.model) model = br.model;
+      if (!summary && br.summary) summary = br.summary;
+      outRows.push(...br.rows);
+    }
+
+    return {
+      model,
+      summary: summary || `已完成 ${activeRows.length} 项表格内容提炼去重`,
+      rows: outRows
+    };
+  } finally {
+    const cur = activeAiCallsByUser.get(user.id) || 1;
+    if (cur <= 1) activeAiCallsByUser.delete(user.id);
+    else activeAiCallsByUser.set(user.id, cur - 1);
+  }
 }
 

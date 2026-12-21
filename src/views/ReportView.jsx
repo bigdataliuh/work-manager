@@ -587,20 +587,34 @@ export function ReportView({
       if (viewMode === "excel") {
         const currentLayout = mode === "monthly" ? excelLayout : "standard";
         const isAssessment = mode === "monthly" && currentLayout === "assessment" && source.weekBuckets.length > 0;
-        const payloadRows = rows.slice(0, 40).map((row) => ({
-          id: row.id,
-          name: row.name,
-          status: row.status,
-          progress: row.progressText,
-          next: row.nextText,
-          ...(isAssessment ? { weeks: row.weeks } : {})
-        }));
+        const maxRows = 80;
+        const slicedRows = rows.slice(0, maxRows);
+        const payloadRows = slicedRows.map((row) => {
+          if (isAssessment) {
+            // Only transmit non-empty week cells so the LLM doesn't waste tokens on blank weeks
+            const compactWeeks = [];
+            (row.weeks || []).forEach((w, idx) => {
+              const p = String(w?.plan || "").trim();
+              const d = String(w?.done || "").trim();
+              if (p || d) compactWeeks.push({ i: idx, p, d });
+            });
+            return { id: row.id, name: row.name, weeks: compactWeeks };
+          }
+          return {
+            id: row.id,
+            name: row.name,
+            status: row.status,
+            progress: row.progressText,
+            next: row.nextText
+          };
+        });
         const res = await aiPolishReportTable({
           rows: payloadRows,
           mode,
           scopeLabel,
           layout: currentLayout,
-          weekLabels: source.weekBuckets.map((b) => `${b.label}(${b.shortRange})`),
+          weekCount: isAssessment ? source.weekBuckets.length : 0,
+          weekLabels: isAssessment ? source.weekBuckets.map((b) => `${b.label}(${b.shortRange})`) : [],
           refine: refineDirective
         }, { signal: controller.signal });
 
@@ -618,7 +632,11 @@ export function ReportView({
         });
         setShowAiVersion(true);
         setEditedCells({});
-        onToast?.("AI 已提炼填入表格，可随时切回「原始汇总」对照");
+        onToast?.(
+          rows.length > maxRows
+            ? `AI 已提炼前 ${maxRows} 行填入表格，可随时切回「原始汇总」对照`
+            : "AI 已提炼填入表格，可随时切回「原始汇总」对照"
+        );
       } else {
         const aiCfg = TONE_TO_AI_PARAMS[tone] || TONE_TO_AI_PARAMS.chat;
         const res = await aiPolishReport({

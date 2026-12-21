@@ -65,8 +65,8 @@ import {
 } from "./task-repository.js";
 
 const MAX_TOOL_ROUNDS = 5;
-const AGENT_FIRST_BYTE_TIMEOUT_MS = 20000;
-const AGENT_ROUND_TIMEOUT_MS = 55000;
+const AGENT_FIRST_BYTE_TIMEOUT_MS = 35000;
+const AGENT_ROUND_TIMEOUT_MS = 85000;
 const MAX_HISTORY_MESSAGES = 14;
 const MAX_CONCURRENT_AGENT_STREAMS = 2;
 const activeAgentStreamsByUser = new Map();

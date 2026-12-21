@@ -1738,30 +1738,54 @@ app.post("/api/ai/agent/proposals/:messageId/:proposalId/reject", requireAuth, a
   }
 });
 
+function attachClientDisconnectSignal(response) {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!response.writableEnded) controller.abort();
+  };
+  response.on("close", onClose);
+  return {
+    signal: controller.signal,
+    cleanup: () => response.off("close", onClose)
+  };
+}
+
 app.post("/api/ai/breakdown", requireAuth, async (request, response, next) => {
+  const { signal, cleanup } = attachClientDisconnectSignal(response);
   try {
-    const result = await aiBreakdownTask(request.user, request.body || {});
-    response.json(result);
+    const result = await aiBreakdownTask(request.user, request.body || {}, { signal });
+    if (!response.writableEnded) response.json(result);
   } catch (error) {
+    if (error?.code === "CLIENT_ABORTED" || response.writableEnded) return;
     handleAiError(error, response, next);
+  } finally {
+    cleanup();
   }
 });
 
 app.post("/api/ai/polish-report", requireAuth, async (request, response, next) => {
+  const { signal, cleanup } = attachClientDisconnectSignal(response);
   try {
-    const result = await aiPolishReport(request.user, request.body || {});
-    response.json(result);
+    const result = await aiPolishReport(request.user, request.body || {}, { signal });
+    if (!response.writableEnded) response.json(result);
   } catch (error) {
+    if (error?.code === "CLIENT_ABORTED" || response.writableEnded) return;
     handleAiError(error, response, next);
+  } finally {
+    cleanup();
   }
 });
 
 app.post("/api/ai/polish-report-table", requireAuth, async (request, response, next) => {
+  const { signal, cleanup } = attachClientDisconnectSignal(response);
   try {
-    const result = await aiPolishReportTable(request.user, request.body || {});
-    response.json(result);
+    const result = await aiPolishReportTable(request.user, request.body || {}, { signal });
+    if (!response.writableEnded) response.json(result);
   } catch (error) {
+    if (error?.code === "CLIENT_ABORTED" || response.writableEnded) return;
     handleAiError(error, response, next);
+  } finally {
+    cleanup();
   }
 });
 

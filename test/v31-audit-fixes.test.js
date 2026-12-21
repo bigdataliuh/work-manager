@@ -11,6 +11,7 @@ import {
 import {
   AI_PROVIDER_PRESETS,
   buildReportPolishSystemPrompt,
+  compactTableRowsForAi,
   extractJsonFromText,
   validateSafeAiBaseUrl
 } from "../server/ai-service.js";
@@ -1026,5 +1027,49 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.match(clip.html, /rowspan="2"/);
     assert.match(clip.html, /colspan="2"/);
     assert.match(clip.tsv, /第一周\(12\.1-12\.6\)-工作计划/);
+  });
+
+  test("compactTableRowsForAi strips empty weeks and separates passthrough rows cleanly", () => {
+    const res = compactTableRowsForAi([
+      {
+        id: "r1",
+        name: "大报恩寺智能馆长",
+        weeks: [
+          { plan: "", done: "" },
+          { plan: "踩点", done: "完成" },
+          { plan: "", done: "" },
+          { plan: "批量采集", done: "推进中" }
+        ]
+      },
+      {
+        id: "r_empty",
+        name: "空白行",
+        weeks: [{ plan: "", done: "" }, { plan: "", done: "" }]
+      },
+      {
+        id: "r_compact",
+        name: "已压缩格式",
+        weeks: [{ i: 3, p: "周四计划", d: "已完成" }]
+      }
+    ], { isAssessment: true, weekCount: 5 });
+
+    assert.equal(res.weekCount, 5);
+    assert.equal(res.activeRows.length, 2);
+    assert.deepEqual(res.activeRows[0].w, [
+      { i: 1, p: "踩点", d: "完成" },
+      { i: 3, p: "批量采集", d: "推进中" }
+    ]);
+    assert.deepEqual(res.activeRows[1].w, [{ i: 3, p: "周四计划", d: "已完成" }]);
+    assert.equal(res.passthroughRows.length, 1);
+    assert.equal(res.passthroughRows[0].id, "r_empty");
+    assert.equal(res.passthroughRows[0].weeks.length, 5);
+
+    const std = compactTableRowsForAi([
+      { id: "s1", name: "正常任务", status: "推进中", progress: "完成接口开发", next: "联调" },
+      { id: "s2", name: "空任务", status: "待启动", progress: "—", next: "—" }
+    ], { isAssessment: false });
+    assert.equal(std.activeRows.length, 1);
+    assert.equal(std.passthroughRows.length, 1);
+    assert.equal(std.passthroughRows[0].id, "s2");
   });
 });

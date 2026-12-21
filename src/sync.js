@@ -1,7 +1,8 @@
 export const DEFAULT_WORKSPACE_ID = "primary";
 
-const DEFAULT_TIMEOUT_MS = 20000;
-const AI_TIMEOUT_MS = 45000;
+const DEFAULT_TIMEOUT_MS = 25000;
+const HEAVY_QUERY_TIMEOUT_MS = 45000;
+const AI_TIMEOUT_MS = 115000;
 let unauthorizedHandler = null;
 
 export function setUnauthorizedHandler(fn) {
@@ -173,7 +174,10 @@ export async function getTeamReport({
   if (weekEnd) params.set("weekEnd", weekEnd);
   if (monthStart) params.set("monthStart", monthStart);
   if (monthEnd) params.set("monthEnd", monthEnd);
-  return request(`/team/report?${params.toString()}`, { signal: extraOptions?.signal ?? signal });
+  return request(`/team/report?${params.toString()}`, {
+    signal: extraOptions?.signal ?? signal,
+    timeoutMs: extraOptions?.timeoutMs ?? HEAVY_QUERY_TIMEOUT_MS
+  });
 }
 
 // ---- Departments & Cross-department Projects ----
@@ -278,7 +282,10 @@ export async function getLeadershipDashboard({ today, departmentId, signal } = {
   if (today) params.set("today", today);
   if (departmentId) params.set("departmentId", String(departmentId));
   const query = params.toString();
-  return request(`/analytics/leadership${query ? `?${query}` : ""}`, { signal: extraOptions?.signal ?? signal });
+  return request(`/analytics/leadership${query ? `?${query}` : ""}`, {
+    signal: extraOptions?.signal ?? signal,
+    timeoutMs: extraOptions?.timeoutMs ?? HEAVY_QUERY_TIMEOUT_MS
+  });
 }
 
 // ---- Cross-workspace Collaboration & Task Comments ----
