@@ -151,7 +151,7 @@ function KbVisibilityBadge({ doc }) {
   if (doc.scopeType === "department") {
     return (
       <span className="kb-scope-pill department">
-        <Icon.Building size={11} /> {doc.majorDepartmentName ? `${doc.majorDepartmentName}公开` : "本大部门公开"}
+        <Icon.Building size={11} /> {doc.majorDepartmentName ? `${doc.majorDepartmentName}公开` : "本部门公开"}
       </span>
     );
   }
@@ -311,11 +311,11 @@ function KbDocModal({
       return;
     }
     if (scopeType === "department" && !majorDeptId && !actorMajorDeptId) {
-      onToast?.("当前账号未归属大部门，请选择其他可见范围", "warning");
+      onToast?.("当前账号未归属部门，请选择其他可见范围", "warning");
       return;
     }
     if (scopeType === "custom" && selectedDeptIds.length === 0 && selectedUserIds.length === 0) {
-      onToast?.("自定义共享请至少选择一个大部门或一位同事", "warning");
+      onToast?.("自定义共享请至少选择一个部门或一位同事", "warning");
       return;
     }
 
@@ -362,10 +362,10 @@ function KbDocModal({
     },
     {
       key: "department",
-      title: "大部门公开",
+      title: "部门公开",
       desc: ownMajorDept
-        ? `归入「${ownMajorDept.name}知识库」，本大部门及下属团队可见`
-        : (isSuperAdmin ? "选择归属的大部门知识库，仅该大部门全员可见" : "当前账号暂未分配大部门"),
+        ? `归入「${ownMajorDept.name}知识库」，本部门及下属团队可见`
+        : (isSuperAdmin ? "选择归属的部门知识库，仅该部门全员可见" : "当前账号暂未分配部门"),
       icon: <Icon.Building size={16} />,
       disabled: !canSelectDeptScope
     },
@@ -378,7 +378,7 @@ function KbDocModal({
     {
       key: "custom",
       title: "自定义共享",
-      desc: "精确指定可查看的大部门或同事，灵活跨部门定向共享",
+      desc: "精确指定可查看的部门或同事，灵活跨部门定向共享",
       icon: <Icon.Share2 size={16} />
     }
   ];
@@ -550,7 +550,7 @@ function KbDocModal({
 
         {scopeType === "department" && isSuperAdmin && majorDepartments.length > 0 ? (
           <div className="field" style={{ marginBottom: 0 }}>
-            <label className="field-label" htmlFor="kb-major-dept-select">归属大部门知识库</label>
+            <label className="field-label" htmlFor="kb-major-dept-select">归属部门知识库</label>
             <CustomSelect
               id="kb-major-dept-select"
               value={majorDeptId}
@@ -560,7 +560,7 @@ function KbDocModal({
                 label: d.name,
                 sub: d.subDeptNames?.length ? `含 ${d.subDeptNames.join("、")}` : undefined
               }))}
-              ariaLabel="选择归属大部门"
+              ariaLabel="选择归属部门"
             />
           </div>
         ) : null}
@@ -569,7 +569,7 @@ function KbDocModal({
           <div className="kb-acl-box">
             <div className="kb-acl-section">
               <div className="kb-acl-title">
-                <Icon.Building size={13} /> 指定可见大部门（已选 {selectedDeptIds.length} 个）
+                <Icon.Building size={13} /> 指定可见部门（已选 {selectedDeptIds.length} 个）
               </div>
               <div className="kb-acl-dept-chips">
                 {majorDepartments.map((dept) => {
@@ -804,7 +804,7 @@ export function KnowledgeView({
 
   const tierTabs = [
     { key: "company", label: "公司知识库", sub: "全员公开制度与公共资料", count: counts.company || 0, icon: <Icon.Globe size={15} /> },
-    { key: "department", label: "部门知识库", sub: "大部门沉淀与部门内共享", count: counts.department || 0, icon: <Icon.Building size={15} /> },
+    { key: "department", label: "部门知识库", sub: "部门沉淀与部门内共享", count: counts.department || 0, icon: <Icon.Building size={15} /> },
     { key: "personal", label: "个人知识库", sub: "个人私密与我发起的分享", count: counts.personal || 0, icon: <Icon.Lock size={15} /> },
     { key: "shared", label: "共享给我", sub: "同事或部门定向分享给你", count: counts.shared || 0, icon: <Icon.Share2 size={15} /> }
   ];
@@ -817,8 +817,8 @@ export function KnowledgeView({
     department: {
       title: activeMajorDept ? `「${activeMajorDept.name}」知识库暂无文档` : "部门知识库暂无文档",
       desc: activeMajorDept
-        ? "由本大部门成员共同维护，上传的方案、SOP、复盘资料仅本大部门及下属团队可见。"
-        : "你当前尚未归属具体大部门，可以先使用公司知识库或个人知识库。"
+        ? "由本部门成员共同维护，上传的方案、SOP、复盘资料仅本部门及下属团队可见。"
+        : "你当前尚未归属具体部门，可以先使用公司知识库或个人知识库。"
     },
     personal: {
       title: "个人知识库还是空的",
@@ -826,7 +826,7 @@ export function KnowledgeView({
     },
     shared: {
       title: "暂无定向共享给你的文档",
-      desc: "当同事将文档设置为「自定义共享」并勾选你或你所在大部门时，会出现在这里。"
+      desc: "当同事将文档设置为「自定义共享」并勾选你或你所在部门时，会出现在这里。"
     }
   }[scope];
 
@@ -879,7 +879,7 @@ export function KnowledgeView({
             <div className="kb-dept-bar-head">
               <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 12.5, fontWeight: 600 }}>
                 <Icon.Building size={14} style={{ color: "var(--accent)" }} />
-                <span>{isSuperAdmin ? "大部门知识库目录（按一级大部门归口）" : "所属大部门知识库"}</span>
+                <span>{isSuperAdmin ? "部门知识库目录" : "所属部门知识库"}</span>
               </div>
               {activeMajorDept?.subDeptNames?.length ? (
                 <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
@@ -894,7 +894,7 @@ export function KnowledgeView({
                   className={`pill-btn ${selectedMajorDeptId === null ? "active" : ""}`}
                   onClick={() => setSelectedMajorDeptId(null)}
                 >
-                  全部大部门 ({counts.department || 0})
+                  全部部门 ({counts.department || 0})
                 </button>
               ) : null}
               {majorDepartments

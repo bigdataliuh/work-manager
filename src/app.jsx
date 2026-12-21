@@ -2254,7 +2254,7 @@ function App() {
         : `已加入 ${projects.length} 个项目组`
     },
     report: { title: "工作汇报", sub: "日报 / 周报 / 月报 · 按项目归并 · Excel 表格导出与 AI 润色" },
-    kb: { title: "知识库", sub: "公司 / 大部门 / 个人三级沉淀 · 灵活可见范围 · AI 助手直接调用问答" },
+    kb: { title: "知识库", sub: "公司 / 部门 / 个人三级沉淀 · 灵活可见范围 · AI 助手直接调用问答" },
     team: { title: "团队总览", sub: isSuperAdmin ? "全公司成员负荷、阻塞与风险穿透" : `${currentUser.departmentName || "本部门"}成员负荷与进展` },
     archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
     settings: { title: "设置中心", sub: isSuperAdmin ? "账号安全、钉钉推送、AI 助手与数据容灾" : "账号安全、钉钉推送与个人偏好" }

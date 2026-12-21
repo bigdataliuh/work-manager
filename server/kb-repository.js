@@ -510,7 +510,7 @@ function normalizeScopeInput({ actor, departments, scopeType, majorDepartmentId,
     } else if (actorMajorDeptId && validMajorIds.has(actorMajorDeptId)) {
       resolvedMajorDeptId = actorMajorDeptId;
     } else {
-      throw Object.assign(new Error("你尚未归属具体大部门，请选择全员公开、个人私密或自定义共享"), { code: "NO_DEPARTMENT" });
+      throw Object.assign(new Error("你尚未归属具体部门，请选择全员公开、个人私密或自定义共享"), { code: "NO_DEPARTMENT" });
     }
   } else if (cleanScope === "custom") {
     const rawDepts = Array.isArray(sharedDepartmentIds) ? sharedDepartmentIds : [];
@@ -526,7 +526,7 @@ function normalizeScopeInput({ actor, departments, scopeType, majorDepartmentId,
       if (Number.isInteger(uid) && uid > 0 && uid !== Number(actor.id)) userSet.add(uid);
     }
     if (!deptSet.size && !userSet.size) {
-      throw Object.assign(new Error("自定义共享请至少选择一个大部门或一位同事"), { code: "EMPTY_CUSTOM_ACL" });
+      throw Object.assign(new Error("自定义共享请至少选择一个部门或一位同事"), { code: "EMPTY_CUSTOM_ACL" });
     }
     aclDepts.push(...deptSet);
     aclUsers.push(...userSet);
@@ -546,7 +546,7 @@ function buildMetaCardBuffer(doc) {
     `原始文件名：${doc.fileName}`,
     `文件格式：${doc.fileExt || "未知"}`,
     `知识归属：${doc.scopeLabel || doc.scopeType}`,
-    doc.majorDepartmentName ? `所属大部门：${doc.majorDepartmentName}` : "",
+    doc.majorDepartmentName ? `所属部门：${doc.majorDepartmentName}` : "",
     doc.ownerName ? `上传人：${doc.ownerName}` : "",
     doc.tags ? `关键词标签：${doc.tags}` : "",
     doc.description ? `内容说明：\n${doc.description}` : "",

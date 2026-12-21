@@ -504,7 +504,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       type: "function",
       function: {
         name: "search_knowledge_base",
-        description: "检索公司知识库、大部门知识库、个人知识库及定向共享给当前用户的文档（如财务报销制度、行政流程、公司介绍与资质、部门技术/业务资料、个人沉淀笔记与附件等）。凡用户询问公司制度、流程、文档资料、历史方案或某份文件在哪里时，必须优先调用本工具。服务端严格按用户权限过滤，绝不泄露无权文档。",
+        description: "检索公司知识库、部门知识库、个人知识库及定向共享给当前用户的文档（如财务报销制度、行政流程、公司介绍与资质、部门技术/业务资料、个人沉淀笔记与附件等）。凡用户询问公司制度、流程、文档资料、历史方案或某份文件在哪里时，必须优先调用本工具。服务端严格按用户权限过滤，绝不泄露无权文档。",
         parameters: {
           type: "object",
           properties: {
@@ -512,9 +512,9 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
             scope: {
               type: "string",
               enum: ["all", "company", "department", "personal", "shared"],
-              description: "检索范围：all=全部有权查看的知识库（默认）；company=仅公司知识库；department=仅大部门知识库；personal=仅本人个人知识库；shared=仅他人定向共享给我的文档"
+              description: "检索范围：all=全部有权查看的知识库（默认）；company=仅公司知识库；department=仅部门知识库；personal=仅本人个人知识库；shared=仅他人定向共享给我的文档"
             },
-            departmentId: { type: "number", description: "可选，限定某一级大部门 ID（仅本人有权查看该部门时生效）" },
+            departmentId: { type: "number", description: "可选，限定某一部门 ID（仅本人有权查看该部门时生效）" },
             topK: { type: "number", description: "返回最相关片段数（1~10，默认 6）" }
           },
           required: ["query"]
