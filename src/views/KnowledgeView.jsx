@@ -171,16 +171,9 @@ function KbIndexStatusBadge({ doc, onRetry, retrying }) {
     );
   }
   const status = doc.indexStatus || "pending";
+  // Silent when ready — only surface transitional or failure states so the list stays clean
   if (status === "ready") {
-    return (
-      <span
-        className={`kb-status-pill ${doc.indexMode === "meta_card" ? "meta" : "ready"}`}
-        title={doc.indexMode === "meta_card" ? "原文件已保存，元数据索引卡片已入库供 AI 检索" : "文档全文已完成百炼 RAG 解析，AI 助手可直接问答"}
-      >
-        <Icon.Sparkles size={11} />
-        {doc.indexMode === "meta_card" ? "AI 可检索" : "AI 全文可答"}
-      </span>
-    );
+    return null;
   }
   if (status === "pending" || status === "parsing" || status === "indexing") {
     const label = status === "indexing" ? "写入索引中…" : "AI 解析中…";
@@ -2178,7 +2171,6 @@ export function KnowledgeView({
                       <tr>
                         <th>文档名称</th>
                         <th style={{ width: 132 }}>可见范围</th>
-                        <th style={{ width: 122 }}>AI 状态</th>
                         <th style={{ width: 168 }}>大小 / 更新</th>
                         <th style={{ width: 176, textAlign: "right" }}>操作</th>
                       </tr>
@@ -2215,6 +2207,11 @@ export function KnowledgeView({
                                         <Icon.Folder size={10} /> {doc.folderName}
                                       </span>
                                     ) : null}
+                                    <KbIndexStatusBadge
+                                      doc={doc}
+                                      onRetry={handleRetryIndex}
+                                      retrying={retryingIds.has(doc.id)}
+                                    />
                                   </div>
                                   {(doc.description || tagList.length > 0) ? (
                                     <div className="kb-table-sub-line">
@@ -2236,13 +2233,6 @@ export function KnowledgeView({
                             </td>
                             <td>
                               <KbVisibilityBadge doc={doc} compact />
-                            </td>
-                            <td>
-                              <KbIndexStatusBadge
-                                doc={doc}
-                                onRetry={handleRetryIndex}
-                                retrying={retryingIds.has(doc.id)}
-                              />
                             </td>
                             <td>
                               <div className="kb-table-meta-col tabular">
@@ -2268,8 +2258,8 @@ export function KnowledgeView({
                                 {!doc.isArchived ? (
                                   <button
                                     type="button"
-                                    className="btn btn-ai-subtle btn-xs"
-                                    title="向 AI 助手提问这篇文档"
+                                    className="btn btn-kb-ai btn-xs"
+                                    title={doc.indexStatus === "ready" ? "AI 已就绪，点击针对这篇文档提问" : "向 AI 助手提问这篇文档"}
                                     onClick={() => onAskAi?.(`请结合知识库文档《${doc.title}》回答：`, { autoSend: false, newChat: true })}
                                   >
                                     <Icon.Sparkles size={12} /> 问AI
@@ -2380,7 +2370,7 @@ export function KnowledgeView({
                         {!doc.isArchived ? (
                           <button
                             type="button"
-                            className="btn btn-ai-subtle btn-sm"
+                            className="btn btn-kb-ai btn-sm"
                             onClick={() => onAskAi?.(`请结合知识库文档《${doc.title}》回答：`, { autoSend: false, newChat: true })}
                           >
                             <Icon.Sparkles size={13} /> 问 AI
