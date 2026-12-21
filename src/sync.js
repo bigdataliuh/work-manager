@@ -449,17 +449,66 @@ export async function testAdminKbConfig() {
   return request("/admin/kb-config/test", { method: "POST", timeoutMs: AI_TIMEOUT_MS });
 }
 
-export async function listKbDocuments({ scope = "all", majorDepartmentId = null, query = "", fileGroup = "all" } = {}) {
+export async function listKbDocuments({
+  scope = "all",
+  majorDepartmentId = null,
+  folderId = null,
+  query = "",
+  fileGroup = "all",
+  onlyMine = false,
+  archived = false,
+  sortBy = "updated_desc",
+  page = 1,
+  pageSize = 20
+} = {}) {
   const params = new URLSearchParams();
   if (scope) params.set("scope", scope);
-  if (majorDepartmentId) params.set("majorDepartmentId", String(majorDepartmentId));
+  if (majorDepartmentId !== null && majorDepartmentId !== undefined && majorDepartmentId !== "") {
+    params.set("majorDepartmentId", String(majorDepartmentId));
+  }
+  if (folderId !== null && folderId !== undefined && folderId !== "") {
+    params.set("folderId", String(folderId));
+  }
   if (query) params.set("query", query);
   if (fileGroup && fileGroup !== "all") params.set("fileGroup", fileGroup);
+  if (onlyMine) params.set("onlyMine", "1");
+  if (archived) params.set("archived", "1");
+  if (sortBy && sortBy !== "updated_desc") params.set("sortBy", sortBy);
+  if (page && Number(page) > 1) params.set("page", String(page));
+  if (pageSize) params.set("pageSize", String(pageSize));
   const qs = params.toString();
   return request(`/kb/documents${qs ? `?${qs}` : ""}`);
 }
 
-export async function uploadKbDocument(file, meta = {}, { signal } = {}) {
+export async function listKbFolders({ scope = "department", majorDepartmentId = null } = {}) {
+  const params = new URLSearchParams();
+  if (scope) params.set("scope", scope);
+  if (majorDepartmentId) params.set("majorDepartmentId", String(majorDepartmentId));
+  const json = await request(`/kb/folders?${params.toString()}`);
+  return json.folders || [];
+}
+
+export async function createKbFolder({ scopeType, majorDepartmentId = null, parentId = null, name }) {
+  const json = await request("/kb/folders", {
+    method: "POST",
+    body: JSON.stringify({ scopeType, majorDepartmentId, parentId, name })
+  });
+  return json.folder;
+}
+
+export async function renameKbFolder(folderId, name) {
+  const json = await request(`/kb/folders/${encodeURIComponent(folderId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ name })
+  });
+  return json.folder;
+}
+
+export async function deleteKbFolder(folderId) {
+  return request(`/kb/folders/${encodeURIComponent(folderId)}`, { method: "DELETE" });
+}
+
+async function sendKbBinaryUpload(path, file, metaPayload, { signal } = {}) {
   const controller = new AbortController();
   let timedOut = false;
   const onExternalAbort = () => controller.abort();
@@ -472,22 +521,10 @@ export async function uploadKbDocument(file, meta = {}, { signal } = {}) {
     controller.abort();
   }, 120000);
 
-  const metaPayload = {
-    fileName: meta.fileName || file?.name || "document",
-    mimeType: meta.mimeType || file?.type || "application/octet-stream",
-    title: meta.title || "",
-    description: meta.description || "",
-    tags: meta.tags || "",
-    scopeType: meta.scopeType || "personal",
-    majorDepartmentId: meta.majorDepartmentId ?? null,
-    sharedDepartmentIds: Array.isArray(meta.sharedDepartmentIds) ? meta.sharedDepartmentIds : [],
-    sharedUserIds: Array.isArray(meta.sharedUserIds) ? meta.sharedUserIds : []
-  };
-
   let response;
   let payload = null;
   try {
-    response = await fetch(`${getApiBase()}/kb/documents/upload`, {
+    response = await fetch(`${getApiBase()}${path}`, {
       method: "POST",
       credentials: "include",
       signal: controller.signal,
@@ -532,10 +569,51 @@ export async function uploadKbDocument(file, meta = {}, { signal } = {}) {
   return payload?.document || payload;
 }
 
+export async function uploadKbDocument(file, meta = {}, { signal } = {}) {
+  const metaPayload = {
+    fileName: meta.fileName || file?.name || "document",
+    mimeType: meta.mimeType || file?.type || "application/octet-stream",
+    title: meta.title || "",
+    description: meta.description || "",
+    tags: meta.tags || "",
+    scopeType: meta.scopeType || "personal",
+    ...(meta.majorDepartmentId !== undefined ? { majorDepartmentId: meta.majorDepartmentId } : {}),
+    folderId: meta.folderId ?? null,
+    sharedDepartmentIds: Array.isArray(meta.sharedDepartmentIds) ? meta.sharedDepartmentIds : [],
+    sharedUserIds: Array.isArray(meta.sharedUserIds) ? meta.sharedUserIds : []
+  };
+  return sendKbBinaryUpload("/kb/documents/upload", file, metaPayload, { signal });
+}
+
+export async function replaceKbDocumentVersion(documentId, file, meta = {}, { signal } = {}) {
+  const metaPayload = {
+    fileName: meta.fileName || file?.name || "document",
+    mimeType: meta.mimeType || file?.type || "application/octet-stream",
+    ...(meta.title !== undefined ? { title: meta.title } : {}),
+    ...(meta.description !== undefined ? { description: meta.description } : {}),
+    ...(meta.tags !== undefined ? { tags: meta.tags } : {})
+  };
+  return sendKbBinaryUpload(`/kb/documents/${encodeURIComponent(documentId)}/version`, file, metaPayload, { signal });
+}
+
 export async function updateKbDocument(documentId, patch) {
   const json = await request(`/kb/documents/${encodeURIComponent(documentId)}`, {
     method: "PATCH",
     body: JSON.stringify(patch || {})
+  });
+  return json.document;
+}
+
+export async function archiveKbDocument(documentId) {
+  const json = await request(`/kb/documents/${encodeURIComponent(documentId)}/archive`, {
+    method: "POST"
+  });
+  return json.document;
+}
+
+export async function restoreKbDocument(documentId) {
+  const json = await request(`/kb/documents/${encodeURIComponent(documentId)}/restore`, {
+    method: "POST"
   });
   return json.document;
 }

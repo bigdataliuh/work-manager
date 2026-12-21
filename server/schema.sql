@@ -253,6 +253,25 @@ CREATE TABLE IF NOT EXISTS app_state (
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 
+CREATE TABLE IF NOT EXISTS kb_folders (
+  id INT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+  scope_type VARCHAR(20) NOT NULL,
+  major_department_id INT UNSIGNED NULL DEFAULT NULL,
+  owner_user_id INT UNSIGNED NULL DEFAULT NULL,
+  parent_id INT UNSIGNED NULL DEFAULT NULL,
+  name VARCHAR(80) NOT NULL,
+  sort_order INT NOT NULL DEFAULT 0,
+  created_by INT UNSIGNED NOT NULL,
+  created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_kb_folders_scope_dept (scope_type, major_department_id, parent_id, sort_order),
+  INDEX idx_kb_folders_owner (scope_type, owner_user_id, parent_id, sort_order),
+  CONSTRAINT fk_kb_folder_dept FOREIGN KEY (major_department_id) REFERENCES departments(id) ON DELETE CASCADE,
+  CONSTRAINT fk_kb_folder_owner FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+  CONSTRAINT fk_kb_folder_parent FOREIGN KEY (parent_id) REFERENCES kb_folders(id) ON DELETE SET NULL,
+  CONSTRAINT fk_kb_folder_creator FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
 CREATE TABLE IF NOT EXISTS kb_documents (
   id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
   title VARCHAR(200) NOT NULL,
@@ -266,7 +285,12 @@ CREATE TABLE IF NOT EXISTS kb_documents (
   storage_key VARCHAR(255) NOT NULL,
   scope_type VARCHAR(20) NOT NULL DEFAULT 'personal',
   major_department_id INT UNSIGNED NULL DEFAULT NULL,
+  folder_id INT UNSIGNED NULL DEFAULT NULL,
   owner_user_id INT UNSIGNED NOT NULL,
+  updated_by_user_id INT UNSIGNED NULL DEFAULT NULL,
+  version_no INT UNSIGNED NOT NULL DEFAULT 1,
+  is_archived TINYINT(1) NOT NULL DEFAULT 0,
+  archived_at TIMESTAMP NULL DEFAULT NULL,
   index_mode VARCHAR(20) NOT NULL DEFAULT 'native',
   bailian_file_id VARCHAR(128) NULL DEFAULT NULL,
   bailian_job_id VARCHAR(128) NULL DEFAULT NULL,
@@ -275,10 +299,13 @@ CREATE TABLE IF NOT EXISTS kb_documents (
   created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   INDEX idx_kb_scope_dept (scope_type, major_department_id, updated_at),
+  INDEX idx_kb_archived_scope (is_archived, scope_type, major_department_id, updated_at),
+  INDEX idx_kb_folder (folder_id, is_archived, updated_at),
   INDEX idx_kb_owner (owner_user_id, updated_at),
   INDEX idx_kb_bailian_file (bailian_file_id),
   INDEX idx_kb_status (index_status),
   CONSTRAINT fk_kb_doc_dept FOREIGN KEY (major_department_id) REFERENCES departments(id) ON DELETE SET NULL,
+  CONSTRAINT fk_kb_doc_folder FOREIGN KEY (folder_id) REFERENCES kb_folders(id) ON DELETE SET NULL,
   CONSTRAINT fk_kb_doc_owner FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
 

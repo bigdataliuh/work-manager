@@ -477,6 +477,8 @@ export async function retrieveFromBailianIndex(config, {
 }) {
   const cleanQuery = String(query || "").trim();
   if (!cleanQuery) return [];
+  const safeDense = Math.min(200, Math.max(1, Number(denseTopK || 40)));
+  const safeSparse = Math.min(200, Math.max(1, Number(sparseTopK || 40)));
   const res = await callBailianApi(config, {
     method: "POST",
     pathname: `/${encodeURIComponent(config.workspaceId)}/index/retrieve`,
@@ -484,8 +486,8 @@ export async function retrieveFromBailianIndex(config, {
     query: {
       IndexId: config.indexId,
       Query: cleanQuery.slice(0, 500),
-      DenseSimilarityTopK: Math.min(100, Math.max(5, Number(denseTopK || 40))),
-      SparseSimilarityTopK: Math.min(100, Math.max(5, Number(sparseTopK || 40))),
+      DenseSimilarityTopK: safeDense,
+      SparseSimilarityTopK: safeSparse,
       EnableReranking: Boolean(enableReranking),
       ...(enableReranking ? {
         RerankTopN: Math.min(20, Math.max(1, Number(rerankTopN || 20))),
@@ -500,6 +502,99 @@ export async function retrieveFromBailianIndex(config, {
     docId: String(node?.Metadata?.doc_id || "").trim(),
     docName: String(node?.Metadata?.doc_name || node?.Metadata?.title || "").trim()
   })).filter((n) => n.docId && n.text);
+}
+
+const DASHSCOPE_RERANK_URL = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank";
+const DASHSCOPE_RERANK_TIMEOUT_MS = 12000;
+
+export async function rerankTextsWithDashScope({
+  apiKey,
+  query,
+  documents = [],
+  topN = 10,
+  model = "gte-rerank-v2",
+  timeoutMs = DASHSCOPE_RERANK_TIMEOUT_MS
+}) {
+  const cleanKey = String(apiKey || "").trim();
+  const cleanQuery = String(query || "").trim();
+  if (!cleanKey || !cleanQuery || !Array.isArray(documents) || !documents.length) {
+    return null;
+  }
+  const clippedDocs = documents.slice(0, 60).map((d) => String(d || "").slice(0, 2200));
+  const safeTopN = Math.min(clippedDocs.length, Math.max(1, Number(topN || 10)));
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(DASHSCOPE_RERANK_URL, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${cleanKey}`,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        model,
+        input: {
+          query: cleanQuery.slice(0, 1000),
+          documents: clippedDocs
+        },
+        parameters: {
+          top_n: safeTopN,
+          return_documents: false
+        }
+      }),
+      signal: controller.signal
+    });
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : {};
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok || !Array.isArray(parsed?.output?.results)) {
+      throw new Error(parsed?.message || `DashScope rerank failed (HTTP ${res.status})`);
+    }
+    return parsed.output.results
+      .map((item) => ({
+        index: Number(item?.index),
+        score: Number(item?.relevance_score ?? 0)
+      }))
+      .filter((item) => Number.isInteger(item.index) && item.index >= 0 && item.index < clippedDocs.length);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function rerankAuthorizedCandidatesLocal(query, candidates = [], topN = 10) {
+  if (!Array.isArray(candidates) || !candidates.length) return [];
+  const cleanQuery = String(query || "").trim().toLowerCase();
+  const terms = cleanQuery
+    .split(/[\s,，。；;、/|?？!！()（）《》「」]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 1)
+    .slice(0, 10);
+
+  const maxBase = Math.max(0.0001, ...candidates.map((c) => Number(c.score || 0)));
+  const scored = candidates.map((cand, idx) => {
+    const baseNorm = Number(cand.score || 0) / maxBase;
+    const textLower = String(cand.text || "").toLowerCase();
+    const titleLower = String(cand.title || "").toLowerCase();
+    const tagsLower = String(cand.tags || "").toLowerCase();
+    let lexicalHits = 0;
+    for (const term of terms) {
+      if (titleLower.includes(term)) lexicalHits += 1.6;
+      else if (tagsLower.includes(term)) lexicalHits += 1.2;
+      else if (textLower.includes(term)) lexicalHits += 1.0;
+    }
+    const exactBonus = cleanQuery.length >= 2 && (titleLower.includes(cleanQuery) || textLower.includes(cleanQuery)) ? 0.35 : 0;
+    const lexicalNorm = terms.length ? Math.min(1, lexicalHits / (terms.length * 1.4)) : 0;
+    const combined = Number((baseNorm * 0.65 + lexicalNorm * 0.35 + exactBonus).toFixed(4));
+    return { ...cand, score: combined, _origIdx: idx };
+  });
+
+  scored.sort((a, b) => (b.score - a.score) || (a._origIdx - b._origIdx));
+  return scored.slice(0, Math.max(1, Number(topN || 10))).map(({ _origIdx: _unused, ...rest }) => rest);
 }
 
 export async function deleteBailianDocument(config, fileId) {

@@ -23,12 +23,16 @@ import {
 import { getHierarchyRank, readSessionCookie } from "../server/auth-repository.js";
 import {
   classifyBailianFileSupport,
+  rerankAuthorizedCandidatesLocal,
   signAliyunRoaV3Request,
   validateBailianEndpoint
 } from "../server/bailian-kb-client.js";
 import {
+  buildKbVisibilitySql,
   buildMajorDepartmentList,
+  canActorCreateKbFolder,
   canActorManageKbDoc,
+  canActorManageKbFolder,
   canActorViewKbDoc,
   inferSafeMimeType,
   isPreviewableMime,
@@ -1174,5 +1178,44 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
       signed.url,
       "https://bailian.cn-beijing.aliyuncs.com/llm-demo/index/list_index_documents?IndexId=idx1&PageNumber=1&PageSize=5"
     );
+
+    // 4. Folder permission matrix (company dept subfolders, dept custom folders, strict personal folder privacy)
+    assert.equal(canActorCreateKbFolder(deptMember, { scopeType: "company", majorDepartmentId: 1 }, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorCreateKbFolder(deptMember, { scopeType: "company", majorDepartmentId: 4 }, { actorMajorDeptId: 1 }), false);
+    assert.equal(canActorCreateKbFolder(superAdmin, { scopeType: "company", majorDepartmentId: 4 }, { actorMajorDeptId: null }), true);
+    assert.equal(canActorCreateKbFolder(deptMember, { scopeType: "department", majorDepartmentId: 1 }, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorCreateKbFolder(deptMember, { scopeType: "department", majorDepartmentId: 4 }, { actorMajorDeptId: 1 }), false);
+    assert.equal(canActorCreateKbFolder(deptMember, { scopeType: "personal" }, { actorMajorDeptId: 1 }), true);
+
+    const personalFolder = { id: 1, scopeType: "personal", ownerUserId: 11, createdBy: 11 };
+    assert.equal(canActorManageKbFolder(deptMember, personalFolder, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorManageKbFolder(superAdmin, personalFolder, { actorMajorDeptId: null }), false);
+
+    const deptFolder = { id: 2, scopeType: "department", majorDepartmentId: 1, createdBy: 11 };
+    assert.equal(canActorManageKbFolder(deptMember, deptFolder, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorManageKbFolder(deptMgr, deptFolder, { actorMajorDeptId: 1 }), true);
+    assert.equal(canActorManageKbFolder(financeMember, deptFolder, { actorMajorDeptId: 4 }), false);
+    assert.equal(canActorManageKbFolder(superAdmin, deptFolder, { actorMajorDeptId: null }), true);
+
+    // 5. SQL visibility pushdown predicate matches strict RBAC rules
+    const memberVis = buildKbVisibilitySql(deptMember, 1, "d");
+    assert.match(memberVis.sql, /d\.owner_user_id = \?/);
+    assert.match(memberVis.sql, /d\.scope_type = 'company'/);
+    assert.match(memberVis.sql, /d\.scope_type = 'department' AND d\.major_department_id = \?/);
+    assert.match(memberVis.sql, /target_type = 'department' AND a\.target_id = \?/);
+    assert.deepEqual(memberVis.params, [11, 1, 11, 1]);
+
+    const superVis = buildKbVisibilitySql(superAdmin, null, "d");
+    assert.equal(superVis.sql.includes("d.scope_type = 'personal'"), false); // never bypasses personal!
+    assert.match(superVis.sql, /d\.scope_type = 'department'/);
+    assert.deepEqual(superVis.params, [1, 1]);
+
+    // 6. Local authorized-chunk reranker fallback prioritizes title + exact query matches cleanly
+    const reranked = rerankAuthorizedCandidatesLocal("差旅报销标准", [
+      { docId: "f1", title: "办公室通知", tags: "通知", text: "本周五下午进行全员消防演练。", score: 0.72 },
+      { docId: "f2", title: "2026差旅报销制度", tags: "报销,财务", text: "一线城市住宿费差旅报销标准为每人每天600元。", score: 0.65 }
+    ], 2);
+    assert.equal(reranked.length, 2);
+    assert.equal(reranked[0].docId, "f2");
   });
 });

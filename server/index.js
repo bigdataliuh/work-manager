@@ -122,11 +122,18 @@ import {
 } from "./bailian-kb-client.js";
 import {
   KB_MAX_FILE_BYTES,
+  archiveKbDocument,
   createKbDocument,
+  createKbFolder,
   deleteKbDocument,
+  deleteKbFolder,
   ensureKbSchema,
+  listKbFoldersForActor,
   listKbOverviewAndDocs,
   readKbDocumentFileForActor,
+  renameKbFolder,
+  replaceKbDocumentVersion,
+  restoreKbDocument,
   retryKbDocumentIndex,
   searchKnowledgeBaseForActor,
   startKbIndexPoller,
@@ -1826,7 +1833,8 @@ function handleKbError(error, response, next) {
   if ([
     "INVALID_KB_CONFIG", "KB_NOT_CONFIGURED", "EMPTY_FILE", "INVALID_FILE_NAME",
     "INVALID_TITLE", "INVALID_SCOPE", "NO_DEPARTMENT", "EMPTY_CUSTOM_ACL",
-    "INVALID_DOCUMENT_ID", "INVALID_STORAGE_KEY", "INVALID_META"
+    "INVALID_DOCUMENT_ID", "INVALID_STORAGE_KEY", "INVALID_META",
+    "INVALID_FOLDER", "FOLDER_EXISTS", "DOC_ARCHIVED"
   ].includes(code)) {
     response.status(400).json({ message: error.message, code });
     return;
@@ -1868,13 +1876,62 @@ app.post("/api/admin/kb-config/test", requireAuth, requireSuperAdmin, async (_re
 
 app.get("/api/kb/documents", requireAuth, async (request, response, next) => {
   try {
+    const rawDept = String(request.query.majorDepartmentId || "").trim();
+    const majorDepartmentId = rawDept === "unassigned" ? "unassigned" : (rawDept ? Number(rawDept) : null);
+    const rawFolder = String(request.query.folderId || "").trim();
+    const folderId = rawFolder === "unfiled" ? "unfiled" : (rawFolder ? Number(rawFolder) : null);
     const data = await listKbOverviewAndDocs(request.user, {
       scope: String(request.query.scope || "all"),
-      majorDepartmentId: request.query.majorDepartmentId ? Number(request.query.majorDepartmentId) : null,
+      majorDepartmentId,
+      folderId,
       query: String(request.query.query || ""),
-      fileGroup: String(request.query.fileGroup || "all")
+      fileGroup: String(request.query.fileGroup || "all"),
+      onlyMine: request.query.onlyMine === "1" || request.query.onlyMine === "true",
+      archived: request.query.archived === "1" || request.query.archived === "true",
+      sortBy: String(request.query.sortBy || "updated_desc"),
+      page: request.query.page ? Number(request.query.page) : 1,
+      pageSize: request.query.pageSize ? Number(request.query.pageSize) : 20
     });
     response.json(data);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.get("/api/kb/folders", requireAuth, async (request, response, next) => {
+  try {
+    const folders = await listKbFoldersForActor(request.user, {
+      scopeType: String(request.query.scope || "department"),
+      majorDepartmentId: request.query.majorDepartmentId ? Number(request.query.majorDepartmentId) : null
+    });
+    response.json({ folders });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/folders", requireAuth, async (request, response, next) => {
+  try {
+    const folder = await createKbFolder(request.user, request.body || {});
+    response.status(201).json({ folder });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.patch("/api/kb/folders/:id", requireAuth, async (request, response, next) => {
+  try {
+    const folder = await renameKbFolder(request.user, request.params.id, request.body?.name);
+    response.json({ folder });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.delete("/api/kb/folders/:id", requireAuth, async (request, response, next) => {
+  try {
+    const result = await deleteKbFolder(request.user, request.params.id);
+    response.json(result);
   } catch (error) {
     handleKbError(error, response, next);
   }
@@ -1906,7 +1963,8 @@ app.post("/api/kb/documents/upload", requireAuth, kbUploadRawMiddleware, async (
       description: meta?.description || "",
       tags: meta?.tags || "",
       scopeType: meta?.scopeType || "personal",
-      majorDepartmentId: meta?.majorDepartmentId ?? null,
+      majorDepartmentId: meta?.majorDepartmentId,
+      folderId: meta?.folderId ?? null,
       sharedDepartmentIds: Array.isArray(meta?.sharedDepartmentIds) ? meta.sharedDepartmentIds : [],
       sharedUserIds: Array.isArray(meta?.sharedUserIds) ? meta.sharedUserIds : []
     });
@@ -1916,9 +1974,54 @@ app.post("/api/kb/documents/upload", requireAuth, kbUploadRawMiddleware, async (
   }
 });
 
+app.post("/api/kb/documents/:id/version", requireAuth, kbUploadRawMiddleware, async (request, response, next) => {
+  try {
+    const rawMetaB64 = String(request.headers["x-kb-meta"] || "").trim();
+    if (!rawMetaB64) {
+      throw Object.assign(new Error("缺少文件元数据头"), { code: "INVALID_META" });
+    }
+    let meta;
+    try {
+      meta = JSON.parse(Buffer.from(rawMetaB64, "base64").toString("utf8"));
+    } catch {
+      throw Object.assign(new Error("文件元数据格式错误"), { code: "INVALID_META" });
+    }
+    const buffer = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+    const updated = await replaceKbDocumentVersion(request.user, request.params.id, {
+      fileName: meta?.fileName || "",
+      mimeType: meta?.mimeType || "",
+      buffer,
+      title: meta?.title,
+      description: meta?.description,
+      tags: meta?.tags
+    });
+    response.json({ document: updated });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
 app.patch("/api/kb/documents/:id", requireAuth, async (request, response, next) => {
   try {
     const updated = await updateKbDocument(request.user, request.params.id, request.body || {});
+    response.json({ document: updated });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/documents/:id/archive", requireAuth, async (request, response, next) => {
+  try {
+    const updated = await archiveKbDocument(request.user, request.params.id);
+    response.json({ document: updated });
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/documents/:id/restore", requireAuth, async (request, response, next) => {
+  try {
+    const updated = await restoreKbDocument(request.user, request.params.id);
     response.json({ document: updated });
   } catch (error) {
     handleKbError(error, response, next);
