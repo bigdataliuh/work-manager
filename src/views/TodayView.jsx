@@ -362,7 +362,7 @@ export function TodayView({
                 <span className="onboarding-step-num">1</span>
                 <div>
                   <div className="onboarding-step-title">零散碎事 · 今日小事</div>
-                  <div className="onboarding-step-desc">在下方直接输入回车，同步进周历顶部泳道，勾完自动计入日报与周报，不用填表单。</div>
+                  <div className="onboarding-step-desc">在下方直接输入回车，同步显示在周历顶部，勾完自动计入日报与周报，不用填表单。</div>
                 </div>
               </div>
               <div className="onboarding-step">
