@@ -23,17 +23,17 @@ export function classifyBailianFileSupport(fileName, sizeBytes = 0) {
   if (BAILIAN_DOC_EXTS.has(ext)) {
     return size <= MAX_DOC_BYTES
       ? { nativeSupported: true, ext, reason: "" }
-      : { nativeSupported: false, ext, reason: "超过百炼 150MB 原生解析上限，已按元数据卡片入库" };
+      : { nativeSupported: false, ext, reason: "超过 150MB 原生解析上限，已按元数据卡片入库" };
   }
   if (BAILIAN_TEXT_EXTS.has(ext)) {
     return size <= MAX_TEXT_BYTES
       ? { nativeSupported: true, ext, reason: "" }
-      : { nativeSupported: false, ext, reason: "超过百炼 10MB 文本/表格解析上限，已按元数据卡片入库" };
+      : { nativeSupported: false, ext, reason: "超过 10MB 文本/表格解析上限，已按元数据卡片入库" };
   }
   if (BAILIAN_IMAGE_EXTS.has(ext)) {
     return size <= MAX_IMAGE_BYTES
       ? { nativeSupported: true, ext, reason: "" }
-      : { nativeSupported: false, ext, reason: "超过百炼 20MB 图片解析上限，已按元数据卡片入库" };
+      : { nativeSupported: false, ext, reason: "超过 20MB 图片解析上限，已按元数据卡片入库" };
   }
   return { nativeSupported: false, ext, reason: "非文档类源文件，原件可直接下载，元数据已入库支持 AI 检索" };
 }
@@ -141,7 +141,7 @@ export function signAliyunRoaV3Request({
 
 async function callBailianApi(config, { method = "GET", pathname, action, query = {}, formBody = null, timeoutMs = BAILIAN_TIMEOUT_MS }) {
   if (!config?.configured) {
-    throw Object.assign(new Error("阿里云百炼知识库尚未完成配置"), { code: "KB_NOT_CONFIGURED" });
+    throw Object.assign(new Error("AI 知识库检索引擎尚未完成配置"), { code: "KB_NOT_CONFIGURED" });
   }
   const signed = signAliyunRoaV3Request({
     method,
@@ -171,7 +171,7 @@ async function callBailianApi(config, { method = "GET", pathname, action, query 
       parsed = { Message: text };
     }
     if (!res.ok || parsed?.Success === false) {
-      const msg = parsed?.Message || `百炼接口 ${action} 调用失败 (HTTP ${res.status})`;
+      const msg = parsed?.Message || `知识库解析服务调用失败 (HTTP ${res.status})`;
       throw Object.assign(new Error(msg), {
         code: parsed?.Code || "BAILIAN_API_ERROR",
         status: res.status,
@@ -181,7 +181,7 @@ async function callBailianApi(config, { method = "GET", pathname, action, query 
     return parsed;
   } catch (error) {
     if (error?.name === "AbortError") {
-      throw Object.assign(new Error(`百炼知识库请求超时（${action}）`), { code: "BAILIAN_TIMEOUT" });
+      throw Object.assign(new Error("知识库检索或解析服务请求超时，请稍后重试"), { code: "BAILIAN_TIMEOUT" });
     }
     throw error;
   } finally {
@@ -376,7 +376,7 @@ export async function uploadBufferToBailianDataCenter(config, { fileName, buffer
   const leaseId = leaseRes?.Data?.FileUploadLeaseId;
   const uploadParam = leaseRes?.Data?.Param;
   if (!leaseId || !uploadParam?.Url) {
-    throw Object.assign(new Error("百炼未返回有效的文件上传租约"), { code: "BAILIAN_LEASE_ERROR" });
+    throw Object.assign(new Error("知识库解析服务未返回有效上传凭证"), { code: "BAILIAN_LEASE_ERROR" });
   }
 
   const putController = new AbortController();
@@ -389,7 +389,7 @@ export async function uploadBufferToBailianDataCenter(config, { fileName, buffer
       signal: putController.signal
     });
     if (!putRes.ok) {
-      throw Object.assign(new Error(`百炼临时存储上传失败 (HTTP ${putRes.status})`), { code: "BAILIAN_UPLOAD_ERROR" });
+      throw Object.assign(new Error(`文档上传至解析服务失败 (HTTP ${putRes.status})`), { code: "BAILIAN_UPLOAD_ERROR" });
     }
   } finally {
     clearTimeout(putTimer);
@@ -409,7 +409,7 @@ export async function uploadBufferToBailianDataCenter(config, { fileName, buffer
 
   const fileId = addRes?.Data?.FileId;
   if (!fileId) {
-    throw Object.assign(new Error("百炼未返回有效的文件 ID"), { code: "BAILIAN_ADD_FILE_ERROR" });
+    throw Object.assign(new Error("解析服务未返回有效的文件标识"), { code: "BAILIAN_ADD_FILE_ERROR" });
   }
   return { fileId, parser: addRes?.Data?.Parser || "DASHSCOPE_DOCMIND" };
 }
@@ -445,7 +445,7 @@ export async function submitBailianIndexAddJob(config, fileIds = []) {
   });
   const jobId = res?.Data?.Id;
   if (!jobId) {
-    throw Object.assign(new Error("百炼未返回有效的索引任务 ID"), { code: "BAILIAN_INDEX_JOB_ERROR" });
+    throw Object.assign(new Error("知识库未返回有效的索引任务标识"), { code: "BAILIAN_INDEX_JOB_ERROR" });
   }
   return { jobId };
 }

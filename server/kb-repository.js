@@ -1263,7 +1263,7 @@ async function indexSingleDocumentToBailian(documentId, { replaceExisting = fals
     console.error(`[kb] Bailian upload failed for doc #${documentId}:`, err?.message || err);
     await pool.query(
       "UPDATE kb_documents SET index_status = 'failed', index_error = ? WHERE id = ? AND is_archived = 0",
-      [String(err?.message || "上传至百炼解析失败").slice(0, 480), documentId]
+      [String(err?.message || "提交 AI 解析失败").slice(0, 480), documentId]
     );
   }
 }
@@ -1628,7 +1628,7 @@ export async function retryKbDocumentIndex(actor, documentId) {
   }
   const kbCfg = await loadKbRuntimeConfig();
   if (!kbCfg.ready) {
-    throw Object.assign(new Error("阿里云百炼知识库尚未配置或未启用，请先在设置中心配置"), { code: "KB_NOT_CONFIGURED" });
+    throw Object.assign(new Error("AI 知识库检索引擎尚未配置或未启用，请先在设置中心配置"), { code: "KB_NOT_CONFIGURED" });
   }
   const pool = getDbPool();
   await pool.query("UPDATE kb_documents SET index_status = 'pending', index_error = '' WHERE id = ?", [existing.id]);
@@ -1683,7 +1683,7 @@ export async function advancePendingKbDocumentsOnce() {
       const ageMs = row.updated_at ? nowMs - new Date(row.updated_at).getTime() : 0;
       if (ageMs > 20 * 60 * 1000) {
         await pool.query(
-          "UPDATE kb_documents SET index_status = 'failed', index_error = '百炼解析或建索引超时，请点击重新解析' WHERE id = ? AND is_archived = 0",
+          "UPDATE kb_documents SET index_status = 'failed', index_error = 'AI 解析或建索引超时，请点击重试' WHERE id = ? AND is_archived = 0",
           [docId]
         );
         continue;
@@ -1701,7 +1701,7 @@ export async function advancePendingKbDocumentsOnce() {
           } else if (desc.status === "PARSE_FAILED" || desc.status === "FILE_IS_EXPIRED") {
             await pool.query(
               "UPDATE kb_documents SET index_status = 'failed', index_error = ? WHERE id = ? AND is_archived = 0",
-              [`百炼文档解析失败（${desc.status}）`, docId]
+              [`文档 AI 解析失败（${desc.status}）`, docId]
             );
           }
         } else if (row.index_status === "indexing" && row.bailian_job_id) {
@@ -1722,7 +1722,7 @@ export async function advancePendingKbDocumentsOnce() {
             }
           } else if (st.status === "FAILED") {
             await pool.query(
-              "UPDATE kb_documents SET index_status = 'failed', index_error = '百炼知识库建索引任务失败，请重试' WHERE id = ? AND is_archived = 0",
+              "UPDATE kb_documents SET index_status = 'failed', index_error = '知识库建索引任务失败，请重试' WHERE id = ? AND is_archived = 0",
               [docId]
             );
           }
@@ -2042,7 +2042,7 @@ export async function searchKnowledgeBaseForActor(actor, {
         }
       }
     } catch (err) {
-      ragError = err?.message || "百炼知识库检索暂时不可用";
+      ragError = err?.message || "知识库智能检索暂时不可用";
       console.warn("[kb] retrieveFromBailianIndex error:", ragError);
     }
   }

@@ -1840,7 +1840,7 @@ function handleKbError(error, response, next) {
     return;
   }
   if (code === "BAILIAN_TIMEOUT" || code === "BAILIAN_API_ERROR" || code === "BAILIAN_LEASE_ERROR" || code === "BAILIAN_UPLOAD_ERROR" || code === "BAILIAN_ADD_FILE_ERROR" || code === "BAILIAN_INDEX_JOB_ERROR") {
-    response.status(502).json({ message: error.message || "百炼知识库接口调用失败", code });
+    response.status(502).json({ message: error.message || "知识库智能检索服务调用失败", code });
     return;
   }
   next(error);

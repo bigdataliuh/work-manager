@@ -124,7 +124,7 @@ function getFileIndexHint(file) {
   if (BAILIAN_NATIVE_EXTS.has(ext)) {
     return {
       native: true,
-      text: "支持百炼全文解析：上传后 AI 助手可直接阅读文档全文并引用出处回答"
+      text: "支持 AI 全文解析：上传后 AI 助手可直接阅读文档全文并引用出处回答"
     };
   }
   return {
@@ -178,7 +178,7 @@ function KbIndexStatusBadge({ doc, onRetry, retrying }) {
   if (status === "pending" || status === "parsing" || status === "indexing") {
     const label = status === "indexing" ? "写入索引中…" : "AI 解析中…";
     return (
-      <span className="kb-status-pill working" title="阿里云百炼正在异步解析文档并建立检索索引，通常需要 15~60 秒">
+      <span className="kb-status-pill working" title="系统正在异步解析文档并建立 AI 检索索引，通常需要 15~60 秒">
         <span className="kb-dot-pulse" />
         {label}
       </span>
@@ -186,7 +186,7 @@ function KbIndexStatusBadge({ doc, onRetry, retrying }) {
   }
   if (status === "unconfigured") {
     return (
-      <span className="kb-status-pill muted" title="文件已安全存储并支持关键词搜索；管理员配置阿里云百炼后即可启用全文 AI 问答">
+      <span className="kb-status-pill muted" title="文件已安全存储并支持关键词搜索；管理员在设置中心启用 AI 知识库引擎后即可支持全文问答">
         原件已存
       </span>
     );
@@ -1361,7 +1361,7 @@ export function KnowledgeView({
     setRetryingIds((prev) => new Set(prev).add(doc.id));
     try {
       await retryKbDocumentIndex(doc.id);
-      onToast?.(`已重新提交「${doc.title}」至百炼解析入库`);
+      onToast?.(`已重新提交「${doc.title}」进行 AI 解析入库`);
       await loadDocuments({ silent: true });
     } catch (err) {
       onToast?.(err?.message || "重新解析失败", "error");
@@ -1377,7 +1377,7 @@ export function KnowledgeView({
   function handleArchiveDoc(doc) {
     onAskConfirm?.({
       title: `归档过期文档「${doc.title}」？`,
-      message: "归档后将自动从阿里云百炼 AI 索引移除（避免旧内容干扰 AI 回答），原文件仍会保留在「已归档文档」中随时可下载或恢复。",
+      message: "归档后将自动移出 AI 检索索引（避免旧内容干扰 AI 回答），原文件仍会保留在「已归档文档」中随时可下载或恢复。",
       confirmLabel: "确认归档",
       confirmTone: "primary",
       onConfirm: async () => {
@@ -1405,7 +1405,7 @@ export function KnowledgeView({
   function handleDeleteDoc(doc) {
     onAskConfirm?.({
       title: `彻底删除文档「${doc.title}」？`,
-      message: "原文件与阿里云百炼中的检索索引将一并永久删除，不可恢复。如果只是版本过期，建议优先使用「上传新版本」或「归档」。",
+      message: "原文件与对应的 AI 检索索引将一并永久删除，不可恢复。如果只是版本过期，建议优先使用「上传新版本」或「归档」。",
       confirmLabel: "彻底删除",
       confirmTone: "danger",
       onConfirm: async () => {
@@ -1521,13 +1521,13 @@ export function KnowledgeView({
               <Icon.Sparkles size={15} style={{ color: "var(--accent)", flexShrink: 0 }} />
               <span>
                 当前已支持任意格式文件存储、在线预览下载与关键词检索；{isSuperAdmin
-                  ? "完成「阿里云百炼知识库」AccessKey 配置后，全员即可通过 AI 助手直接全文问答。"
-                  : "管理员完成阿里云百炼知识库接入后，AI 助手将自动支持全文智能问答。"}
+                  ? "完成「AI 知识库引擎」配置后，全员即可通过 AI 助手直接全文问答。"
+                  : "管理员完成 AI 知识库引擎接入后，AI 助手将自动支持全文智能问答。"}
               </span>
             </div>
             {isSuperAdmin && onOpenKbSettings ? (
               <button type="button" className="btn btn-primary btn-sm" onClick={onOpenKbSettings}>
-                前往配置百炼
+                前往配置
               </button>
             ) : null}
           </div>
@@ -2018,7 +2018,7 @@ export function KnowledgeView({
               <div className="kb-archive-banner">
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
                   <Icon.Archive size={15} />
-                  <span>正在查看<strong>已归档文档</strong>：这些过期文档已自动移出百炼 AI 检索，原件仍可下载或一键恢复。</span>
+                  <span>正在查看<strong>已归档文档</strong>：这些过期文档已自动移出 AI 检索，原件仍可下载或一键恢复。</span>
                 </div>
                 <button type="button" className="btn btn-secondary btn-sm" onClick={() => { setShowArchived(false); setPage(1); }}>
                   返回在用知识库
