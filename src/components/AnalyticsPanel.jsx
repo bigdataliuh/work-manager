@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { getLeadershipDashboard } from "../sync.js";
-import { CustomSelect } from "./FormControls.jsx";
+import { Checkbox, CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { Avatar } from "./UI.jsx";
 
@@ -332,14 +332,15 @@ export function AnalyticsPanel({
               ariaLabel="按子团队筛选"
             />
           ) : null}
-          <label className="leader-check-toggle">
-            <input
-              type="checkbox"
-              checked={hideBlankMembers}
-              onChange={(e) => setHideBlankMembers(e.target.checked)}
-            />
+          <button
+            type="button"
+            className="leader-check-toggle"
+            aria-pressed={hideBlankMembers}
+            onClick={() => setHideBlankMembers((v) => !v)}
+          >
+            <Checkbox checked={hideBlankMembers} readOnly ariaLabel="隐藏空白成员" />
             <span>隐藏空白成员</span>
-          </label>
+          </button>
         </div>
       </div>
 

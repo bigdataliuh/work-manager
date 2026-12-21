@@ -21,7 +21,7 @@ import {
   listDingTalkWebhooks,
   pushReportToDingTalk
 } from "../sync.js";
-import { CustomDatePicker, CustomMonthPicker, CustomSelect, CustomWeekPicker } from "../components/FormControls.jsx";
+import { Checkbox, CustomDatePicker, CustomMonthPicker, CustomSelect, CustomWeekPicker } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 
 const WEBHOOK_SCOPE_LABEL = {
@@ -120,21 +120,15 @@ function EditableCell({ value, className = "", placeholder = "", onChange }) {
 }
 
 /**
- * Project-level checkbox supporting native indeterminate visual state.
+ * Project-level custom checkbox supporting indeterminate visual state (zero native OS inputs).
  */
 function IndeterminateCheckbox({ checked, indeterminate, onChange, ariaLabel }) {
-  const ref = useRef(null);
-  useEffect(() => {
-    if (ref.current) ref.current.indeterminate = Boolean(indeterminate);
-  }, [indeterminate]);
   return (
-    <input
-      ref={ref}
-      type="checkbox"
-      className="report-picker-checkbox"
+    <Checkbox
       checked={Boolean(checked)}
-      aria-label={ariaLabel}
-      onChange={(event) => onChange(event.target.checked)}
+      indeterminate={Boolean(indeterminate)}
+      ariaLabel={ariaLabel}
+      onChange={(next) => onChange(next)}
     />
   );
 }
@@ -771,16 +765,22 @@ export function ReportView({
   const renderPickerItem = (item, inProject) => {
     const checked = selectedIds.has(item.id);
     return (
-      <label
+      <div
         key={item.id}
+        role="button"
+        tabIndex={0}
         className={`report-picker-item ${inProject ? "in-project" : ""} ${checked ? "" : "unchecked"}`}
+        onClick={() => toggleItemSelection(item.id)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            toggleItemSelection(item.id);
+          }
+        }}
       >
-        <input
-          type="checkbox"
-          className="report-picker-checkbox"
-          checked={checked}
-          onChange={() => toggleItemSelection(item.id)}
-        />
+        <div className="report-picker-checkbox-wrap">
+          <Checkbox checked={checked} readOnly ariaLabel={`选择 ${item.name}`} />
+        </div>
         <div className="report-picker-item-content">
           <div className="report-picker-item-name">{item.name}</div>
           <div className="report-picker-item-meta">
@@ -795,7 +795,7 @@ export function ReportView({
             {item.risk ? <span className="badge badge-blocked">需关注</span> : null}
           </div>
         </div>
-      </label>
+      </div>
     );
   };
 
@@ -1125,7 +1125,18 @@ export function ReportView({
                         const partial = checkedCount > 0 && checkedCount < proj.items.length;
                         return (
                           <div key={proj.key} className="report-picker-proj-box">
-                            <label className="report-picker-proj-head">
+                            <div
+                              className="report-picker-proj-head"
+                              role="button"
+                              tabIndex={0}
+                              onClick={() => toggleProjectSelection(proj.items, !allChecked)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  toggleProjectSelection(proj.items, !allChecked);
+                                }
+                              }}
+                            >
                               <span className="report-picker-proj-title">
                                 <IndeterminateCheckbox
                                   checked={allChecked}
@@ -1139,7 +1150,7 @@ export function ReportView({
                               <span className="badge badge-neutral tabular" style={{ flexShrink: 0 }}>
                                 {checkedCount}/{proj.items.length}
                               </span>
-                            </label>
+                            </div>
                             <div className="report-picker-proj-items">
                               {proj.items.map((item) => renderPickerItem(item, true))}
                             </div>

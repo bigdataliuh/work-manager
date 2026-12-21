@@ -58,7 +58,7 @@ import { Icon } from "./components/Icons.jsx";
 import { NotificationsDrawer } from "./components/NotificationsDrawer.jsx";
 import { PlanDrawer } from "./components/PlanDrawer.jsx";
 import { TaskDrawer } from "./components/TaskDrawer.jsx";
-import { Avatar, CommandPalette, ConfirmDialog, ToastStack, hasOpenOverlay } from "./components/UI.jsx";
+import { Avatar, CommandPalette, ConfirmDialog, PlatformTooltip, ToastStack, hasOpenOverlay } from "./components/UI.jsx";
 import { ArchiveView } from "./views/ArchiveView.jsx";
 import { KnowledgeView } from "./views/KnowledgeView.jsx";
 import { ForcePasswordChangeView, LoadingScreen, LoginView, ServiceUnavailableScreen, checkStrongPassword } from "./views/LoginView.jsx";
@@ -3003,6 +3003,7 @@ function App() {
       />
 
       <ToastStack toasts={toasts} onDismiss={dismissToast} />
+      <PlatformTooltip />
     </>
   );
 }

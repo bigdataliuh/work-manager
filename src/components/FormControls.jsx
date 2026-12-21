@@ -651,14 +651,15 @@ export function Switch({ checked = false, onChange, disabled = false, ariaLabel 
 /**
  * Custom Rounded Checkbox replacing native OS checkboxes in selectable cards/lists.
  */
-export function Checkbox({ checked = false, onChange, readOnly = false, ariaLabel }) {
+export function Checkbox({ checked = false, indeterminate = false, onChange, readOnly = false, ariaLabel }) {
+  const isActive = Boolean(checked || indeterminate);
   return (
     <span
       role="checkbox"
-      aria-checked={Boolean(checked)}
+      aria-checked={indeterminate ? "mixed" : Boolean(checked)}
       aria-label={ariaLabel}
       tabIndex={readOnly ? -1 : 0}
-      className={`ccheckbox ${checked ? "checked" : ""}`}
+      className={`ccheckbox ${isActive ? "checked" : ""}`}
       onClick={(e) => {
         if (readOnly) return;
         e.stopPropagation();
@@ -672,7 +673,7 @@ export function Checkbox({ checked = false, onChange, readOnly = false, ariaLabe
         }
       }}
     >
-      {checked ? <Icon.Check size={11} strokeWidth={3} /> : null}
+      {indeterminate ? <Icon.Minus size={11} strokeWidth={3} /> : checked ? <Icon.Check size={11} strokeWidth={3} /> : null}
     </span>
   );
 }

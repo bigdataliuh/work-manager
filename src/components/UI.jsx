@@ -1,4 +1,5 @@
-import React, { useEffect, useId, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { diffDays, formatDeadline, getAvatarColor, getUserInitials } from "../data.js";
 import { Icon } from "./Icons.jsx";
 
@@ -457,5 +458,340 @@ export function CommandPalette({ open, onClose, items = [] }) {
         </div>
       </div>
     </div>
+  );
+}
+
+const TOOLTIP_SHORTCUT_RE = /^(.+?)\s+\(((?:Ctrl\/⌘\s*\+\s*[^()]+|⌘[^()]+|Esc|Enter))\)$/;
+
+export function parseTooltipContent(rawText) {
+  const text = String(rawText || "").replace(/\r\n/g, "\n").trim();
+  if (!text) return { lines: [], shortcut: "" };
+  const rawLines = text.split("\n").map((l) => l.trim()).filter(Boolean);
+  if (!rawLines.length) return { lines: [], shortcut: "" };
+  if (rawLines.length === 1) {
+    const match = rawLines[0].match(TOOLTIP_SHORTCUT_RE);
+    if (match) {
+      return { lines: [match[1].trim()], shortcut: match[2].trim() };
+    }
+  }
+  return { lines: rawLines, shortcut: "" };
+}
+
+function isTooltipIgnorableElement(el) {
+  if (!el || el.nodeType !== 1) return true;
+  const tag = el.tagName;
+  return tag === "IFRAME" || tag === "HEAD" || tag === "TITLE" || tag === "HTML" || tag === "BODY";
+}
+
+function findTooltipHost(startNode) {
+  let cursor = startNode && startNode.nodeType === 1 ? startNode : startNode?.parentElement;
+  while (cursor && cursor.nodeType === 1) {
+    if (!isTooltipIgnorableElement(cursor)) {
+      const rawTitle = cursor.getAttribute("title");
+      const rawData = cursor.getAttribute("data-tooltip");
+      if ((rawTitle && rawTitle.trim()) || (rawData && rawData.trim())) {
+        return cursor;
+      }
+    }
+    cursor = cursor.parentElement;
+  }
+  return null;
+}
+
+function isElementTruncated(el) {
+  if (!el || el.nodeType !== 1) return true;
+  return el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 1;
+}
+
+/**
+ * Global Linear/Feishu-style tooltip layer replacing all OS-native browser `title` boxes.
+ * Renders via portal on document.body (never clipped by overflow:hidden sidebars/tables),
+ * supports smart top/bottom flip, viewport clamping, warm-up hover glide, and ellipsis detection.
+ */
+export function PlatformTooltip() {
+  const [tip, setTip] = useState(null); // { host, text }
+  const [layout, setLayout] = useState(null); // { top, left, placement, arrowX }
+  const tipRef = useRef(null);
+  const activeHostRef = useRef(null);
+  const suppressedRef = useRef([]); // [{ el, originalTitle }]
+  const showTimerRef = useRef(null);
+  const lastHiddenAtRef = useRef(0);
+  const lastTouchAtRef = useRef(0);
+  const observerRef = useRef(null);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+
+    function clearShowTimer() {
+      if (showTimerRef.current !== null) {
+        window.clearTimeout(showTimerRef.current);
+        showTimerRef.current = null;
+      }
+    }
+
+    function disconnectObserver() {
+      if (observerRef.current) {
+        observerRef.current.disconnect();
+        observerRef.current = null;
+      }
+    }
+
+    function restoreSuppressedTitles() {
+      const list = suppressedRef.current;
+      if (!list.length) return;
+      suppressedRef.current = [];
+      for (const entry of list) {
+        if (entry.el && entry.el.isConnected && !entry.el.hasAttribute("title")) {
+          entry.el.setAttribute("title", entry.originalTitle);
+        }
+      }
+    }
+
+    function hideTooltip({ restoreTitles = true, markWarm = true } = {}) {
+      clearShowTimer();
+      disconnectObserver();
+      if (restoreTitles) {
+        activeHostRef.current = null;
+        restoreSuppressedTitles();
+      }
+      setTip((prev) => {
+        if (prev && markWarm) lastHiddenAtRef.current = Date.now();
+        return null;
+      });
+      setLayout(null);
+    }
+
+    function suppressNativeTitlesChain(host) {
+      const suppressed = [];
+      let cursor = host;
+      while (cursor && cursor.nodeType === 1 && cursor !== document.body) {
+        if (!isTooltipIgnorableElement(cursor) && cursor.hasAttribute("title")) {
+          const val = cursor.getAttribute("title");
+          if (val && val.trim()) {
+            suppressed.push({ el: cursor, originalTitle: val });
+            cursor.removeAttribute("title");
+          }
+        }
+        cursor = cursor.parentElement;
+      }
+      suppressedRef.current = suppressed;
+    }
+
+    function shouldDisplayForHost(host, text) {
+      if (!text) return false;
+      const ownText = (host.textContent || "").trim();
+      // For pure ellipsis text labels where tooltip repeats the exact text, only show when truncated
+      if (ownText && ownText === text && !text.includes("\n") && !host.hasAttribute("data-tooltip-always")) {
+        return isElementTruncated(host);
+      }
+      return true;
+    }
+
+    function activateHost(host, { viaKeyboard = false } = {}) {
+      if (activeHostRef.current === host) return;
+      hideTooltip({ restoreTitles: true, markWarm: false });
+
+      const rawTitle = host.getAttribute("title");
+      const rawData = host.getAttribute("data-tooltip");
+      const text = String((rawTitle && rawTitle.trim()) || (rawData && rawData.trim()) || "").trim();
+      if (!text) return;
+
+      activeHostRef.current = host;
+      suppressNativeTitlesChain(host);
+
+      if (typeof MutationObserver === "function") {
+        const obs = new MutationObserver(() => {
+          if (activeHostRef.current !== host || !host.isConnected) return;
+          const nextTitle = host.getAttribute("title");
+          if (nextTitle && nextTitle.trim()) {
+            const entry = suppressedRef.current.find((item) => item.el === host);
+            if (entry) entry.originalTitle = nextTitle;
+            else suppressedRef.current.push({ el: host, originalTitle: nextTitle });
+            host.removeAttribute("title");
+            const clean = nextTitle.trim();
+            if (shouldDisplayForHost(host, clean)) {
+              setTip((prev) => (prev && prev.host === host ? { host, text: clean } : prev));
+            } else {
+              setTip(null);
+            }
+          } else if (host.hasAttribute("data-tooltip")) {
+            const clean = String(host.getAttribute("data-tooltip") || "").trim();
+            if (clean && shouldDisplayForHost(host, clean)) {
+              setTip((prev) => (prev && prev.host === host ? { host, text: clean } : prev));
+            } else {
+              setTip(null);
+            }
+          }
+        });
+        obs.observe(host, { attributes: true, attributeFilter: ["title", "data-tooltip"] });
+        observerRef.current = obs;
+      }
+
+      if (!shouldDisplayForHost(host, text)) return;
+
+      const isWarm = Date.now() - lastHiddenAtRef.current < 360;
+      const delay = viaKeyboard ? 110 : (isWarm ? 55 : 210);
+      showTimerRef.current = window.setTimeout(() => {
+        showTimerRef.current = null;
+        if (activeHostRef.current !== host || !host.isConnected) return;
+        setTip({ host, text });
+      }, delay);
+    }
+
+    function onTouchStart() {
+      lastTouchAtRef.current = Date.now();
+      hideTooltip({ restoreTitles: true, markWarm: false });
+    }
+
+    function onMouseOver(event) {
+      if (Date.now() - lastTouchAtRef.current < 800) return;
+      const host = findTooltipHost(event.target);
+      if (!host) {
+        if (activeHostRef.current) hideTooltip({ restoreTitles: true, markWarm: true });
+        return;
+      }
+      activateHost(host, { viaKeyboard: false });
+    }
+
+    function onMouseOut(event) {
+      const host = activeHostRef.current;
+      if (!host) return;
+      const related = event.relatedTarget;
+      if (related && related instanceof Node && host.contains(related)) return;
+      hideTooltip({ restoreTitles: true, markWarm: true });
+    }
+
+    function onFocusIn(event) {
+      if (Date.now() - lastTouchAtRef.current < 800) return;
+      const target = event.target;
+      if (!target || target.nodeType !== 1) return;
+      let focusVisible = false;
+      try {
+        focusVisible = target.matches(":focus-visible");
+      } catch {
+        focusVisible = false;
+      }
+      if (!focusVisible) return;
+      const host = findTooltipHost(target);
+      if (host) activateHost(host, { viaKeyboard: true });
+    }
+
+    function onFocusOut() {
+      if (activeHostRef.current) hideTooltip({ restoreTitles: true, markWarm: false });
+    }
+
+    function onPointerDown() {
+      // Dismiss visual tooltip immediately on click, keeping native title suppressed until pointer leaves
+      hideTooltip({ restoreTitles: false, markWarm: false });
+    }
+
+    function onScrollOrResize() {
+      if (activeHostRef.current) hideTooltip({ restoreTitles: true, markWarm: false });
+    }
+
+    function onKeyDown(event) {
+      if (event.key === "Escape" && activeHostRef.current) {
+        hideTooltip({ restoreTitles: true, markWarm: false });
+      }
+    }
+
+    document.addEventListener("touchstart", onTouchStart, { passive: true, capture: true });
+    document.addEventListener("mouseover", onMouseOver, true);
+    document.addEventListener("mouseout", onMouseOut, true);
+    document.addEventListener("focusin", onFocusIn, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    document.addEventListener("pointerdown", onPointerDown, true);
+    window.addEventListener("scroll", onScrollOrResize, true);
+    window.addEventListener("resize", onScrollOrResize);
+    window.addEventListener("blur", onScrollOrResize);
+    window.addEventListener("keydown", onKeyDown, true);
+
+    return () => {
+      hideTooltip({ restoreTitles: true, markWarm: false });
+      document.removeEventListener("touchstart", onTouchStart, true);
+      document.removeEventListener("mouseover", onMouseOver, true);
+      document.removeEventListener("mouseout", onMouseOut, true);
+      document.removeEventListener("focusin", onFocusIn, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+      document.removeEventListener("pointerdown", onPointerDown, true);
+      window.removeEventListener("scroll", onScrollOrResize, true);
+      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("blur", onScrollOrResize);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!tip?.host || !tipRef.current) return;
+    if (!tip.host.isConnected) {
+      setTip(null);
+      setLayout(null);
+      return;
+    }
+    const hostRect = tip.host.getBoundingClientRect();
+    if (hostRect.width === 0 && hostRect.height === 0) {
+      setTip(null);
+      setLayout(null);
+      return;
+    }
+    const tipRect = tipRef.current.getBoundingClientRect();
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const gap = 8;
+
+    let placement = "top";
+    let top = hostRect.top - tipRect.height - gap;
+    if (top < 8 && hostRect.bottom + tipRect.height + gap <= vh - 8) {
+      placement = "bottom";
+      top = hostRect.bottom + gap;
+    } else if (top < 8) {
+      top = Math.max(8, vh - tipRect.height - 8);
+    }
+
+    const anchorCenterX = hostRect.left + hostRect.width / 2;
+    let left = anchorCenterX - tipRect.width / 2;
+    const maxLeft = Math.max(10, vw - tipRect.width - 10);
+    left = Math.min(Math.max(10, left), maxLeft);
+    const arrowX = Math.min(Math.max(12, anchorCenterX - left), Math.max(12, tipRect.width - 12));
+
+    setLayout({ top, left, placement, arrowX });
+  }, [tip]);
+
+  if (!tip || typeof document === "undefined") return null;
+
+  const parsed = parseTooltipContent(tip.text);
+  if (!parsed.lines.length) return null;
+
+  return createPortal(
+    <div
+      ref={tipRef}
+      role="tooltip"
+      className={`ptip ${layout ? `ptip-${layout.placement} is-ready` : ""}`}
+      style={layout ? {
+        top: `${layout.top}px`,
+        left: `${layout.left}px`,
+        "--ptip-arrow-x": `${layout.arrowX}px`
+      } : {
+        top: "-9999px",
+        left: "-9999px"
+      }}
+    >
+      <div className="ptip-content">
+        {parsed.lines.length === 1 ? (
+          <span className="ptip-line-main">
+            <span>{parsed.lines[0]}</span>
+            {parsed.shortcut ? <span className="ptip-kbd">{parsed.shortcut}</span> : null}
+          </span>
+        ) : (
+          parsed.lines.map((line, idx) => (
+            <div key={idx} className={idx === 0 ? "ptip-line-primary" : "ptip-line-sub"}>
+              {line}
+            </div>
+          ))
+        )}
+      </div>
+      <span className="ptip-arrow" aria-hidden="true" />
+    </div>,
+    document.body
   );
 }

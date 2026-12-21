@@ -1218,4 +1218,33 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(reranked.length, 2);
     assert.equal(reranked[0].docId, "f2");
   });
+
+  test("platform UI consistency guard: custom PlatformTooltip mounted, zero raw native checkboxes/selects/date inputs, and clean department copy", () => {
+    const appSrc = fs.readFileSync(path.resolve("src/app.jsx"), "utf8");
+    assert.equal(appSrc.includes("<PlatformTooltip />"), true);
+
+    const walkFiles = (dir) => {
+      const out = [];
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) out.push(...walkFiles(full));
+        else if (/\.(js|jsx)$/.test(entry.name)) out.push(full);
+      }
+      return out;
+    };
+
+    for (const file of walkFiles(path.resolve("src"))) {
+      const code = fs.readFileSync(file, "utf8");
+      const codeNoComments = code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^\s*\/\/.*$/gm, "");
+      const rel = path.relative(process.cwd(), file);
+      assert.equal(/<select\b/.test(codeNoComments), false, `${rel} should use CustomSelect instead of native <select>`);
+      assert.equal(/type="checkbox"|type="radio"|type="date"|type="time"/.test(codeNoComments), false, `${rel} should use FormControls instead of native OS inputs`);
+      assert.equal(code.includes("大部门"), false, `${rel} should not contain awkward 大部门 copy`);
+    }
+    for (const file of walkFiles(path.resolve("server"))) {
+      const code = fs.readFileSync(file, "utf8");
+      const rel = path.relative(process.cwd(), file);
+      assert.equal(code.includes("大部门"), false, `${rel} should not contain awkward 大部门 copy`);
+    }
+  });
 });
