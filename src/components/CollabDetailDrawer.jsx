@@ -315,7 +315,7 @@ export function CollabDetailDrawer({
       title={task ? task.name : "协同任务详情"}
       subtitle={
         owner
-          ? `归属 ${owner.displayName || owner.username}${owner.departmentName ? `（${owner.departmentName}）` : ""}${task?.version ? ` · v${task.version}` : ""}${task?.updatedByName ? ` · 最近编辑：${task.updatedByName}` : ""}`
+          ? `归属 ${owner.displayName || owner.username}${owner.departmentName ? `（${owner.departmentName}）` : ""}${task?.updatedByName ? ` · 最近编辑：${task.updatedByName}` : ""}`
           : "跨工作台协同视图"
       }
       width={640}
@@ -451,7 +451,7 @@ export function CollabDetailDrawer({
           {conflictTask ? (
             <div className="blocker-box" style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
               <div>
-                <div className="blocker-box-title"><Icon.Alert size={14} /> 检测到多人并发更新（v{conflictTask.version}）</div>
+                <div className="blocker-box-title"><Icon.Alert size={14} /> 检测到多人并发更新</div>
                 <div className="blocker-box-reason">
                   {conflictTask.updatedByName ? `${conflictTask.updatedByName} 刚更新了此任务，` : ""}为避免覆盖他人修改，请先加载最新版本。
                 </div>

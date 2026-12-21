@@ -55,11 +55,11 @@ export function TaskTimeline({
   avatarSize = 20,
   compactSubmit = true
 }) {
-  const [filterMode, setFilterMode] = useState("all"); // "all" | "comments"
+  const [showActivities, setShowActivities] = useState(false);
   const [expanded, setExpanded] = useState(false);
 
   useEffect(() => {
-    setFilterMode("all");
+    setShowActivities(false);
     setExpanded(false);
   }, [taskKey]);
 
@@ -67,7 +67,7 @@ export function TaskTimeline({
   const safeActivities = useMemo(() => (Array.isArray(activities) ? activities : []), [activities]);
 
   const mergedEntries = useMemo(() => {
-    if (filterMode === "comments") {
+    if (!showActivities) {
       return safeComments.map((c) => ({
         kind: "comment",
         key: `c-${c.id}`,
@@ -98,9 +98,8 @@ export function TaskTimeline({
       return x.sortId - y.sortId;
     });
     return list;
-  }, [filterMode, safeActivities, safeComments]);
+  }, [showActivities, safeActivities, safeComments]);
 
-  const totalCount = safeComments.length + safeActivities.length;
   const hiddenCount = !expanded && mergedEntries.length > DEFAULT_VISIBLE_LIMIT
     ? mergedEntries.length - DEFAULT_VISIBLE_LIMIT
     : 0;
@@ -110,29 +109,24 @@ export function TaskTimeline({
     <div className="drawer-section">
       <div className="drawer-section-head">
         <span className="drawer-section-title">
-          <Icon.MessageSquare size={14} /> 协作动态与评论 ({totalCount})
+          <Icon.MessageSquare size={14} /> 协作评论 ({safeComments.length})
         </span>
         {safeActivities.length > 0 ? (
-          <div className="timeline-filter" role="tablist" aria-label="动态筛选">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === "all"}
-              className={`timeline-filter-btn ${filterMode === "all" ? "active" : ""}`}
-              onClick={() => setFilterMode("all")}
-            >
-              全部 ({totalCount})
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={filterMode === "comments"}
-              className={`timeline-filter-btn ${filterMode === "comments" ? "active" : ""}`}
-              onClick={() => setFilterMode("comments")}
-            >
-              仅评论 ({safeComments.length})
-            </button>
-          </div>
+          <button
+            type="button"
+            className={`btn btn-sm ${showActivities ? "btn-secondary" : "btn-ghost"}`}
+            style={{ height: 24, padding: "0 8px", fontSize: 11.5 }}
+            aria-expanded={showActivities}
+            onClick={() => {
+              setShowActivities((prev) => {
+                if (prev) setExpanded(false);
+                return !prev;
+              });
+            }}
+          >
+            <Icon.History size={12} />
+            <span className="tabular">{showActivities ? "收起动态记录" : `操作记录 (${safeActivities.length})`}</span>
+          </button>
         ) : null}
       </div>
 
@@ -148,7 +142,7 @@ export function TaskTimeline({
 
       {!visibleEntries.length ? (
         <div style={{ fontSize: 12.5, color: "var(--ink-muted)", padding: "4px 0 10px" }}>
-          {filterMode === "comments" ? "暂无人工评论，可在下方写下进展或 @同事 发起讨论。" : emptyHint}
+          {safeActivities.length > 0 ? "暂无评论，可在下方补充进展或 @同事 发起讨论。" : emptyHint}
         </div>
       ) : (
         <div className="timeline-stream">

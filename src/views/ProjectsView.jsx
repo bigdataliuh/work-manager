@@ -790,8 +790,8 @@ export function ProjectsView({
                                           {task.workspaceUser?.displayName || task.workspaceUser?.username}
                                         </span>
                                       </span>
-                                      <span style={{ fontSize: 11, color: "var(--ink-faint)", flexShrink: 0 }} className="tabular">
-                                        {task.archived ? "只读归档" : `${roleLabel}${task.version ? ` · v${task.version}` : ""}`}
+                                      <span style={{ fontSize: 11, color: "var(--ink-faint)", flexShrink: 0 }}>
+                                        {task.archived ? "只读归档" : roleLabel}
                                       </span>
                                     </div>
                                     {canDrag ? (
@@ -850,7 +850,7 @@ export function ProjectsView({
                                 <span className="tabular">本周计划 {task.weekPlanDone}/{task.weekPlanTotal}</span>
                               ) : null}
                               {task.updatedByName ? (
-                                <span className="tabular">最近编辑：{task.updatedByName}{task.version ? ` (v${task.version})` : ""}</span>
+                                <span>最近编辑：{task.updatedByName}</span>
                               ) : null}
                             </div>
                           </div>
