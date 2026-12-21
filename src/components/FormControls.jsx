@@ -685,6 +685,7 @@ export function CustomWeekPicker({
   id,
   value, // monday YYYY-MM-DD
   onChange,
+  variant = "field", // "field" | "compact" | "sm"
   disabled = false,
   className = "",
   style,
@@ -770,7 +771,7 @@ export function CustomWeekPicker({
         title={fullLabel}
         aria-label={ariaLabel}
         aria-expanded={open}
-        className={`cselect-trigger cselect-field ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
+        className={`cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
         style={{ padding: "0 8px 0 9px", gap: 4, ...style }}
         onClick={() => !disabled && setOpen((prev) => !prev)}
       >
@@ -842,6 +843,7 @@ export function CustomMonthPicker({
   id,
   value = "",
   onChange,
+  variant = "field", // "field" | "compact" | "sm"
   disabled = false,
   className = "",
   style,
@@ -889,7 +891,7 @@ export function CustomMonthPicker({
         disabled={disabled}
         aria-label={ariaLabel}
         aria-expanded={open}
-        className={`cselect-trigger cselect-field ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
+        className={`cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}
         style={style}
         onClick={() => !disabled && setOpen((prev) => !prev)}
       >

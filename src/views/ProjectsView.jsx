@@ -574,7 +574,7 @@ export function ProjectsView({
 
                     {/* Compact Inline Project KPI Strip (keeps Kanban board prominent above the fold) */}
                     {board?.stats ? (
-                      <div className="report-stats-strip tabular" style={{ borderTop: "1px solid var(--border-subtle)", borderBottom: "none" }}>
+                      <div className="project-stats-strip tabular">
                         <span className="report-stat-chip">
                           推进中 <strong>{board.stats.activeTasks}</strong>
                           <span style={{ color: "var(--ink-muted)" }}>/ 共 {board.stats.totalTasks}</span>
@@ -598,8 +598,8 @@ export function ProjectsView({
 
                   {/* Project Tasks Board (Kanban + List Co-Edit View) */}
                   <div className="card">
-                    <div className="card-header" style={{ flexWrap: "wrap", gap: 8 }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                    <div className="card-header project-board-toolbar">
+                      <div className="project-board-toolbar-left">
                         <div className="segmented" role="tablist" aria-label="项目看板视图">
                           <button
                             type="button"
@@ -626,7 +626,7 @@ export function ProjectsView({
                             {[
                               { key: "all", label: "全部" },
                               { key: "active", label: "推进中" },
-                              { key: "blocked", label: `阻塞 (${board?.stats?.blockedTasks || 0})` },
+                              { key: "blocked", label: board?.stats?.blockedTasks ? `阻塞 ${board.stats.blockedTasks}` : "阻塞" },
                               { key: "done", label: "已完成" }
                             ].map((tab) => (
                               <button
@@ -642,8 +642,8 @@ export function ProjectsView({
                         ) : null}
                       </div>
 
-                      <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
-                        <div className="search-box" style={{ minWidth: 150 }}>
+                      <div className="project-board-toolbar-right">
+                        <div className="search-box">
                           <Icon.Search size={13} className="search-box-icon" />
                           <input
                             value={boardSearch}
@@ -659,8 +659,8 @@ export function ProjectsView({
                         </div>
                         <button
                           type="button"
-                          className={`filter-pill ${onlyOverdue ? "active" : ""}`}
-                          style={onlyOverdue ? { background: "var(--warning)", color: "#fff" } : undefined}
+                          className={`pill-btn ${onlyOverdue ? "active" : ""}`}
+                          style={onlyOverdue ? { background: "var(--warning)", borderColor: "var(--warning)", color: "#fff" } : undefined}
                           onClick={() => setOnlyOverdue((v) => !v)}
                         >
                           逾期
@@ -668,9 +668,9 @@ export function ProjectsView({
                         {boardMode === "kanban" ? (
                           <button
                             type="button"
-                            className={`filter-pill ${onlyBlocked ? "active" : ""}`}
+                            className={`pill-btn ${onlyBlocked ? "active" : ""}`}
                             style={onlyBlocked
-                              ? { background: "var(--danger)", color: "#fff" }
+                              ? { background: "var(--danger)", borderColor: "var(--danger)", color: "#fff" }
                               : (kanbanBlockedCount > 0 ? { color: "var(--danger-text)", borderColor: "var(--danger-soft)" } : undefined)}
                             onClick={() => setOnlyBlocked((v) => !v)}
                           >

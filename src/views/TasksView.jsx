@@ -190,7 +190,7 @@ export function TasksView({
             <Icon.Sliders size={12} /> 筛选{advancedFilterCount > 0 ? ` (${advancedFilterCount})` : ""}
           </button>
           <CustomSelect
-            variant="compact"
+            variant="sm"
             value={sortBy}
             onChange={setSortBy}
             options={[
@@ -244,7 +244,7 @@ export function TasksView({
       <div className="stage-scroll">
         <div className="stage-container">
           {!readOnly && visibleSelectedIds.length > 0 ? (
-            <div className="card" style={{ padding: "10px 14px", marginBottom: 12, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", borderColor: "var(--accent)", background: "var(--accent-soft)" }}>
+            <div className="card tasks-batch-bar">
               <span style={{ fontSize: 13, fontWeight: 600, color: "var(--accent)" }}>
                 已选中 {visibleSelectedIds.length} 项任务
               </span>
@@ -256,7 +256,7 @@ export function TasksView({
                   <Icon.Archive size={13} /> 批量归档
                 </button>
                 <CustomSelect
-                  variant="compact"
+                  variant="sm"
                   value=""
                   placeholder="改优先级…"
                   options={PRIORITY_OPTIONS.map((p) => ({ value: p, label: `设为 ${p} 优先级` }))}
@@ -264,7 +264,7 @@ export function TasksView({
                   ariaLabel="批量修改优先级"
                 />
                 <CustomSelect
-                  variant="compact"
+                  variant="sm"
                   value=""
                   placeholder="改分类…"
                   options={categories.map((c) => ({ value: c, label: c, color: catColor(c, categoryColors) }))}
@@ -273,7 +273,7 @@ export function TasksView({
                 />
                 {projects.length > 0 ? (
                   <CustomSelect
-                    variant="compact"
+                    variant="sm"
                     value=""
                     placeholder="改项目组…"
                     options={[

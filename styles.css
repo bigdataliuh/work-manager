@@ -1117,6 +1117,30 @@ textarea:focus-visible,
   flex-wrap: wrap;
 }
 
+.subbar .cselect-sm,
+.tasks-batch-bar .cselect-sm {
+  height: 28px;
+  font-size: 12px;
+  padding: 0 7px 0 9px;
+}
+
+.subbar .segmented-item {
+  height: 24px;
+  padding: 0 9px;
+}
+
+.tasks-batch-bar {
+  padding: 10px 14px;
+  margin-bottom: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .pill-strip {
   display: flex;
   align-items: center;
@@ -2304,7 +2328,7 @@ textarea:focus-visible,
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 12px;
 }
 
 .report-topbar-left,
@@ -2313,6 +2337,10 @@ textarea:focus-visible,
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+}
+
+.report-topbar-right {
+  flex-shrink: 0;
 }
 
 .report-period-stepper {
@@ -2332,7 +2360,7 @@ textarea:focus-visible,
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 16px;
+  gap: 8px 14px;
   padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
   font-size: 12px;
@@ -2350,7 +2378,56 @@ textarea:focus-visible,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+}
+
+.report-fact-divider {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  flex-shrink: 0;
+}
+
+.report-dingtalk-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.report-action-btn {
+  height: 30px;
+  padding: 0 11px;
+  font-size: 12.5px;
+}
+
+.project-stats-strip,
+.report-stats-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding: 9px 18px;
+  background: var(--surface-subtle);
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--ink-secondary);
+}
+
+.project-board-toolbar {
+  flex-wrap: wrap;
+  gap: 8px 10px;
+}
+
+.project-board-toolbar-left,
+.project-board-toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.project-board-toolbar-right .search-box input {
+  width: 156px;
 }
 
 .report-stat-chip {
@@ -2559,12 +2636,23 @@ textarea:focus-visible,
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.report-subbar-btn {
+  height: 34px;
+  padding: 0 12px;
+  font-size: 12.5px;
 }
 
 .report-doc-title {
   font-size: 13.5px;
   font-weight: 600;
   color: var(--ink-primary);
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .report-ai-banner {
@@ -2901,6 +2989,10 @@ textarea:focus-visible,
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.team-toolbar .search-box input {
+  width: 176px;
 }
 
 .team-filter-pills {
@@ -6417,11 +6509,12 @@ textarea:focus-visible,
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 10px;
+  height: 34px;
+  padding: 0 11px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface);
-  font-size: 12px;
+  font-size: 12.5px;
   color: var(--ink-secondary);
   cursor: pointer;
   user-select: none;
