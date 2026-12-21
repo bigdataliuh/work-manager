@@ -58,6 +58,20 @@ import {
   rankMentionCandidates,
   removeUserMention
 } from "../src/mentions.js";
+import {
+  buildMonthWeekBuckets,
+  buildPersonalReportSource,
+  buildReportTitle,
+  buildStructuredReportRows,
+  cleanReportMentions,
+  dedupePlanEntries,
+  renderStructuredTextReport
+} from "../src/reportBuilder.js";
+import {
+  buildReportClipboardPayload,
+  buildReportWorkbookData,
+  generateXlsxBytes
+} from "../src/reportXlsx.js";
 
 describe("V3.1 audit regression suite — security, sync, dates, mentions, and NLP", () => {
   test("getHierarchyRank does not elevate assistant/secretary/intern titles while preserving peer ranks", () => {
@@ -790,5 +804,227 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     );
     assert.equal(toggled.length, 1);
     assert.match(toggled[0].summary, /完成了 12\/22 排期「核对报价」/);
+  });
+
+  test("reportBuilder deduplicates multi-day plans, cleans @mentions, includes collabTasks, and rolls up same-project tasks", () => {
+    // 1. Mention cleanup strips @names & empty role noise while keeping email intact
+    assert.equal(
+      cleanReportMentions("完成20个文物点位的图像采集工作@卜彦文 @邹可萱"),
+      "完成20个文物点位的图像采集工作"
+    );
+    assert.equal(
+      cleanReportMentions("发送合同到 finance@jswc.cn（办理人@卜彦文 抄送@吕菽菲）"),
+      "发送合同到 finance@jswc.cn"
+    );
+
+    // 2. Multi-day identical plans collapse into a single range entry
+    const deduped = dedupePlanEntries([
+      { day: "2026-12-21", text: "完成20个文物点位的图像采集工作@卜彦文 @邹可萱", done: true },
+      { day: "2026-12-22", text: "完成20个文物点位的图像采集工作@邹可萱 @卜彦文", done: false },
+      { day: "2026-12-23", text: "完成20个文物点位的图像采集工作@卜彦文 @邹可萱", done: false },
+      { day: "2026-12-24", text: "完成20个文物点位的图像采集工作@邹可萱 @卜彦文", done: false },
+      { day: "2026-12-25", text: "完成20个文物点位的图像采集工作@卜彦文 @邹可萱", done: false }
+    ]);
+    assert.equal(deduped.length, 1);
+    assert.equal(deduped[0].dayLabel, "12/21~12/25");
+    assert.match(deduped[0].text, /共5天，已完成1天/);
+
+    // 3. Month week buckets cover full calendar month without dropping trailing days
+    const buckets = buildMonthWeekBuckets("2026-12-01", "2026-12-31");
+    assert.equal(buckets.length, 5);
+    assert.equal(buckets[0].start, "2026-12-01");
+    assert.equal(buckets[buckets.length - 1].end, "2026-12-31");
+
+    // 4. Personal report source includes collabTasks and rolls up 3 same-project tasks into 1 row
+    const projects = [{ id: 10, name: "大报恩寺智能馆长", color: "#059669" }];
+    const data = normalizeData({
+      tasks: [
+        {
+          id: "t1",
+          name: "文物、空间图像采集",
+          category: "紧急任务",
+          projectId: 10,
+          responsible: "我",
+          participants: "@卜彦文 @邹可萱",
+          deadlineMode: "date",
+          deadlineDate: "2026-12-25",
+          dailyActions: {
+            "2026-12-21": [{ title: "完成20个文物点位采集@卜彦文", done: true, status: "done" }],
+            "2026-12-22": [{ title: "完成20个文物点位采集@邹可萱", done: false, status: "pending" }]
+          }
+        },
+        {
+          id: "t2",
+          name: "文字语料结构化",
+          category: "日常任务",
+          projectId: 10,
+          responsible: "我",
+          participants: "@邹可萱",
+          dailyActions: {
+            "2026-12-29": [{ title: "语料送报恩寺审核", done: false, status: "pending" }]
+          }
+        },
+        {
+          id: "t3",
+          name: "文旅集团AI数智引擎",
+          category: "内部项目",
+          responsible: "我",
+          dailyActions: {
+            "2026-12-21": [{ title: "编制资本金验收材料", done: false, status: "pending" }]
+          }
+        }
+      ],
+      inbox: [
+        { id: "in1", day: "2026-12-21", text: "确认展厅补拍档期", done: true, doneDay: "2026-12-21" }
+      ]
+    });
+    const collabTasks = [
+      {
+        id: "ct1",
+        name: "AI+AR智能馆长联调",
+        category: "内部项目",
+        projectId: 10,
+        responsible: "汤林超",
+        participants: "@刘昊 @卜彦文",
+        workspaceUser: { id: 9, displayName: "汤林超", username: "tanglc" },
+        dailyActions: {
+          "2026-12-21": [{ title: "陪同客户体验智能馆长", done: true, status: "done" }]
+        }
+      }
+    ];
+
+    const source = buildPersonalReportSource({
+      data,
+      collabTasks,
+      projects,
+      authorName: "刘昊",
+      mode: "weekly",
+      weekStart: "2026-12-21",
+      weekEnd: "2026-12-27",
+      todayKey: "2026-12-21"
+    });
+    assert.equal(source.items.length, 5); // 3 own + 1 collab + 1 inbox
+
+    const rolled = buildStructuredReportRows({
+      items: source.items,
+      mode: "weekly",
+      groupByProject: true,
+      weekBuckets: []
+    });
+    // 3 project-10 tasks roll up into 1 row + t3 + inbox = 3 rows total
+    assert.equal(rolled.length, 3);
+    assert.equal(rolled[0].isProjectGroup, true);
+    assert.equal(rolled[0].name, "大报恩寺智能馆长");
+    assert.equal(rolled[0].subTaskCount, 3);
+    assert.match(rolled[0].deliverables, /1、文物、空间图像采集/);
+    assert.match(rolled[0].deliverables, /2、文字语料结构化/);
+    assert.match(rolled[0].deliverables, /3、AI\+AR智能馆长联调/);
+    assert.equal(rolled[0].owner, "刘昊、汤林超");
+    assert.equal(rolled[0].members, "卜彦文、邹可萱");
+    assert.equal(rolled[0].progressText.includes("@卜彦文"), false);
+
+    // 5. Flat mode keeps each item as its own row
+    const flat = buildStructuredReportRows({
+      items: source.items,
+      mode: "weekly",
+      groupByProject: false,
+      weekBuckets: []
+    });
+    assert.equal(flat.length, 5);
+
+    // 6. Text formatter omits empty sections (e.g. when only in-progress items exist)
+    const onlyActiveText = renderStructuredTextReport({
+      title: buildReportTitle({ scope: "personal", authorName: "刘昊", mode: "weekly", rangeStart: "2026-12-21", rangeEnd: "2026-12-27" }),
+      rows: rolled.filter((r) => r.name === "文旅集团AI数智引擎"),
+      mode: "weekly",
+      scope: "personal",
+      tone: "chat"
+    });
+    assert.equal(onlyActiveText.includes("暂无已完成"), false);
+    assert.match(onlyActiveText, /【本周推进中】/);
+  });
+
+  test("reportXlsx generates standards-compliant OOXML .xlsx binary archive and merged WPS HTML clipboard", () => {
+    const weekBuckets = buildMonthWeekBuckets("2026-12-01", "2026-12-31");
+    const rows = [
+      {
+        id: "proj:10",
+        isProjectGroup: true,
+        subTaskCount: 2,
+        name: "大报恩寺 & 智能馆长 <V2>",
+        deliverables: "1、文物图像采集\n2、文字语料结构化",
+        startLabel: "12月1日",
+        endLabel: "12月31日",
+        owner: "刘昊、汤林超",
+        members: "卜彦文、邹可萱",
+        status: "推进中",
+        progressText: "已完成首批 20 点位",
+        nextText: "下周送馆方审核",
+        risk: "",
+        score: "",
+        weeks: weekBuckets.map((_, i) => ({
+          plan: i === 3 ? "推进采集与送审" : "",
+          done: i === 3 ? "已完成 20 点位" : ""
+        }))
+      }
+    ];
+    const wb = buildReportWorkbookData({
+      title: "数智产品部工作月报（2026年12月）",
+      mode: "monthly",
+      excelLayout: "assessment",
+      weekBuckets,
+      rows,
+      editedCells: { "proj:10::score": "15" }
+    });
+
+    const bytes = generateXlsxBytes(wb);
+    assert.ok(bytes instanceof Uint8Array);
+    assert.ok(bytes.length > 1000);
+    // Verify ZIP magic PK\x03\x04 at start & EOCD PK\x05\x06 near end
+    assert.equal(bytes[0], 0x50);
+    assert.equal(bytes[1], 0x4b);
+    assert.equal(bytes[2], 0x03);
+    assert.equal(bytes[3], 0x04);
+
+    // Parse all local file entries out of the STORE ZIP archive and verify XML contents
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const decoder = new TextDecoder();
+    const files = new Map();
+    let offset = 0;
+    while (offset + 30 <= bytes.length && view.getUint32(offset, true) === 0x04034b50) {
+      const compMethod = view.getUint16(offset + 8, true);
+      const compSize = view.getUint32(offset + 18, true);
+      const nameLen = view.getUint16(offset + 26, true);
+      const extraLen = view.getUint16(offset + 28, true);
+      assert.equal(compMethod, 0);
+      const name = decoder.decode(bytes.subarray(offset + 30, offset + 30 + nameLen));
+      const dataStart = offset + 30 + nameLen + extraLen;
+      const content = decoder.decode(bytes.subarray(dataStart, dataStart + compSize));
+      files.set(name, content);
+      offset = dataStart + compSize;
+    }
+
+    assert.deepEqual(
+      [...files.keys()].sort(),
+      [
+        "[Content_Types].xml",
+        "_rels/.rels",
+        "xl/_rels/workbook.xml.rels",
+        "xl/styles.xml",
+        "xl/workbook.xml",
+        "xl/worksheets/sheet1.xml"
+      ]
+    );
+    const sheetXml = files.get("xl/worksheets/sheet1.xml");
+    assert.match(sheetXml, /大报恩寺 &amp; 智能馆长 &lt;V2&gt;/);
+    assert.match(sheetXml, /<mergeCells count=/);
+    assert.match(sheetXml, /state="frozen"/);
+    assert.match(sheetXml, /<v>15<\/v>/);
+
+    // Clipboard payload emits merged rowspan/colspan HTML headers + TSV
+    const clip = buildReportClipboardPayload(wb);
+    assert.match(clip.html, /rowspan="2"/);
+    assert.match(clip.html, /colspan="2"/);
+    assert.match(clip.tsv, /第一周\(12\.1-12\.6\)-工作计划/);
   });
 });

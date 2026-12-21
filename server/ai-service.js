@@ -764,7 +764,7 @@ export async function aiBreakdownTask(user, { name, description = "", category =
 
 // ---- 4. AI Smart Daily/Weekly Report Polish & Review ----
 
-export function buildReportPolishSystemPrompt({ mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人" } = {}) {
+export function buildReportPolishSystemPrompt({ mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人", refine = "" } = {}) {
   const safeScopeLabel = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
   const isAggregate = scope === "department" || scope === "project" || (!scope && /部门|团队|项目/.test(safeScopeLabel));
 
@@ -774,6 +774,12 @@ export function buildReportPolishSystemPrompt({ mode = "weekly", style = "execut
     dingtalk: "钉钉/微信群快报：言简意赅、每条控制在 1~2 行内，手机端一眼扫完重点，不啰嗦。"
   };
   const styleDesc = Object.hasOwn(styleMap, style) ? styleMap[style] : "结构清晰、语言精炼专业。";
+
+  const refineNote = refine === "compact"
+    ? "额外精简指令：在原稿基础上进一步压缩篇幅约 40%，去掉重复铺垫与过程细节，每项工作尽量用 1 句凝练表达。"
+    : refine === "result"
+      ? "额外成果强化指令：优先把已完成的交付结果、关键进展与数据节点往前放，弱化日常琐碎动作，凸显实际产出。"
+      : "";
 
   const formatRule = format === "formal"
     ? "排版要求：使用正式中文汇报结构（一、核心成果 / 二、推进中事项 / 三、下阶段计划 / 四、风险与需协调，子项用 1. 2. 编号），严禁出现 ###、##、** 等任何 Markdown 源码符号！"
@@ -794,7 +800,7 @@ export function buildReportPolishSystemPrompt({ mode = "weekly", style = "execut
   return `你是资深企业运营与汇报顾问。
 请基于用户提供的原始${safeScopeLabel}${modeLabel}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并给出复盘洞察与下阶段优先建议。
 风格要求：${styleDesc}
-${scopeGuidance}
+${refineNote ? `${refineNote}\n` : ""}${scopeGuidance}
 ${formatRule}
 JSON 格式要求：
 1. 严格输出合法 JSON 对象，字符串内的换行使用单个标准 JSON 换行转义，绝对不要双重转义成 "\\\\n"。
@@ -807,13 +813,13 @@ JSON 格式要求：
 }`;
 }
 
-export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人" }) {
+export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人", refine = "" }) {
   const cleanRaw = String(rawReport || "").trim();
   if (!cleanRaw || cleanRaw.length > 16000) {
     throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
   }
 
-  const systemPrompt = buildReportPolishSystemPrompt({ mode, style, format, scope, scopeLabel });
+  const systemPrompt = buildReportPolishSystemPrompt({ mode, style, format, scope, scopeLabel, refine });
 
   let result = await callChatCompletion({
     userId: user.id,
@@ -845,6 +851,141 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
     highlights: Array.isArray(parsed.highlights) ? parsed.highlights.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : [],
     risks: Array.isArray(parsed.risks) ? parsed.risks.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : [],
     nextSuggestions: Array.isArray(parsed.nextSuggestions) ? parsed.nextSuggestions.map((s) => normalizeAiText(s, { stripMarkdown: true })).filter(Boolean).slice(0, 5) : []
+  };
+}
+
+export async function aiPolishReportTable(user, {
+  rows = [],
+  mode = "weekly",
+  scopeLabel = "个人",
+  layout = "standard", // "standard" | "assessment"
+  weekLabels = [],
+  refine = "" // "" | "compact" | "result"
+} = {}) {
+  if (!Array.isArray(rows) || !rows.length || rows.length > 40) {
+    throw Object.assign(new Error("表格汇报项数量需在 1~40 项之间"), { code: "INVALID_INPUT" });
+  }
+
+  const isAssessment = mode === "monthly" && layout === "assessment";
+  const safeScope = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
+  const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
+
+  const sanitizedRows = rows.map((r) => {
+    const base = {
+      id: String(r?.id || "").slice(0, 120),
+      name: String(r?.name || "").trim().slice(0, 160),
+      status: String(r?.status || "").trim().slice(0, 20),
+      progress: String(r?.progress || "").trim().slice(0, 1200),
+      next: String(r?.next || "").trim().slice(0, 600)
+    };
+    if (isAssessment && Array.isArray(r?.weeks)) {
+      base.weeks = r.weeks.slice(0, 6).map((w) => ({
+        plan: String(w?.plan || "").trim().slice(0, 400),
+        done: String(w?.done || "").trim().slice(0, 400)
+      }));
+    }
+    return base;
+  }).filter((r) => r.id && r.name);
+
+  if (!sanitizedRows.length) {
+    throw Object.assign(new Error("没有可提炼的表格内容"), { code: "INVALID_INPUT" });
+  }
+
+  const refineInstruction = refine === "compact"
+    ? "精简要求：每个单元格尽量压到 1 句凝练短语（15~45字），去掉一切冗余字眼。"
+    : refine === "result"
+      ? "成果要求：优先突出已交付成果、完成数量和推进状态，结论前置。"
+      : "提炼要求：将同项目多日零散流水账压缩为适合直接填进 Excel 考核表的干练中文短句，去除重复与口语词。";
+
+  const systemPrompt = isAssessment
+    ? `你是企业运营与 Excel 月报提炼助手。请把用户提供的${safeScope}${modeLabel}表格行内容提炼为干净、紧凑、可直接填进公司月报考核表的表述。
+规则：
+1. 严守事实边界，绝不编造不存在的数据或进度；原本为空的周次保持空字符串 ""。
+2. ${refineInstruction}
+3. 严格保留输入里的每条 id 和 weeks 数组长度（共 ${Array.isArray(weekLabels) ? weekLabels.length : 4} 周：${(weekLabels || []).join(" / ")}），严禁 Markdown 符号（###、** 等）。
+4. 严格输出合法 JSON：
+{
+  "summary": "一句话概括本次提炼重点（25字内）",
+  "rows": [
+    {
+      "id": "原样返回输入id",
+      "weeks": [
+        { "plan": "提炼后的该周工作计划（原为空则空串）", "done": "提炼后的该周完成情况（原为空则空串）" }
+      ]
+    }
+  ]
+}`
+    : `你是企业运营与 Excel 汇报提炼助手。请把用户提供的${safeScope}${modeLabel}表格行内容提炼为干净、紧凑、可直接填进公司工作汇报 Excel 表的表述。
+规则：
+1. 严守事实边界，绝不编造不存在的数据或完成状态；原本为 "—" 或空的计划保持 "—"。
+2. ${refineInstruction}
+3. 严格保留输入里的每条 id，严禁 Markdown 符号（###、** 等）。
+4. 严格输出合法 JSON：
+{
+  "summary": "一句话概括本次提炼重点（25字内）",
+  "rows": [
+    {
+      "id": "原样返回输入id",
+      "progress": "提炼后的本期进展与完成情况",
+      "next": "提炼后的下阶段计划（无则写 —）"
+    }
+  ]
+}`;
+
+  const userPrompt = JSON.stringify({ rows: sanitizedRows });
+
+  let result = await callChatCompletion({
+    userId: user.id,
+    feature: "polish_report_table",
+    systemPrompt,
+    userPrompt,
+    expectJson: true,
+    maxTokens: 3200
+  });
+
+  let parsed = extractJsonFromText(result.content);
+  if (!Array.isArray(parsed?.rows)) {
+    result = await callChatCompletion({
+      userId: user.id,
+      feature: "polish_report_table",
+      systemPrompt,
+      userPrompt,
+      expectJson: false,
+      temperature: 0.1,
+      maxTokens: 3200
+    });
+    parsed = extractJsonFromText(result.content);
+  }
+  if (!Array.isArray(parsed?.rows)) {
+    throw Object.assign(new Error("AI 表格提炼结果格式异常，请重试"), { code: "AI_PARSE_ERROR" });
+  }
+
+  const allowedIds = new Set(sanitizedRows.map((r) => r.id));
+  const outRows = [];
+  for (const r of parsed.rows) {
+    const id = String(r?.id || "");
+    if (!allowedIds.has(id)) continue;
+    if (isAssessment) {
+      const weeks = Array.isArray(r?.weeks)
+        ? r.weeks.slice(0, 6).map((w) => ({
+            plan: normalizeAiText(w?.plan || "", { stripMarkdown: true }),
+            done: normalizeAiText(w?.done || "", { stripMarkdown: true })
+          }))
+        : [];
+      outRows.push({ id, weeks });
+    } else {
+      outRows.push({
+        id,
+        progress: normalizeAiText(r?.progress || "", { stripMarkdown: true }),
+        next: normalizeAiText(r?.next || "—", { stripMarkdown: true }) || "—"
+      });
+    }
+  }
+
+  return {
+    model: result.model,
+    summary: normalizeAiText(parsed.summary || "已完成表格内容提炼去重", { stripMarkdown: true }),
+    rows: outRows
   };
 }
 

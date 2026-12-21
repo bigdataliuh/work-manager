@@ -549,6 +549,10 @@ export async function aiPolishReport(payload, { signal } = {}) {
   return request("/ai/polish-report", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
+export async function aiPolishReportTable(payload, { signal } = {}) {
+  return request("/ai/polish-report-table", { method: "POST", body: JSON.stringify(payload), signal });
+}
+
 export async function listMentionUsers() {
   const json = await request("/users");
   return json.users || [];

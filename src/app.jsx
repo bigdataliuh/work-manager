@@ -2077,6 +2077,7 @@ function App() {
   const renderReport = () => (
     <ReportView
       data={data}
+      collabTasks={collabTasks}
       todayKey={todayKey}
       authorName={workspaceUser?.displayName || workspaceUser?.username}
       isImpersonating={isImpersonating}
@@ -2232,7 +2233,7 @@ function App() {
         ? `${workspaceUser.displayName || workspaceUser.username} 已加入 ${projects.length} 个项目组`
         : `已加入 ${projects.length} 个项目组`
     },
-    report: { title: "工作汇报", sub: "日报 / 周报 / 月报 · 个人、部门与项目汇总 · AI 润色与钉钉直推" },
+    report: { title: "工作汇报", sub: "日报 / 周报 / 月报 · 按项目归并 · Excel 表格导出与 AI 润色" },
     team: { title: "团队总览", sub: isSuperAdmin ? "全公司成员负荷、阻塞与风险穿透" : `${currentUser.departmentName || "本部门"}成员负荷与进展` },
     archive: { title: "已完结归档", sub: `共 ${data.archivedTasks.length} 项历史归档` },
     settings: { title: "设置中心", sub: isSuperAdmin ? "账号安全、钉钉推送、AI 助手与数据容灾" : "账号安全、钉钉推送与个人偏好" }

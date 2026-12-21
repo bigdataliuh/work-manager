@@ -481,6 +481,50 @@ export async function buildTeamReport({
   const blockerEntries = [];
   const activeMembers = new Set();
   const tasksWithDoneActionsInPeriod = new Set();
+  const structuredTaskMap = new Map();
+  const structuredInboxItems = [];
+
+  const ensureStructuredTask = (row, user) => {
+    const composite = `${row.workspace_user_id}:${row.task_id || row.id}`;
+    let item = structuredTaskMap.get(composite);
+    if (!item) {
+      const memberLabel = user.displayName || user.username;
+      const rawResp = String(row.responsible || "").trim();
+      const ownerName = rawResp && rawResp !== "我" ? rawResp : memberLabel;
+      item = {
+        id: `task:${composite}`,
+        kind: "task",
+        workspaceUserId: Number(row.workspace_user_id),
+        taskId: String(row.task_id || row.id),
+        name: row.task_name || row.name || "未命名任务",
+        description: String(row.description || "").trim(),
+        category: row.category || "未分类",
+        projectId: row.project_id ? Number(row.project_id) : null,
+        projectName: String(row.project_name || "").trim(),
+        projectColor: String(row.project_color || "").trim(),
+        status: row.is_archived ? "已完成" : (row.status || "进行中"),
+        priority: row.priority || "中",
+        blocked: Boolean(!row.is_archived && row.blocked),
+        blockerReason: String(row.blocker_reason || "").trim(),
+        deadlineMode: row.deadline_mode || "none",
+        deadlineDate: row.deadline_date || "",
+        deadlineText: String(row.deadline_text || "").trim(),
+        ownerName,
+        workspaceUserName: memberLabel,
+        departmentName: user.departmentName || "",
+        participants: String(row.participants || "").trim(),
+        isCollab: false,
+        collabOwner: "",
+        startDay: "",
+        endDay: "",
+        periodPlans: [],
+        nextPlans: [],
+        archivedInPeriod: false
+      };
+      structuredTaskMap.set(composite, item);
+    }
+    return item;
+  };
 
   if (ids.length) {
     const pool = getDbPool();
@@ -498,9 +542,13 @@ export async function buildTeamReport({
 
       const [actionRows] = await pool.query(
         `SELECT tda.workspace_user_id, tda.task_id, tda.day_key, tda.title, tda.content, tda.status, tda.done,
-                t.name AS task_name, t.category, t.is_archived
+                t.name AS task_name, t.category, t.status AS task_status, t.priority, t.responsible, t.participants,
+                t.project_id, t.description, t.blocked, t.blocker_reason, t.deadline_mode, t.deadline_date,
+                t.deadline_text, t.is_archived,
+                p.name AS project_name, p.color AS project_color
            FROM task_daily_actions tda
            JOIN tasks t ON t.workspace_user_id = tda.workspace_user_id AND t.id = tda.task_id
+           LEFT JOIN projects p ON p.id = t.project_id
           WHERE tda.workspace_user_id IN (?)
             AND tda.status <> 'canceled'
             AND ${dateCondition}${projectSql}
@@ -532,10 +580,28 @@ export async function buildTeamReport({
           } else {
             inProgressEntries.push(entry);
           }
+          const stItem = ensureStructuredTask({ ...row, status: row.task_status }, user);
+          stItem.periodPlans.push({
+            day,
+            title: row.title || "",
+            content: row.content || "",
+            text,
+            done: isDone,
+            status: row.status || (isDone ? "done" : "pending")
+          });
         }
 
         if (!isArchived && includeUpcoming && nextStart && nextEnd && day >= nextStart && day <= nextEnd && !isDone) {
           nextEntries.push({ member: memberLabel, deptSuffix, task: taskName, category, day, text });
+          const stItem = ensureStructuredTask({ ...row, status: row.task_status }, user);
+          stItem.nextPlans.push({
+            day,
+            title: row.title || "",
+            content: row.content || "",
+            text,
+            done: false,
+            status: row.status || "pending"
+          });
         }
       }
     }
@@ -548,9 +614,12 @@ export async function buildTeamReport({
       ? [ids, projectFilter, archStartBound, archEndBound, "已完成"]
       : [ids, archStartBound, archEndBound, "已完成"];
     const [taskRows] = await pool.query(
-      `SELECT t.workspace_user_id, t.id, t.name, t.category, t.status, t.blocked, t.blocker_reason,
-              t.deadline_mode, t.deadline_date, t.is_archived, t.archived_at
+      `SELECT t.workspace_user_id, t.id, t.name, t.category, t.status, t.priority, t.responsible, t.participants,
+              t.project_id, t.description, t.blocked, t.blocker_reason,
+              t.deadline_mode, t.deadline_date, t.deadline_text, t.is_archived, t.archived_at,
+              p.name AS project_name, p.color AS project_color
          FROM tasks t
+         LEFT JOIN projects p ON p.id = t.project_id
         WHERE t.workspace_user_id IN (?)${projectSql}
           AND (
             (t.is_archived = 1 AND t.archived_at >= ? AND t.archived_at <= ?)
@@ -573,8 +642,18 @@ export async function buildTeamReport({
         if (archDay && archDay >= rangeStart && archDay <= rangeEnd) {
           activeMembers.add(user.id);
           const composite = `${row.workspace_user_id}:${row.id}`;
+          const stItem = ensureStructuredTask(row, user);
+          stItem.archivedInPeriod = true;
           if (!tasksWithDoneActionsInPeriod.has(composite)) {
             doneEntries.push({ member: memberLabel, deptSuffix, task: taskName, category, day: archDay, text: "任务已完结归档" });
+            stItem.periodPlans.push({
+              day: archDay,
+              title: "任务已完结归档",
+              content: "",
+              text: "任务已完结归档",
+              done: true,
+              status: "done"
+            });
           }
         }
       }
@@ -582,6 +661,7 @@ export async function buildTeamReport({
       if (!row.is_archived && includeRisks && row.status !== "已完成") {
         if (row.blocked) {
           blockerEntries.push(`[${memberLabel}] ${taskName}${row.blocker_reason ? `（阻塞：${row.blocker_reason}）` : "（已标记阻塞）"}`);
+          ensureStructuredTask(row, user);
         }
         // Always evaluate overdue/due-soon relative to Beijing today (NOT rangeEnd, so future tasks in weekly/monthly reports are never mislabeled overdue!)
         if (row.deadline_mode === "date" && row.deadline_date) {
@@ -616,23 +696,79 @@ export async function buildTeamReport({
           if (!text) continue;
           const itemDay = isValidIsoDay(item.day) ? item.day : "";
           const doneDay = isValidIsoDay(item.doneDay) ? item.doneDay : itemDay;
+          const periodPlans = [];
+          const nextPlans = [];
           if (item.done) {
             if (doneDay && doneDay >= rangeStart && doneDay <= rangeEnd) {
               activeMembers.add(user.id);
               doneEntries.push({ member: memberLabel, deptSuffix, task: "今日小事", category: "今日小事", day: doneDay, text, waiting: false });
+              periodPlans.push({ day: doneDay, title: text, content: "", text, done: true, status: "done" });
             }
           } else if (itemDay) {
             if (itemDay >= rangeStart && itemDay <= rangeEnd) {
               activeMembers.add(user.id);
               inProgressEntries.push({ member: memberLabel, deptSuffix, task: "今日小事", category: "今日小事", day: itemDay, text, waiting: false });
+              periodPlans.push({ day: itemDay, title: text, content: "", text, done: false, status: "pending" });
             } else if (includeUpcoming && nextStart && nextEnd && itemDay >= nextStart && itemDay <= nextEnd) {
               nextEntries.push({ member: memberLabel, deptSuffix, task: "今日小事", category: "今日小事", day: itemDay, text });
+              nextPlans.push({ day: itemDay, title: text, content: "", text, done: false, status: "pending" });
             }
+          }
+          if (periodPlans.length || nextPlans.length) {
+            const refDay = doneDay || itemDay || rangeStart;
+            structuredInboxItems.push({
+              id: `inbox:${user.id}:${item.id || `${refDay}:${text.slice(0, 24)}`}`,
+              kind: "inbox",
+              workspaceUserId: user.id,
+              taskId: null,
+              name: text,
+              description: "",
+              category: "今日小事",
+              projectId: null,
+              projectName: "",
+              projectColor: "",
+              status: item.done ? "已完成" : "进行中",
+              priority: "低",
+              blocked: false,
+              blockerReason: "",
+              deadlineMode: "none",
+              deadlineDate: "",
+              deadlineText: "",
+              ownerName: memberLabel,
+              workspaceUserName: memberLabel,
+              departmentName: user.departmentName || "",
+              participants: "",
+              isCollab: false,
+              collabOwner: "",
+              startDay: refDay,
+              endDay: refDay,
+              periodPlans,
+              nextPlans,
+              archivedInPeriod: false
+            });
           }
         }
       }
     }
   }
+
+  // Finalize startDay / endDay on each structured task item
+  const structuredItems = [];
+  for (const st of structuredTaskMap.values()) {
+    const startCandidates = [
+      ...st.periodPlans.map((p) => p.day),
+      ...st.nextPlans.map((p) => p.day)
+    ].filter(isValidIsoDay).sort();
+    const endCandidates = [
+      st.deadlineMode === "date" && isValidIsoDay(st.deadlineDate) ? st.deadlineDate : "",
+      ...st.periodPlans.map((p) => p.day),
+      ...st.nextPlans.map((p) => p.day)
+    ].filter(isValidIsoDay).sort();
+    st.startDay = startCandidates[0] || rangeStart;
+    st.endDay = endCandidates[endCandidates.length - 1] || st.startDay || rangeEnd;
+    structuredItems.push(st);
+  }
+  structuredItems.push(...structuredInboxItems);
 
   const CN_NUM = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十"];
   const formal = format === "formal";
@@ -721,6 +857,14 @@ export async function buildTeamReport({
       nextPlanCount: nextEntries.length,
       riskCount: blockerEntries.length + riskEntries.length,
       blockerCount: blockerEntries.length
+    },
+    structured: {
+      rangeStart,
+      rangeEnd,
+      nextStart,
+      nextEnd,
+      scopeLabel,
+      items: structuredItems
     }
   };
 }

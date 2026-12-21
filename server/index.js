@@ -35,6 +35,7 @@ import { diffIsoDays, isValidIsoDay } from "./date-utils.js";
 import {
   aiBreakdownTask,
   aiPolishReport,
+  aiPolishReportTable,
   ensureAiSchema,
   getAdminAiConfigView,
   getUserAiStatus,
@@ -1749,6 +1750,15 @@ app.post("/api/ai/breakdown", requireAuth, async (request, response, next) => {
 app.post("/api/ai/polish-report", requireAuth, async (request, response, next) => {
   try {
     const result = await aiPolishReport(request.user, request.body || {});
+    response.json(result);
+  } catch (error) {
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/polish-report-table", requireAuth, async (request, response, next) => {
+  try {
+    const result = await aiPolishReportTable(request.user, request.body || {});
     response.json(result);
   } catch (error) {
     handleAiError(error, response, next);
