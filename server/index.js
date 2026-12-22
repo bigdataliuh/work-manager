@@ -1,4 +1,5 @@
 import "dotenv/config";
+import fsPromises from "node:fs/promises";
 import cors from "cors";
 import express from "express";
 
@@ -120,24 +121,32 @@ import {
   saveKbConfig,
   testKbConnection
 } from "./bailian-kb-client.js";
+import { parseMultipartKbUpload } from "./kb-multipart.js";
 import {
   KB_MAX_FILE_BYTES,
   archiveKbDocument,
+  checkDuplicateKbDocumentForActor,
   createKbDocument,
   createKbFolder,
   deleteKbDocument,
   deleteKbFolder,
   ensureKbSchema,
+  getKbAnalyticsForActor,
+  getKbDocumentStructuredPreviewForActor,
   listKbFoldersForActor,
   listKbOverviewAndDocs,
+  markKbDocumentReviewed,
   readKbDocumentFileForActor,
+  recordKbDocumentAccess,
   renameKbFolder,
   replaceKbDocumentVersion,
+  resolveKbTempDir,
   restoreKbDocument,
   retryKbDocumentIndex,
   searchKnowledgeBaseForActor,
   startKbIndexPoller,
   stopKbIndexPoller,
+  transferUserKbAssets,
   updateKbDocument
 } from "./kb-repository.js";
 import {
@@ -1827,14 +1836,19 @@ function handleKbError(error, response, next) {
     return;
   }
   if (code === "FILE_TOO_LARGE" || error?.type === "entity.too.large") {
-    response.status(413).json({ message: "单个文件不能超过 50 MB", code: "FILE_TOO_LARGE" });
+    response.status(413).json({ message: error?.message || "单个文件不能超过 50 MB", code: "FILE_TOO_LARGE" });
+    return;
+  }
+  if (code === "STORAGE_QUOTA_EXCEEDED") {
+    response.status(413).json({ message: error.message, code });
     return;
   }
   if ([
     "INVALID_KB_CONFIG", "KB_NOT_CONFIGURED", "EMPTY_FILE", "INVALID_FILE_NAME",
     "INVALID_TITLE", "INVALID_SCOPE", "NO_DEPARTMENT", "EMPTY_CUSTOM_ACL",
-    "INVALID_DOCUMENT_ID", "INVALID_STORAGE_KEY", "INVALID_META",
-    "INVALID_FOLDER", "FOLDER_EXISTS", "DOC_ARCHIVED"
+    "INVALID_DOCUMENT_ID", "INVALID_STORAGE_KEY", "INVALID_META", "INVALID_MULTIPART",
+    "INVALID_FOLDER", "FOLDER_EXISTS", "DOC_ARCHIVED", "INVALID_TRANSFER",
+    "UNSUPPORTED_PREVIEW", "LEGACY_OFFICE_FORMAT", "INVALID_ZIP", "ZIP_TOO_COMPLEX", "INVALID_DOCX"
   ].includes(code)) {
     response.status(400).json({ message: error.message, code });
     return;
@@ -1887,6 +1901,7 @@ app.get("/api/kb/documents", requireAuth, async (request, response, next) => {
       query: String(request.query.query || ""),
       fileGroup: String(request.query.fileGroup || "all"),
       onlyMine: request.query.onlyMine === "1" || request.query.onlyMine === "true",
+      onlyNeedsReview: request.query.onlyNeedsReview === "1" || request.query.onlyNeedsReview === "true",
       archived: request.query.archived === "1" || request.query.archived === "true",
       sortBy: String(request.query.sortBy || "updated_desc"),
       page: request.query.page ? Number(request.query.page) : 1,
@@ -1942,23 +1957,103 @@ const kbUploadRawMiddleware = express.raw({
   limit: KB_MAX_FILE_BYTES + 1024 * 1024
 });
 
-app.post("/api/kb/documents/upload", requireAuth, kbUploadRawMiddleware, async (request, response, next) => {
+function runMiddleware(middleware, request, response) {
+  return new Promise((resolve, reject) => {
+    middleware(request, response, (err) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
+async function readKbUploadPayload(request, response) {
+  const contentType = String(request.headers["content-type"] || "");
+  if (/^multipart\/form-data\b/i.test(contentType)) {
+    const parsed = await parseMultipartKbUpload(request, contentType, {
+      maxFileBytes: KB_MAX_FILE_BYTES,
+      tempDir: resolveKbTempDir()
+    });
+    let meta = {};
+    if (parsed.fields.meta) {
+      try {
+        meta = JSON.parse(parsed.fields.meta);
+      } catch {
+        if (parsed.file?.tempFilePath) await fsPromises.unlink(parsed.file.tempFilePath).catch(() => {});
+        throw Object.assign(new Error("文件元数据格式错误"), { code: "INVALID_META" });
+      }
+    }
+    if (!parsed.file || !parsed.file.tempFilePath) {
+      throw Object.assign(new Error("请选择要上传的文件"), { code: "EMPTY_FILE" });
+    }
+    return {
+      meta,
+      buffer: null,
+      tempFilePath: parsed.file.tempFilePath,
+      fileSize: parsed.file.size,
+      sha256: parsed.file.sha256,
+      fileName: meta?.fileName || parsed.file.fileName || "",
+      mimeType: meta?.mimeType || parsed.file.mimeType || "application/octet-stream"
+    };
+  }
+
+  // Legacy octet-stream + X-KB-Meta header fallback
+  await runMiddleware(kbUploadRawMiddleware, request, response);
+  const rawMetaB64 = String(request.headers["x-kb-meta"] || "").trim();
+  if (!rawMetaB64) {
+    throw Object.assign(new Error("缺少文件元数据"), { code: "INVALID_META" });
+  }
+  let meta;
   try {
-    const rawMetaB64 = String(request.headers["x-kb-meta"] || "").trim();
-    if (!rawMetaB64) {
-      throw Object.assign(new Error("缺少文件元数据头"), { code: "INVALID_META" });
-    }
-    let meta;
-    try {
-      meta = JSON.parse(Buffer.from(rawMetaB64, "base64").toString("utf8"));
-    } catch {
-      throw Object.assign(new Error("文件元数据格式错误"), { code: "INVALID_META" });
-    }
-    const buffer = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+    meta = JSON.parse(Buffer.from(rawMetaB64, "base64").toString("utf8"));
+  } catch {
+    throw Object.assign(new Error("文件元数据格式错误"), { code: "INVALID_META" });
+  }
+  const buffer = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+  return {
+    meta,
+    buffer,
+    tempFilePath: null,
+    fileSize: buffer.length,
+    sha256: "",
+    fileName: meta?.fileName || "",
+    mimeType: meta?.mimeType || "application/octet-stream"
+  };
+}
+
+app.get("/api/kb/analytics", requireAuth, async (request, response, next) => {
+  try {
+    const analytics = await getKbAnalyticsForActor(request.user);
+    response.json(analytics);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/documents/check-duplicate", requireAuth, async (request, response, next) => {
+  try {
+    const result = await checkDuplicateKbDocumentForActor(request.user, {
+      sha256: String(request.body?.sha256 || ""),
+      fileName: String(request.body?.fileName || "")
+    });
+    response.json(result);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/documents/upload", requireAuth, async (request, response, next) => {
+  let tempPathToClean = "";
+  try {
+    const payload = await readKbUploadPayload(request, response);
+    tempPathToClean = payload.tempFilePath || "";
+    const meta = payload.meta || {};
     const created = await createKbDocument(request.user, {
-      fileName: meta?.fileName || "",
-      mimeType: meta?.mimeType || "",
-      buffer,
+      fileName: payload.fileName,
+      mimeType: payload.mimeType,
+      buffer: payload.buffer,
+      tempFilePath: payload.tempFilePath,
+      fileSize: payload.fileSize,
+      sha256: payload.sha256,
       title: meta?.title || "",
       description: meta?.description || "",
       tags: meta?.tags || "",
@@ -1968,33 +2063,42 @@ app.post("/api/kb/documents/upload", requireAuth, kbUploadRawMiddleware, async (
       sharedDepartmentIds: Array.isArray(meta?.sharedDepartmentIds) ? meta.sharedDepartmentIds : [],
       sharedUserIds: Array.isArray(meta?.sharedUserIds) ? meta.sharedUserIds : []
     });
+    tempPathToClean = "";
     response.status(201).json({ document: created });
   } catch (error) {
+    if (tempPathToClean) await fsPromises.unlink(tempPathToClean).catch(() => {});
     handleKbError(error, response, next);
   }
 });
 
-app.post("/api/kb/documents/:id/version", requireAuth, kbUploadRawMiddleware, async (request, response, next) => {
+app.post("/api/kb/documents/:id/version", requireAuth, async (request, response, next) => {
+  let tempPathToClean = "";
   try {
-    const rawMetaB64 = String(request.headers["x-kb-meta"] || "").trim();
-    if (!rawMetaB64) {
-      throw Object.assign(new Error("缺少文件元数据头"), { code: "INVALID_META" });
-    }
-    let meta;
-    try {
-      meta = JSON.parse(Buffer.from(rawMetaB64, "base64").toString("utf8"));
-    } catch {
-      throw Object.assign(new Error("文件元数据格式错误"), { code: "INVALID_META" });
-    }
-    const buffer = Buffer.isBuffer(request.body) ? request.body : Buffer.alloc(0);
+    const payload = await readKbUploadPayload(request, response);
+    tempPathToClean = payload.tempFilePath || "";
+    const meta = payload.meta || {};
     const updated = await replaceKbDocumentVersion(request.user, request.params.id, {
-      fileName: meta?.fileName || "",
-      mimeType: meta?.mimeType || "",
-      buffer,
+      fileName: payload.fileName,
+      mimeType: payload.mimeType,
+      buffer: payload.buffer,
+      tempFilePath: payload.tempFilePath,
+      fileSize: payload.fileSize,
+      sha256: payload.sha256,
       title: meta?.title,
       description: meta?.description,
       tags: meta?.tags
     });
+    tempPathToClean = "";
+    response.json({ document: updated });
+  } catch (error) {
+    if (tempPathToClean) await fsPromises.unlink(tempPathToClean).catch(() => {});
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/kb/documents/:id/review", requireAuth, async (request, response, next) => {
+  try {
+    const updated = await markKbDocumentReviewed(request.user, request.params.id);
     response.json({ document: updated });
   } catch (error) {
     handleKbError(error, response, next);
@@ -2049,6 +2153,7 @@ app.delete("/api/kb/documents/:id", requireAuth, async (request, response, next)
 app.get("/api/kb/documents/:id/download", requireAuth, async (request, response, next) => {
   try {
     const { doc, fullPath } = await readKbDocumentFileForActor(request.user, request.params.id);
+    recordKbDocumentAccess(doc.id, "download");
     const encoded = encodeURIComponent(doc.fileName);
     response.setHeader("Content-Type", "application/octet-stream");
     response.setHeader("Content-Disposition", `attachment; filename="download"; filename*=UTF-8''${encoded}`);
@@ -2062,6 +2167,16 @@ app.get("/api/kb/documents/:id/download", requireAuth, async (request, response,
   }
 });
 
+app.get("/api/kb/documents/:id/preview-data", requireAuth, async (request, response, next) => {
+  try {
+    const result = await getKbDocumentStructuredPreviewForActor(request.user, request.params.id);
+    response.setHeader("Cache-Control", "private, no-store");
+    response.json(result);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
 app.get("/api/kb/documents/:id/preview", requireAuth, async (request, response, next) => {
   try {
     const { doc, fullPath } = await readKbDocumentFileForActor(request.user, request.params.id);
@@ -2069,6 +2184,7 @@ app.get("/api/kb/documents/:id/preview", requireAuth, async (request, response, 
       response.status(400).json({ message: "该文件格式暂不支持浏览器在线预览，请下载查看" });
       return;
     }
+    recordKbDocumentAccess(doc.id, "view");
     const encoded = encodeURIComponent(doc.fileName);
     const baseMime = String(doc.mimeType || "").split(";")[0].trim().toLowerCase();
     const previewCsp = baseMime === "application/pdf"
@@ -2095,8 +2211,21 @@ app.post("/api/kb/search", requireAuth, async (request, response, next) => {
       query: String(request.body?.query || ""),
       scope: String(request.body?.scope || "all"),
       departmentId: request.body?.departmentId ? Number(request.body.departmentId) : null,
+      documentId: request.body?.documentId ? Number(request.body.documentId) : null,
       topK: request.body?.topK ? Number(request.body.topK) : 6
     });
+    response.json(result);
+  } catch (error) {
+    handleKbError(error, response, next);
+  }
+});
+
+app.post("/api/admin/users/:id/transfer-kb", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const result = await transferUserKbAssets(request.user, request.params.id, request.body?.toUserId, {
+      includePersonal: Boolean(request.body?.includePersonal)
+    });
+    console.warn(`[audit] super_admin=${request.user.id} transferred kb assets from user=${result.fromUserId} to user=${result.toUserId} docs=${result.transferredDocs} folders=${result.transferredFolders}`);
     response.json(result);
   } catch (error) {
     handleKbError(error, response, next);

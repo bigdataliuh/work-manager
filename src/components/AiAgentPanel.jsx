@@ -4,6 +4,7 @@ import {
   deleteAgentConversation,
   executeAgentProposal,
   getAgentConversation,
+  getKbDocumentUrl,
   listAgentConversations,
   rejectAgentProposal,
   streamAgentChat
@@ -57,10 +58,39 @@ function formatConvTime(isoStr) {
   return `${d.getMonth() + 1}/${d.getDate()}`;
 }
 
-function renderInlineSegments(text, taskLookup, onOpenTask, keyPrefix) {
+function collectKbSourcesFromSteps(toolSteps = []) {
+  const map = new Map();
+  for (const step of toolSteps || []) {
+    if (!Array.isArray(step?.kbSources)) continue;
+    for (const src of step.kbSources) {
+      const id = Number(src?.documentId || src?.id || 0);
+      if (!id || map.has(id)) continue;
+      map.set(id, { ...src, id, documentId: id });
+    }
+  }
+  return [...map.values()];
+}
+
+function matchKbSourceByTitle(rawTitle, kbSources = []) {
+  if (!rawTitle || !kbSources.length) return null;
+  const clean = String(rawTitle).trim().toLowerCase().replace(/\.[^.]{1,8}$/, "");
+  if (!clean) return null;
+  const exact = kbSources.find((s) => {
+    const t = String(s.title || "").trim().toLowerCase();
+    const fn = String(s.fileName || "").trim().toLowerCase().replace(/\.[^.]{1,8}$/, "");
+    return t === clean || fn === clean;
+  });
+  if (exact) return exact;
+  return kbSources.find((s) => {
+    const t = String(s.title || "").trim().toLowerCase();
+    return t && (t.includes(clean) || clean.includes(t));
+  }) || null;
+}
+
+function renderInlineSegments(text, taskLookup, onOpenTask, keyPrefix, kbSources = [], onOpenKbDoc = null) {
   if (!text) return null;
-  // Tokenize **bold**, `code`, and 「taskName」 safely into React nodes (no HTML injection)
-  const tokenRe = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|「[^」\n]{2,60}」)/g;
+  // Tokenize **bold**, `code`, 「taskName」, and 《kbDocTitle》 safely into React nodes (no HTML injection)
+  const tokenRe = /(\*\*[^*\n]+?\*\*|`[^`\n]+?`|「[^」\n]{2,60}」|《[^》\n]{1,120}》)/g;
   const parts = String(text).split(tokenRe);
   return parts.map((part, idx) => {
     if (!part) return null;
@@ -88,6 +118,32 @@ function renderInlineSegments(text, taskLookup, onOpenTask, keyPrefix) {
         );
       }
     }
+    if (part.startsWith("《") && part.endsWith("》") && kbSources.length) {
+      const inner = part.slice(1, -1).trim();
+      const matchedDoc = matchKbSourceByTitle(inner, kbSources);
+      if (matchedDoc) {
+        return (
+          <button
+            key={key}
+            type="button"
+            className="agent-kb-link"
+            data-tooltip={matchedDoc.canPreview ? `点击在线预览《${matchedDoc.title}》` : `点击下载《${matchedDoc.title}》`}
+            onClick={() => {
+              if (matchedDoc.canPreview && onOpenKbDoc) {
+                onOpenKbDoc(matchedDoc);
+              } else {
+                const a = document.createElement("a");
+                a.href = getKbDocumentUrl(matchedDoc.documentId, "download");
+                if (matchedDoc.fileName) a.download = matchedDoc.fileName;
+                a.click();
+              }
+            }}
+          >
+            {part}
+          </button>
+        );
+      }
+    }
     return <React.Fragment key={key}>{part}</React.Fragment>;
   });
 }
@@ -106,7 +162,7 @@ function isTableSeparatorLine(line) {
   return cells.length >= 2 && cells.every((c) => /^:?-{2,}:?$/.test(c));
 }
 
-function RichAgentText({ text, taskLookup, onOpenTask }) {
+function RichAgentText({ text, taskLookup, onOpenTask, kbSources = [], onOpenKbDoc = null }) {
   const blocks = useMemo(() => {
     const lines = String(text || "").replace(/\r\n/g, "\n").split("\n");
     const out = [];
@@ -191,7 +247,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
         if (b.type === "quote") {
           return (
             <blockquote key={b.key} className="agent-quote">
-              {renderInlineSegments(b.text, taskLookup, onOpenTask, b.key)}
+              {renderInlineSegments(b.text, taskLookup, onOpenTask, b.key, kbSources, onOpenKbDoc)}
             </blockquote>
           );
         }
@@ -202,7 +258,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
                 <thead>
                   <tr>
                     {b.headers.map((h, i) => (
-                      <th key={`${b.key}-h-${i}`}>{renderInlineSegments(h, taskLookup, onOpenTask, `${b.key}-h-${i}`)}</th>
+                      <th key={`${b.key}-h-${i}`}>{renderInlineSegments(h, taskLookup, onOpenTask, `${b.key}-h-${i}`, kbSources, onOpenKbDoc)}</th>
                     ))}
                   </tr>
                 </thead>
@@ -211,7 +267,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
                     <tr key={`${b.key}-r-${rIdx}`}>
                       {b.headers.map((_, cIdx) => (
                         <td key={`${b.key}-c-${rIdx}-${cIdx}`}>
-                          {renderInlineSegments(row[cIdx] || "", taskLookup, onOpenTask, `${b.key}-c-${rIdx}-${cIdx}`)}
+                          {renderInlineSegments(row[cIdx] || "", taskLookup, onOpenTask, `${b.key}-c-${rIdx}-${cIdx}`, kbSources, onOpenKbDoc)}
                         </td>
                       ))}
                     </tr>
@@ -224,7 +280,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
         if (b.type === "heading") {
           return (
             <div key={b.key} className="agent-heading">
-              {renderInlineSegments(b.text, taskLookup, onOpenTask, b.key)}
+              {renderInlineSegments(b.text, taskLookup, onOpenTask, b.key, kbSources, onOpenKbDoc)}
             </div>
           );
         }
@@ -233,7 +289,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
             <ul key={b.key} className="agent-list">
               {b.items.map((item, i) => (
                 <li key={`${b.key}-${i}`}>
-                  {renderInlineSegments(item, taskLookup, onOpenTask, `${b.key}-${i}`)}
+                  {renderInlineSegments(item, taskLookup, onOpenTask, `${b.key}-${i}`, kbSources, onOpenKbDoc)}
                 </li>
               ))}
             </ul>
@@ -244,7 +300,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
             <ol key={b.key} className="agent-list agent-list-ol">
               {b.items.map((item, i) => (
                 <li key={`${b.key}-${i}`}>
-                  {renderInlineSegments(item.text, taskLookup, onOpenTask, `${b.key}-${i}`)}
+                  {renderInlineSegments(item.text, taskLookup, onOpenTask, `${b.key}-${i}`, kbSources, onOpenKbDoc)}
                 </li>
               ))}
             </ol>
@@ -252,7 +308,7 @@ function RichAgentText({ text, taskLookup, onOpenTask }) {
         }
         return (
           <p key={b.key} className="agent-p">
-            {renderInlineSegments(b.text, taskLookup, onOpenTask, b.key)}
+            {renderInlineSegments(b.text, taskLookup, onOpenTask, b.key, kbSources, onOpenKbDoc)}
           </p>
         );
       })}
@@ -545,6 +601,7 @@ export function AiAgentPanel({
   onNotificationsMutated,
   onUndoProposal,
   onOpenTask,
+  onOpenKbDoc,
   onOpenAiSettings,
   onRefreshAiStatus,
   onToast
@@ -557,6 +614,7 @@ export function AiAgentPanel({
   const [conversationTitle, setConversationTitle] = useState("新会话");
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState("");
+  const [pinnedKbDoc, setPinnedKbDoc] = useState(null);
   const [streaming, setStreaming] = useState(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [busyProposalKey, setBusyProposalKey] = useState(null);
@@ -693,6 +751,7 @@ export function AiAgentPanel({
     setConversationTitle("新会话");
     setMessages([]);
     setInputText("");
+    setPinnedKbDoc(null);
     setHistoryOpen(false);
     setBusyProposalKey(null);
   }, [currentUser?.id, abortActiveStream, stopSpeech]);
@@ -796,6 +855,7 @@ export function AiAgentPanel({
     setConversationId("");
     setConversationTitle("新会话");
     setMessages([]);
+    setPinnedKbDoc(null);
     setHistoryOpen(false);
     setShowScrollDown(false);
     isNearBottomRef.current = true;
@@ -856,9 +916,10 @@ export function AiAgentPanel({
     }
   }
 
-  const sendMessage = useCallback(async (overrideText = null, { forceNewChat = false } = {}) => {
+  const sendMessage = useCallback(async (overrideText = null, { forceNewChat = false, pinnedDocOverride = undefined } = {}) => {
     const text = String(overrideText !== null ? overrideText : inputText).trim();
     if (!text || sendingRef.current || loadingConv) return;
+    const effectivePinnedDoc = pinnedDocOverride !== undefined ? pinnedDocOverride : pinnedKbDoc;
 
     stopSpeech();
     sendingRef.current = true;
@@ -934,6 +995,7 @@ export function AiAgentPanel({
             selectedProjectName,
             activeTaskId,
             activeTaskName,
+            ...(effectivePinnedDoc?.id ? { pinnedKbDoc: effectivePinnedDoc } : {}),
             isImpersonating,
             workspaceUserName: workspaceUser?.displayName || workspaceUser?.username || ""
           }
@@ -1044,21 +1106,28 @@ export function AiAgentPanel({
     selectedProjectName,
     activeTaskId,
     activeTaskName,
+    pinnedKbDoc,
     isImpersonating,
     workspaceUser,
     refreshConversations,
     onRefreshAiStatus
   ]);
 
-  // Handle external command palette launches (e.g., "AI 帮我排今天" or "会议纪要提取")
+  // Handle external command palette & KB "问AI" launches
   useEffect(() => {
     if (!open || !launchRequest?.id || launchRequest.id === lastLaunchIdRef.current) return;
     lastLaunchIdRef.current = launchRequest.id;
+    const nextKbDoc = launchRequest.kbDoc || null;
     if (launchRequest.prompt) {
       if (launchRequest.autoSend) {
-        sendMessage(launchRequest.prompt, { forceNewChat: Boolean(launchRequest.newChat) });
+        if (nextKbDoc) setPinnedKbDoc(nextKbDoc);
+        sendMessage(launchRequest.prompt, {
+          forceNewChat: Boolean(launchRequest.newChat),
+          pinnedDocOverride: nextKbDoc
+        });
       } else {
         if (launchRequest.newChat) handleNewConversation();
+        setPinnedKbDoc(nextKbDoc);
         setInputText(launchRequest.prompt);
         window.setTimeout(() => {
           const el = textareaRef.current;
@@ -1068,6 +1137,13 @@ export function AiAgentPanel({
           }
         }, 60);
       }
+    } else if (nextKbDoc) {
+      if (launchRequest.newChat) handleNewConversation();
+      setPinnedKbDoc(nextKbDoc);
+      setInputText("");
+      window.setTimeout(() => {
+        textareaRef.current?.focus();
+      }, 60);
     }
   }, [open, launchRequest, sendMessage, handleNewConversation]);
 
@@ -1407,6 +1483,7 @@ export function AiAgentPanel({
                 );
               }
               const showCopy = !msg.streaming && msg.content && msg.content.length >= 24 && !msg.errorText;
+              const msgKbSources = collectKbSourcesFromSteps(msg.toolSteps);
               return (
                 <div key={msg.clientKey} className="agent-msg-row assistant">
                   <ToolTraceBlock toolSteps={msg.toolSteps} activeTool={msg.activeTool} />
@@ -1416,11 +1493,54 @@ export function AiAgentPanel({
                       text={msg.content}
                       taskLookup={taskLookup}
                       onOpenTask={onOpenTask}
+                      kbSources={msgKbSources}
+                      onOpenKbDoc={onOpenKbDoc}
                     />
                   ) : msg.streaming && !msg.activeTool && !(msg.proposals?.length) ? (
                     <div className="agent-thinking-line">
                       <span className="agent-pulse-dot" />
                       <span>正在思考…</span>
+                    </div>
+                  ) : null}
+
+                  {!msg.streaming && msgKbSources.length > 0 ? (
+                    <div className="agent-kb-sources">
+                      <span className="agent-kb-sources-label">
+                        <Icon.BookOpen size={11} /> 参考来源
+                      </span>
+                      <div className="agent-kb-sources-list">
+                        {msgKbSources.map((src) => (
+                          <span key={src.documentId} className="agent-kb-source-chip">
+                            <button
+                              type="button"
+                              className="agent-kb-source-open"
+                              data-tooltip={src.canPreview ? `在线预览：${src.title}` : `下载原件：${src.title}`}
+                              onClick={() => {
+                                if (src.canPreview && onOpenKbDoc) {
+                                  onOpenKbDoc(src);
+                                } else {
+                                  const a = document.createElement("a");
+                                  a.href = getKbDocumentUrl(src.documentId, "download");
+                                  if (src.fileName) a.download = src.fileName;
+                                  a.click();
+                                }
+                              }}
+                            >
+                              <Icon.FileText size={11} />
+                              <span>《{src.title}》</span>
+                            </button>
+                            <a
+                              className="agent-kb-source-dl"
+                              href={getKbDocumentUrl(src.documentId, "download")}
+                              download={src.fileName || undefined}
+                              data-tooltip={`下载原件 (${src.fileName || src.title})`}
+                              aria-label={`下载 ${src.title}`}
+                            >
+                              <Icon.Download size={11} />
+                            </a>
+                          </span>
+                        ))}
+                      </div>
                     </div>
                   ) : null}
 
@@ -1492,6 +1612,44 @@ export function AiAgentPanel({
 
       {/* Composer */}
       <div className="agent-composer-wrap">
+        {pinnedKbDoc ? (
+          <div className="agent-pinned-kb">
+            <div className="agent-pinned-kb-row">
+              <span className="agent-pinned-kb-pill" data-tooltip={`已精准锁定文档：${pinnedKbDoc.title}`}>
+                <Icon.BookOpen size={12} />
+                <span className="agent-pinned-kb-name">锁定文档：《{pinnedKbDoc.title}》</span>
+              </span>
+              <button
+                type="button"
+                className="agent-pinned-kb-clear"
+                data-tooltip="取消锁定文档（恢复全库检索）"
+                aria-label="取消锁定文档"
+                onClick={() => setPinnedKbDoc(null)}
+              >
+                <Icon.X size={12} />
+              </button>
+            </div>
+            {!streaming && !inputText.trim() ? (
+              <div className="agent-pinned-quick-row">
+                {[
+                  "总结这篇文档的核心要点",
+                  "提炼里面的关键条款、标准或数字",
+                  "这份文档主要适用哪些场景和注意事项？"
+                ].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className="agent-pinned-quick-chip"
+                    disabled={aiUnavailable}
+                    onClick={() => sendMessage(q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
         <div className={`agent-composer-pill ${streaming ? "busy" : ""}`}>
           <textarea
             ref={textareaRef}
@@ -1501,7 +1659,13 @@ export function AiAgentPanel({
             onChange={(e) => setInputText(e.target.value)}
             onKeyDown={handleComposerKeyDown}
             disabled={aiUnavailable}
-            placeholder={aiUnavailable ? "请先在设置中心配置大模型…" : "问任务、改排期、写日报，或粘贴会议纪要…"}
+            placeholder={
+              aiUnavailable
+                ? "请先在设置中心配置大模型…"
+                : pinnedKbDoc
+                  ? `针对《${pinnedKbDoc.title}》提问…`
+                  : "问任务、改排期、写日报，或粘贴会议纪要…"
+            }
           />
           <div className="agent-composer-actions">
             {supportsSpeech ? (

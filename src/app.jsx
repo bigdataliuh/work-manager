@@ -55,6 +55,7 @@ import { AiAgentPanel } from "./components/AiAgentPanel.jsx";
 import { CollabDetailDrawer } from "./components/CollabDetailDrawer.jsx";
 import { CustomSelect } from "./components/FormControls.jsx";
 import { Icon } from "./components/Icons.jsx";
+import { KbPreviewModal } from "./components/KbPreviewModal.jsx";
 import { NotificationsDrawer } from "./components/NotificationsDrawer.jsx";
 import { PlanDrawer } from "./components/PlanDrawer.jsx";
 import { TaskDrawer } from "./components/TaskDrawer.jsx";
@@ -677,6 +678,7 @@ function App() {
   const [projectBoardRefreshKey, setProjectBoardRefreshKey] = useState(0);
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentLaunch, setAgentLaunch] = useState(null);
+  const [globalKbPreviewDoc, setGlobalKbPreviewDoc] = useState(null);
   const [reportTarget, setReportTarget] = useState({ scope: "personal", mode: "weekly", departmentId: null, projectId: null });
   const [showNotifications, setShowNotifications] = useState(false);
   const [showCommandPalette, setShowCommandPalette] = useState(false);
@@ -1601,10 +1603,10 @@ function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [currentUser, mustChangePassword, view, todayKey, isReadOnlyWorkspace, taskDrawer.open, planDrawer.open, collabDrawer.open, showNotifications, showCommandPalette, confirmState, handleUndo, handleRedo, navigateToView]);
 
-  const openAgentWithPrompt = useCallback((prompt = "", { autoSend = false, newChat = false } = {}) => {
+  const openAgentWithPrompt = useCallback((prompt = "", { autoSend = false, newChat = false, kbDoc = null } = {}) => {
     setAgentOpen(true);
-    if (prompt) {
-      setAgentLaunch({ id: Date.now(), prompt, autoSend, newChat });
+    if (prompt || kbDoc) {
+      setAgentLaunch({ id: Date.now(), prompt, autoSend, newChat, kbDoc });
     }
   }, []);
 
@@ -2917,6 +2919,7 @@ function App() {
         onNotificationsMutated={() => refreshNotifications().catch(() => {})}
         onUndoProposal={handleAgentUndoProposal}
         onOpenTask={handleOpenTask}
+        onOpenKbDoc={(doc) => setGlobalKbPreviewDoc(doc)}
         onOpenAiSettings={() => {
           setAgentOpen(false);
           setSettingsTab("ai");
@@ -2924,6 +2927,12 @@ function App() {
         }}
         onRefreshAiStatus={() => refreshAiStatus().catch(() => {})}
         onToast={pushToast}
+      />
+
+      <KbPreviewModal
+        doc={globalKbPreviewDoc}
+        onClose={() => setGlobalKbPreviewDoc(null)}
+        onAskAi={(prompt, opts) => openAgentWithPrompt(prompt, opts)}
       />
 
       <PlanDrawer

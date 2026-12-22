@@ -17,9 +17,17 @@ import {
   uploadBufferToBailianDataCenter
 } from "./bailian-kb-client.js";
 import { getDbPool } from "./db.js";
+import {
+  extractKbPlainTextForAi,
+  getKbPreviewKind,
+  isStructuredPreviewKind,
+  parseKbStructuredPreview
+} from "./kb-office-preview.js";
 import { listDepartments } from "./org-repository.js";
 
 export const KB_MAX_FILE_BYTES = 50 * 1024 * 1024; // 50 MB
+export const KB_STORAGE_QUOTA_BYTES = Math.max(512, Number(process.env.KB_STORAGE_QUOTA_MB || 10240)) * 1024 * 1024; // default 10 GB
+export const KB_REVIEW_STALE_DAYS = 365;
 export const VALID_KB_SCOPES = new Set(["company", "department", "personal", "custom"]);
 export const VALID_KB_FOLDER_SCOPES = new Set(["company", "department", "personal"]);
 
@@ -66,7 +74,8 @@ const SORT_SQL_MAP = {
   updated_desc: "d.updated_at DESC, d.id DESC",
   created_desc: "d.created_at DESC, d.id DESC",
   size_desc: "d.file_size DESC, d.updated_at DESC, d.id DESC",
-  title_asc: "d.title ASC, d.id DESC"
+  title_asc: "d.title ASC, d.id DESC",
+  popular_desc: "(d.ai_hit_count * 3 + d.view_count + d.download_count) DESC, d.updated_at DESC, d.id DESC"
 };
 
 export function resolveKbStorageDir() {
@@ -78,11 +87,14 @@ export function resolveKbStorageDir() {
   return "/var/lib/work-manager/kb-files";
 }
 
+export function resolveKbTempDir() {
+  return path.join(resolveKbStorageDir(), ".tmp");
+}
+
 export function isPreviewableMime(mimeType, fileExt = "") {
   const baseMime = String(mimeType || "").split(";")[0].trim().toLowerCase();
   if (INLINE_PREVIEW_MIMES.has(baseMime)) return true;
-  const ext = String(fileExt || "").toLowerCase();
-  return ext === ".pdf" || ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".gif" || ext === ".webp" || ext === ".txt" || ext === ".md";
+  return Boolean(getKbPreviewKind(mimeType, fileExt));
 }
 
 export function inferSafeMimeType(fileName, rawMime = "") {
@@ -166,7 +178,7 @@ export function canActorManageKbDoc(actor, doc, { actorMajorDeptId = null } = {}
   if (Number(doc.ownerUserId) === Number(actor.id)) return true;
   if (doc.scopeType === "personal") return false;
   if (isSuperAdmin(actor)) return true;
-  if (doc.scopeType === "department") {
+  if (doc.scopeType === "department" || doc.scopeType === "company") {
     return Boolean(
       actor.deptRole === "manager" &&
       actorMajorDeptId &&
@@ -334,8 +346,15 @@ export async function ensureKbSchema() {
   await ensureColumnExists(pool, "kb_documents", "version_no", "ALTER TABLE kb_documents ADD COLUMN version_no INT UNSIGNED NOT NULL DEFAULT 1 AFTER updated_by_user_id");
   await ensureColumnExists(pool, "kb_documents", "is_archived", "ALTER TABLE kb_documents ADD COLUMN is_archived TINYINT(1) NOT NULL DEFAULT 0 AFTER version_no");
   await ensureColumnExists(pool, "kb_documents", "archived_at", "ALTER TABLE kb_documents ADD COLUMN archived_at TIMESTAMP NULL DEFAULT NULL AFTER is_archived");
+  await ensureColumnExists(pool, "kb_documents", "index_generation", "ALTER TABLE kb_documents ADD COLUMN index_generation INT UNSIGNED NOT NULL DEFAULT 1 AFTER index_error");
+  await ensureColumnExists(pool, "kb_documents", "view_count", "ALTER TABLE kb_documents ADD COLUMN view_count INT UNSIGNED NOT NULL DEFAULT 0 AFTER index_generation");
+  await ensureColumnExists(pool, "kb_documents", "download_count", "ALTER TABLE kb_documents ADD COLUMN download_count INT UNSIGNED NOT NULL DEFAULT 0 AFTER view_count");
+  await ensureColumnExists(pool, "kb_documents", "ai_hit_count", "ALTER TABLE kb_documents ADD COLUMN ai_hit_count INT UNSIGNED NOT NULL DEFAULT 0 AFTER download_count");
+  await ensureColumnExists(pool, "kb_documents", "last_accessed_at", "ALTER TABLE kb_documents ADD COLUMN last_accessed_at TIMESTAMP NULL DEFAULT NULL AFTER ai_hit_count");
+  await ensureColumnExists(pool, "kb_documents", "last_reviewed_at", "ALTER TABLE kb_documents ADD COLUMN last_reviewed_at TIMESTAMP NULL DEFAULT NULL AFTER last_accessed_at");
   await ensureIndexExists(pool, "kb_documents", "idx_kb_archived_scope", "ALTER TABLE kb_documents ADD INDEX idx_kb_archived_scope (is_archived, scope_type, major_department_id, updated_at)");
   await ensureIndexExists(pool, "kb_documents", "idx_kb_folder", "ALTER TABLE kb_documents ADD INDEX idx_kb_folder (folder_id, is_archived, updated_at)");
+  await ensureIndexExists(pool, "kb_documents", "idx_kb_sha256", "ALTER TABLE kb_documents ADD INDEX idx_kb_sha256 (file_sha256)");
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS kb_doc_acl (
@@ -347,6 +366,19 @@ export async function ensureKbSchema() {
       UNIQUE KEY uniq_kb_acl (document_id, target_type, target_id),
       INDEX idx_kb_acl_target (target_type, target_id),
       CONSTRAINT fk_kb_acl_doc FOREIGN KEY (document_id) REFERENCES kb_documents(id) ON DELETE CASCADE
+    ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS kb_index_cleanup_queue (
+      id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+      bailian_file_id VARCHAR(128) NOT NULL,
+      attempts INT UNSIGNED NOT NULL DEFAULT 0,
+      next_retry_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      last_error VARCHAR(300) NOT NULL DEFAULT '',
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      INDEX idx_kb_cleanup_due (next_retry_at),
+      INDEX idx_kb_cleanup_file (bailian_file_id)
     ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
   `);
 }
@@ -366,18 +398,43 @@ function resolveSafeFilePath(storageKey) {
   return fullPath;
 }
 
-async function writeBufferToStorage(fileName, buffer) {
+async function assertStorageQuota(pool, incomingBytes = 0) {
+  const [[row]] = await pool.query("SELECT COALESCE(SUM(file_size), 0) AS used_bytes FROM kb_documents");
+  const usedBytes = Number(row?.used_bytes || 0);
+  if (usedBytes + Number(incomingBytes || 0) > KB_STORAGE_QUOTA_BYTES) {
+    const quotaGb = (KB_STORAGE_QUOTA_BYTES / (1024 * 1024 * 1024)).toFixed(1);
+    throw Object.assign(
+      new Error(`知识库存储空间已达到上限（${quotaGb} GB），请联系管理员清理过期原件或扩容`),
+      { code: "STORAGE_QUOTA_EXCEEDED" }
+    );
+  }
+}
+
+async function commitUploadToStorage(fileName, { buffer = null, tempFilePath = null } = {}) {
   const now = new Date();
   const ym = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}`;
   const rawExt = path.extname(String(fileName || "")).toLowerCase().replace(/[^a-z0-9.]/g, "").slice(0, 16);
   const storageKey = `${ym}/${Date.now().toString(36)}-${crypto.randomBytes(8).toString("hex")}${rawExt}`;
   const fullPath = resolveSafeFilePath(storageKey);
   await fs.mkdir(path.dirname(fullPath), { recursive: true });
-  await fs.writeFile(fullPath, buffer);
+  if (tempFilePath) {
+    try {
+      await fs.rename(tempFilePath, fullPath);
+    } catch (err) {
+      if (err?.code === "EXDEV") {
+        await fs.copyFile(tempFilePath, fullPath);
+        await fs.unlink(tempFilePath).catch(() => {});
+      } else {
+        throw err;
+      }
+    }
+  } else {
+    await fs.writeFile(fullPath, buffer);
+  }
   return { storageKey, fullPath };
 }
 
-async function removeFileFromStorage(storageKey) {
+export async function removeFileFromStorage(storageKey) {
   if (!storageKey) return;
   try {
     const fullPath = resolveSafeFilePath(storageKey);
@@ -425,6 +482,18 @@ function hydrateDocRow(row, { actor, actorMajorDeptId, aclEntries = [], deptName
     }
   }
 
+  const createdAtIso = row.created_at ? new Date(row.created_at).toISOString() : null;
+  const updatedAtIso = row.updated_at ? new Date(row.updated_at).toISOString() : null;
+  const lastReviewedIso = row.last_reviewed_at ? new Date(row.last_reviewed_at).toISOString() : null;
+  const reviewAnchorMs = lastReviewedIso
+    ? new Date(lastReviewedIso).getTime()
+    : (updatedAtIso ? new Date(updatedAtIso).getTime() : (createdAtIso ? new Date(createdAtIso).getTime() : Date.now()));
+  const daysSinceReview = Math.max(0, Math.floor((Date.now() - reviewAnchorMs) / (24 * 60 * 60 * 1000)));
+  const isArchived = Boolean(Number(row.is_archived || 0));
+  const needsReview = !isArchived && (row.scope_type === "company" || row.scope_type === "department") && daysSinceReview >= KB_REVIEW_STALE_DAYS;
+  const previewKind = getKbPreviewKind(row.mime_type || "application/octet-stream", row.file_ext || "");
+  const canPreview = Boolean(previewKind);
+
   const base = {
     id: docId,
     title: row.title,
@@ -434,6 +503,7 @@ function hydrateDocRow(row, { actor, actorMajorDeptId, aclEntries = [], deptName
     fileExt: row.file_ext || "",
     mimeType: row.mime_type || "application/octet-stream",
     fileSize: Number(row.file_size || 0),
+    fileSha256: row.file_sha256 || "",
     storageKey: row.storage_key,
     scopeType: row.scope_type,
     majorDepartmentId: row.major_department_id ? Number(row.major_department_id) : null,
@@ -446,15 +516,23 @@ function hydrateDocRow(row, { actor, actorMajorDeptId, aclEntries = [], deptName
     updatedByUserId: row.updated_by_user_id ? Number(row.updated_by_user_id) : null,
     updatedByName: row.updater_display_name || row.updater_username || "",
     versionNo: Math.max(1, Number(row.version_no || 1)),
-    isArchived: Boolean(Number(row.is_archived || 0)),
+    isArchived,
     archivedAt: row.archived_at ? new Date(row.archived_at).toISOString() : null,
     indexMode: row.index_mode || "native",
     bailianFileId: row.bailian_file_id || null,
     bailianJobId: row.bailian_job_id || null,
     indexStatus: row.index_status || "pending",
     indexError: row.index_error || "",
-    createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
-    updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+    indexGeneration: Math.max(1, Number(row.index_generation || 1)),
+    viewCount: Number(row.view_count || 0),
+    downloadCount: Number(row.download_count || 0),
+    aiHitCount: Number(row.ai_hit_count || 0),
+    lastAccessedAt: row.last_accessed_at ? new Date(row.last_accessed_at).toISOString() : null,
+    lastReviewedAt: lastReviewedIso,
+    daysSinceReview,
+    needsReview,
+    createdAt: createdAtIso,
+    updatedAt: updatedAtIso,
     sharedDepartments,
     sharedUsers,
     _aclDeptIds: aclDeptIds,
@@ -464,15 +542,27 @@ function hydrateDocRow(row, { actor, actorMajorDeptId, aclEntries = [], deptName
   return {
     ...base,
     scopeLabel: scopeLabelForDoc(base, deptNameById),
-    canPreview: isPreviewableMime(base.mimeType, base.fileExt),
+    previewKind,
+    canPreview,
     canManage: canActorManageKbDoc(actor, base, { actorMajorDeptId }),
     downloadUrl: `/api/kb/documents/${docId}/download`,
-    previewUrl: isPreviewableMime(base.mimeType, base.fileExt) ? `/api/kb/documents/${docId}/preview` : null
+    previewUrl: canPreview
+      ? (isStructuredPreviewKind(previewKind) ? `/api/kb/documents/${docId}/preview-data` : `/api/kb/documents/${docId}/preview`)
+      : null
   };
 }
 
 function presentDocForClient(doc) {
-  const { storageKey: _sk, bailianFileId: _bf, bailianJobId: _bj, _aclDeptIds: _ad, _aclUserIds: _au, ...rest } = doc;
+  const {
+    storageKey: _sk,
+    fileSha256: _sha,
+    bailianFileId: _bf,
+    bailianJobId: _bj,
+    indexGeneration: _ig,
+    _aclDeptIds: _ad,
+    _aclUserIds: _au,
+    ...rest
+  } = doc;
   return rest;
 }
 
@@ -754,7 +844,7 @@ async function validateFolderForScope(pool, folderId, { scopeType, majorDepartme
 
 // ---- Single-Row Document Lookup (O(1) Indexed, Zero Table Scans) ----
 
-export async function getKbDocumentForActor(actor, documentId, { requireManage = false } = {}) {
+async function loadRawHydratedKbDocumentById(actor, documentId) {
   const docId = Number(documentId);
   if (!Number.isInteger(docId) || docId <= 0) {
     throw Object.assign(new Error("无效的知识库文档 ID"), { code: "INVALID_DOCUMENT_ID" });
@@ -788,7 +878,11 @@ export async function getKbDocumentForActor(actor, documentId, { requireManage =
     aclEntries: aclMap.get(docId) || [],
     deptNameById
   });
+  return { doc, actorMajorDeptId };
+}
 
+export async function getKbDocumentForActor(actor, documentId, { requireManage = false } = {}) {
+  const { doc, actorMajorDeptId } = await loadRawHydratedKbDocumentById(actor, documentId);
   const allowed = requireManage
     ? canActorManageKbDoc(actor, doc, { actorMajorDeptId })
     : canActorViewKbDoc(actor, doc, {
@@ -800,6 +894,255 @@ export async function getKbDocumentForActor(actor, documentId, { requireManage =
     throw Object.assign(new Error(requireManage ? "你没有权限编辑或删除该文档" : "你没有权限查看该文档"), { code: "FORBIDDEN" });
   }
   return doc;
+}
+
+export function recordKbDocumentAccess(documentId, kind = "view") {
+  const docId = Number(documentId);
+  if (!Number.isInteger(docId) || docId <= 0) return;
+  const col = kind === "download" ? "download_count" : "view_count";
+  getDbPool()
+    .query(`UPDATE kb_documents SET ${col} = ${col} + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE id = ?`, [docId])
+    .catch(() => {});
+}
+
+function recordKbAiHits(docIds = []) {
+  const cleanIds = [...new Set(docIds.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0))];
+  if (!cleanIds.length) return;
+  getDbPool()
+    .query("UPDATE kb_documents SET ai_hit_count = ai_hit_count + 1, last_accessed_at = CURRENT_TIMESTAMP WHERE id IN (?)", [cleanIds])
+    .catch(() => {});
+}
+
+// Small in-memory LRU cache for parsed structured Office previews (keyed by id + version + sha256)
+const STRUCTURED_PREVIEW_CACHE_MAX = 20;
+const structuredPreviewCache = new Map();
+
+export async function getKbDocumentStructuredPreviewForActor(actor, documentId) {
+  const { doc, fullPath } = await readKbDocumentFileForActor(actor, documentId);
+  if (!doc.canPreview || !isStructuredPreviewKind(doc.previewKind)) {
+    throw Object.assign(new Error("该文件格式暂不支持在线结构化预览，请下载查看"), { code: "UNSUPPORTED_PREVIEW" });
+  }
+  recordKbDocumentAccess(doc.id, "view");
+  const cacheKey = `${doc.id}:v${doc.versionNo}:${doc.fileSha256 || doc.fileSize}`;
+  if (structuredPreviewCache.has(cacheKey)) {
+    const cached = structuredPreviewCache.get(cacheKey);
+    structuredPreviewCache.delete(cacheKey);
+    structuredPreviewCache.set(cacheKey, cached);
+    return { document: presentDocForClient(doc), preview: cached };
+  }
+  const preview = await parseKbStructuredPreview(fullPath, {
+    fileExt: doc.fileExt,
+    mimeType: doc.mimeType
+  });
+  if (structuredPreviewCache.size >= STRUCTURED_PREVIEW_CACHE_MAX) {
+    const oldestKey = structuredPreviewCache.keys().next().value;
+    structuredPreviewCache.delete(oldestKey);
+  }
+  structuredPreviewCache.set(cacheKey, preview);
+  return { document: presentDocForClient(doc), preview };
+}
+
+export async function markKbDocumentReviewed(actor, documentId) {
+  const existing = await getKbDocumentForActor(actor, documentId, { requireManage: true });
+  const pool = getDbPool();
+  await pool.query(
+    "UPDATE kb_documents SET last_reviewed_at = CURRENT_TIMESTAMP, updated_by_user_id = ? WHERE id = ?",
+    [Number(actor.id), existing.id]
+  );
+  const updated = await getKbDocumentForActor(actor, existing.id, { requireManage: false });
+  return presentDocForClient(updated);
+}
+
+export async function checkDuplicateKbDocumentForActor(actor, { sha256 = "", fileName = "" } = {}) {
+  const cleanHash = String(sha256 || "").trim().toLowerCase();
+  if (!/^[0-9a-f]{64}$/.test(cleanHash)) {
+    return { duplicates: [] };
+  }
+  const pool = getDbPool();
+  const departments = await listDepartments();
+  const deptNameById = new Map(departments.map((d) => [Number(d.id), d.name]));
+  const actorMajorDeptId = resolveMajorDepartmentId(actor?.departmentId, departments);
+  const vis = buildKbVisibilitySql(actor, actorMajorDeptId, "d");
+
+  const [rows] = await pool.query(`
+    SELECT d.*,
+           u.display_name AS owner_display_name, u.username AS owner_username,
+           uu.display_name AS updater_display_name, uu.username AS updater_username,
+           f.name AS folder_name
+      FROM kb_documents d
+      JOIN users u ON u.id = d.owner_user_id
+      LEFT JOIN users uu ON uu.id = d.updated_by_user_id
+      LEFT JOIN kb_folders f ON f.id = d.folder_id
+     WHERE ${vis.sql} AND d.is_archived = 0 AND d.file_sha256 = ?
+     ORDER BY d.updated_at DESC
+     LIMIT 5
+  `, [...vis.params, cleanHash]);
+
+  if (!rows.length) return { duplicates: [] };
+  const aclMap = await fetchAclMapForDocumentIds(pool, rows.map((r) => Number(r.id)));
+  const duplicates = rows.map((row) =>
+    presentDocForClient(
+      hydrateDocRow(row, {
+        actor,
+        actorMajorDeptId,
+        aclEntries: aclMap.get(Number(row.id)) || [],
+        deptNameById
+      })
+    )
+  );
+  return { duplicates, checkedFileName: String(fileName || "").slice(0, 200) };
+}
+
+export async function getKbAnalyticsForActor(actor) {
+  const pool = getDbPool();
+  const departments = await listDepartments();
+  const deptNameById = new Map(departments.map((d) => [Number(d.id), d.name]));
+  const actorMajorDeptId = resolveMajorDepartmentId(actor?.departmentId, departments);
+  const vis = buildKbVisibilitySql(actor, actorMajorDeptId, "d");
+
+  const [
+    [[summaryRow]],
+    [[globalStorageRow]],
+    [topRows],
+    [staleRows]
+  ] = await Promise.all([
+    pool.query(`
+      SELECT
+        SUM(CASE WHEN d.is_archived = 0 THEN 1 ELSE 0 END) AS active_docs,
+        SUM(CASE WHEN d.is_archived = 1 THEN 1 ELSE 0 END) AS archived_docs,
+        COALESCE(SUM(CASE WHEN d.is_archived = 0 THEN d.file_size ELSE 0 END), 0) AS active_bytes,
+        COALESCE(SUM(d.view_count), 0) AS total_views,
+        COALESCE(SUM(d.download_count), 0) AS total_downloads,
+        COALESCE(SUM(d.ai_hit_count), 0) AS total_ai_hits,
+        SUM(CASE WHEN d.is_archived = 0 AND d.scope_type IN ('company', 'department') AND COALESCE(d.last_reviewed_at, d.updated_at) < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ${KB_REVIEW_STALE_DAYS} DAY) THEN 1 ELSE 0 END) AS needs_review_count
+      FROM kb_documents d
+      WHERE ${vis.sql}
+    `, vis.params),
+    pool.query("SELECT COALESCE(SUM(file_size), 0) AS total_bytes FROM kb_documents"),
+    pool.query(`
+      SELECT d.id, d.title, d.file_name, d.file_ext, d.mime_type, d.scope_type, d.major_department_id,
+             d.version_no, d.view_count, d.download_count, d.ai_hit_count, d.updated_at,
+             u.display_name AS owner_display_name, u.username AS owner_username
+        FROM kb_documents d
+        JOIN users u ON u.id = d.owner_user_id
+       WHERE ${vis.sql} AND d.is_archived = 0 AND (d.ai_hit_count > 0 OR d.view_count > 0 OR d.download_count > 0)
+       ORDER BY (d.ai_hit_count * 3 + d.view_count + d.download_count) DESC, d.updated_at DESC
+       LIMIT 5
+    `, vis.params),
+    pool.query(`
+      SELECT d.id, d.title, d.scope_type, d.major_department_id, d.updated_at, d.last_reviewed_at,
+             u.display_name AS owner_display_name, u.username AS owner_username
+        FROM kb_documents d
+        JOIN users u ON u.id = d.owner_user_id
+       WHERE ${vis.sql} AND d.is_archived = 0 AND d.scope_type IN ('company', 'department')
+         AND COALESCE(d.last_reviewed_at, d.updated_at) < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ${KB_REVIEW_STALE_DAYS} DAY)
+       ORDER BY COALESCE(d.last_reviewed_at, d.updated_at) ASC
+       LIMIT 5
+    `, vis.params)
+  ]);
+
+  return {
+    activeDocs: Number(summaryRow?.active_docs || 0),
+    archivedDocs: Number(summaryRow?.archived_docs || 0),
+    visibleBytes: Number(summaryRow?.active_bytes || 0),
+    totalStorageBytes: Number(globalStorageRow?.total_bytes || 0),
+    storageQuotaBytes: KB_STORAGE_QUOTA_BYTES,
+    totalViews: Number(summaryRow?.total_views || 0),
+    totalDownloads: Number(summaryRow?.total_downloads || 0),
+    totalAiHits: Number(summaryRow?.total_ai_hits || 0),
+    needsReviewCount: Number(summaryRow?.needs_review_count || 0),
+    topDocs: topRows.map((r) => ({
+      id: Number(r.id),
+      title: r.title,
+      fileName: r.file_name,
+      fileExt: r.file_ext || "",
+      versionNo: Math.max(1, Number(r.version_no || 1)),
+      scopeLabel: scopeLabelForDoc({ scopeType: r.scope_type, majorDepartmentId: r.major_department_id }, deptNameById),
+      viewCount: Number(r.view_count || 0),
+      downloadCount: Number(r.download_count || 0),
+      aiHitCount: Number(r.ai_hit_count || 0),
+      canPreview: Boolean(getKbPreviewKind(r.mime_type, r.file_ext)),
+      previewKind: getKbPreviewKind(r.mime_type, r.file_ext),
+      downloadUrl: `/api/kb/documents/${Number(r.id)}/download`
+    })),
+    staleDocs: staleRows.map((r) => ({
+      id: Number(r.id),
+      title: r.title,
+      scopeLabel: scopeLabelForDoc({ scopeType: r.scope_type, majorDepartmentId: r.major_department_id }, deptNameById),
+      ownerName: r.owner_display_name || r.owner_username || "",
+      lastReviewedAt: r.last_reviewed_at ? new Date(r.last_reviewed_at).toISOString() : (r.updated_at ? new Date(r.updated_at).toISOString() : null)
+    }))
+  };
+}
+
+export async function transferUserKbAssets(actor, fromUserId, toUserId, { includePersonal = false } = {}) {
+  const fromId = Number(fromUserId);
+  const toId = Number(toUserId);
+  if (!Number.isInteger(fromId) || fromId <= 0 || !Number.isInteger(toId) || toId <= 0 || fromId === toId) {
+    throw Object.assign(new Error("请选择有效的接收人（不能与原账号相同）"), { code: "INVALID_TRANSFER" });
+  }
+  const pool = getDbPool();
+  const [targetRows] = await pool.query("SELECT id, display_name, username, is_active FROM users WHERE id = ? LIMIT 1", [toId]);
+  if (!targetRows.length || !Number(targetRows[0].is_active)) {
+    throw Object.assign(new Error("接收人账号不存在或已停用"), { code: "INVALID_TRANSFER" });
+  }
+  const [fromRows] = await pool.query("SELECT id, display_name, username FROM users WHERE id = ? LIMIT 1", [fromId]);
+  if (!fromRows.length) {
+    throw Object.assign(new Error("原账号不存在"), { code: "NOT_FOUND" });
+  }
+
+  const conn = await pool.getConnection();
+  let transferredDocs = 0;
+  let transferredFolders = 0;
+  try {
+    await conn.beginTransaction();
+    const docSql = includePersonal
+      ? "UPDATE kb_documents SET owner_user_id = ?, updated_by_user_id = ? WHERE owner_user_id = ?"
+      : "UPDATE kb_documents SET owner_user_id = ?, updated_by_user_id = ? WHERE owner_user_id = ? AND scope_type <> 'personal'";
+    const [docRes] = await conn.query(docSql, [toId, Number(actor.id), fromId]);
+    transferredDocs = Number(docRes.affectedRows || 0);
+
+    // Avoid duplicate ACL row where new owner was previously listed as an ACL recipient
+    await conn.query(
+      `DELETE a FROM kb_doc_acl a
+         JOIN kb_documents d ON d.id = a.document_id
+        WHERE d.owner_user_id = ? AND a.target_type = 'user' AND a.target_id = ?`,
+      [toId, toId]
+    );
+
+    const folderSql = includePersonal
+      ? "UPDATE kb_folders SET created_by = ?, owner_user_id = CASE WHEN scope_type = 'personal' THEN ? ELSE owner_user_id END WHERE created_by = ? OR owner_user_id = ?"
+      : "UPDATE kb_folders SET created_by = ? WHERE created_by = ? AND scope_type <> 'personal'";
+    const folderParams = includePersonal ? [toId, toId, fromId, fromId] : [toId, fromId];
+    const [folderRes] = await conn.query(folderSql, folderParams);
+    transferredFolders = Number(folderRes.affectedRows || 0);
+
+    await conn.commit();
+  } catch (err) {
+    await conn.rollback();
+    throw err;
+  } finally {
+    conn.release();
+  }
+
+  return {
+    fromUserId: fromId,
+    toUserId: toId,
+    toUserName: targetRows[0].display_name || targetRows[0].username,
+    transferredDocs,
+    transferredFolders
+  };
+}
+
+export async function cleanupPersonalKbFilesAndVectors(rows = []) {
+  for (const row of rows || []) {
+    if (row?.storage_key) {
+      await removeFileFromStorage(row.storage_key);
+    }
+    if (row?.bailian_file_id) {
+      await enqueueBailianCleanup(row.bailian_file_id);
+    }
+  }
 }
 
 export async function readKbDocumentFileForActor(actor, documentId) {
@@ -821,6 +1164,7 @@ export async function listKbOverviewAndDocs(actor, {
   query = "",
   fileGroup = "all", // "all" | "doc" | "sheet" | "slide" | "image" | "other"
   onlyMine = false,
+  onlyNeedsReview = false,
   archived = false,
   sortBy = "updated_desc",
   page = 1,
@@ -837,6 +1181,7 @@ export async function listKbOverviewAndDocs(actor, {
 
   const safeArchived = Boolean(archived);
   const safeOnlyMine = Boolean(onlyMine);
+  const safeOnlyNeedsReview = Boolean(onlyNeedsReview);
   const safePageSize = Math.min(100, Math.max(5, Math.floor(Number(pageSize || 20))));
   const safePage = Math.max(1, Math.floor(Number(page || 1)));
   const orderSql = SORT_SQL_MAP[sortBy] || SORT_SQL_MAP.updated_desc;
@@ -861,7 +1206,8 @@ export async function listKbOverviewAndDocs(actor, {
         SUM(CASE WHEN d.is_archived = 0 AND d.owner_user_id = ? AND d.scope_type IN ('personal', 'custom') THEN 1 ELSE 0 END) AS personal_cnt,
         SUM(CASE WHEN d.is_archived = 0 AND d.scope_type = 'custom' AND d.owner_user_id <> ? AND ${recipientCond} THEN 1 ELSE 0 END) AS shared_cnt,
         SUM(CASE WHEN d.is_archived = 0 AND d.owner_user_id = ? THEN 1 ELSE 0 END) AS my_uploads_cnt,
-        SUM(CASE WHEN d.is_archived = 1 THEN 1 ELSE 0 END) AS archived_cnt
+        SUM(CASE WHEN d.is_archived = 1 THEN 1 ELSE 0 END) AS archived_cnt,
+        SUM(CASE WHEN d.is_archived = 0 AND d.scope_type IN ('company', 'department') AND COALESCE(d.last_reviewed_at, d.updated_at) < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ${KB_REVIEW_STALE_DAYS} DAY) THEN 1 ELSE 0 END) AS needs_review_cnt
       FROM kb_documents d
       WHERE ${vis.sql}
     `, [actorId, actorId, ...recipientParams, actorId, ...vis.params]),
@@ -925,6 +1271,7 @@ export async function listKbOverviewAndDocs(actor, {
     shared: Number(t.shared_cnt || 0),
     myUploads: Number(t.my_uploads_cnt || 0),
     archived: Number(t.archived_cnt || 0),
+    needsReview: Number(t.needs_review_cnt || 0),
     companyByMajorDept,
     companyUnassigned,
     byMajorDept,
@@ -1027,6 +1374,9 @@ export async function listKbOverviewAndDocs(actor, {
     whereConds.push("d.owner_user_id = ?");
     whereParams.push(actorId);
   }
+  if (safeOnlyNeedsReview && !safeArchived) {
+    whereConds.push(`d.scope_type IN ('company', 'department') AND COALESCE(d.last_reviewed_at, d.updated_at) < DATE_SUB(CURRENT_TIMESTAMP, INTERVAL ${KB_REVIEW_STALE_DAYS} DAY)`);
+  }
 
   if (fileGroup === "doc") {
     whereConds.push("LOWER(d.file_ext) IN (?)");
@@ -1117,13 +1467,14 @@ export async function listKbOverviewAndDocs(actor, {
   };
 }
 
-// ---- Scope Normalization & Bailian Indexing ----
+// ---- Scope Normalization, Persistent Cleanup Queue & Concurrency-Capped Indexing ----
 
-function normalizeScopeInput({ actor, departments, scopeType, majorDepartmentId, sharedDepartmentIds, sharedUserIds }) {
+function normalizeScopeInput({ actor, ownerUserId = null, departments, scopeType, majorDepartmentId, sharedDepartmentIds, sharedUserIds }) {
   const cleanScope = String(scopeType || "personal").trim().toLowerCase();
   if (!VALID_KB_SCOPES.has(cleanScope)) {
     throw Object.assign(new Error("无效的可见范围类型"), { code: "INVALID_SCOPE" });
   }
+  const effectiveOwnerId = Number(ownerUserId || actor?.id || 0);
   const actorMajorDeptId = resolveMajorDepartmentId(actor?.departmentId, departments);
   const validMajorIds = new Set(departments.filter((d) => !d.parentId).map((d) => Number(d.id)));
 
@@ -1151,7 +1502,7 @@ function normalizeScopeInput({ actor, departments, scopeType, majorDepartmentId,
     const userSet = new Set();
     for (const rawUid of rawUsers) {
       const uid = Number(rawUid);
-      if (Number.isInteger(uid) && uid > 0 && uid !== Number(actor.id)) userSet.add(uid);
+      if (Number.isInteger(uid) && uid > 0 && uid !== effectiveOwnerId) userSet.add(uid);
     }
     if (!deptSet.size && !userSet.size) {
       throw Object.assign(new Error("自定义共享请至少选择一个部门或一位同事"), { code: "EMPTY_CUSTOM_ACL" });
@@ -1175,6 +1526,114 @@ function normalizeScopeInput({ actor, departments, scopeType, majorDepartmentId,
   return { scopeType: cleanScope, majorDepartmentId: resolvedMajorDeptId, aclDepts, aclUsers };
 }
 
+const KB_MAX_CONCURRENT_INDEX_UPLOADS = 2;
+const KB_CLEANUP_MAX_ATTEMPTS = 8;
+const inFlightIndexDocs = new Set();
+let activeIndexUploads = 0;
+const indexUploadWaiters = [];
+
+async function runWithIndexUploadSlot(fn) {
+  if (activeIndexUploads >= KB_MAX_CONCURRENT_INDEX_UPLOADS) {
+    await new Promise((resolve) => indexUploadWaiters.push(resolve));
+  }
+  activeIndexUploads += 1;
+  try {
+    return await fn();
+  } finally {
+    activeIndexUploads -= 1;
+    const next = indexUploadWaiters.shift();
+    if (next) next();
+  }
+}
+
+export async function enqueueBailianCleanup(bailianFileId) {
+  const cleanId = String(bailianFileId || "").trim();
+  if (!cleanId) return;
+  const pool = getDbPool();
+  let queueId = null;
+  try {
+    const [res] = await pool.query(
+      "INSERT INTO kb_index_cleanup_queue (bailian_file_id, attempts, next_retry_at) VALUES (?, 0, CURRENT_TIMESTAMP)",
+      [cleanId]
+    );
+    queueId = Number(res.insertId || 0);
+  } catch (err) {
+    console.warn("[kb-cleanup] enqueue error:", err?.message || err);
+  }
+
+  // Attempt immediate cleanup; if it succeeds remove queue item right away, else poller retries with backoff
+  try {
+    const config = await loadKbRuntimeConfig();
+    if (!config.configured) return;
+    await deleteBailianDocument(config, cleanId);
+    if (queueId) {
+      await pool.query("DELETE FROM kb_index_cleanup_queue WHERE id = ?", [queueId]).catch(() => {});
+    }
+  } catch (err) {
+    if (queueId) {
+      await pool.query(
+        "UPDATE kb_index_cleanup_queue SET attempts = 1, next_retry_at = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 60 SECOND), last_error = ? WHERE id = ?",
+        [String(err?.message || "清理重试中").slice(0, 280), queueId]
+      ).catch(() => {});
+    }
+  }
+}
+
+async function processBailianCleanupQueueOnce() {
+  const pool = getDbPool();
+  const [rows] = await pool.query(
+    `SELECT id, bailian_file_id, attempts
+       FROM kb_index_cleanup_queue
+      WHERE next_retry_at <= CURRENT_TIMESTAMP
+      ORDER BY id ASC
+      LIMIT 8`
+  ).catch(() => [[]]);
+  if (!rows.length) return;
+  const config = await loadKbRuntimeConfig();
+  if (!config.configured) return;
+
+  for (const row of rows) {
+    const id = Number(row.id);
+    const attempts = Number(row.attempts || 0);
+    if (attempts >= KB_CLEANUP_MAX_ATTEMPTS) {
+      await pool.query("DELETE FROM kb_index_cleanup_queue WHERE id = ?", [id]).catch(() => {});
+      continue;
+    }
+    try {
+      await deleteBailianDocument(config, row.bailian_file_id);
+      await pool.query("DELETE FROM kb_index_cleanup_queue WHERE id = ?", [id]).catch(() => {});
+    } catch (err) {
+      const nextAttempts = attempts + 1;
+      const delaySec = Math.min(3600, 60 * (3 ** Math.min(4, attempts)));
+      await pool.query(
+        "UPDATE kb_index_cleanup_queue SET attempts = ?, next_retry_at = DATE_ADD(CURRENT_TIMESTAMP, INTERVAL ? SECOND), last_error = ? WHERE id = ?",
+        [nextAttempts, delaySec, String(err?.message || "清理失败").slice(0, 280), id]
+      ).catch(() => {});
+    }
+  }
+}
+
+let lastTempCleanupMs = 0;
+async function cleanupStaleUploadTempFilesOnce() {
+  const now = Date.now();
+  if (now - lastTempCleanupMs < 10 * 60 * 1000) return;
+  lastTempCleanupMs = now;
+  try {
+    const tmpDir = resolveKbTempDir();
+    const entries = await fs.readdir(tmpDir).catch(() => []);
+    for (const name of entries) {
+      if (!name.startsWith("kb-up-")) continue;
+      const full = path.join(tmpDir, name);
+      const st = await fs.stat(full).catch(() => null);
+      if (st && st.isFile() && now - st.mtimeMs > 60 * 60 * 1000) {
+        await fs.unlink(full).catch(() => {});
+      }
+    }
+  } catch {
+    // ignore temp cleanup errors
+  }
+}
+
 function buildMetaCardBuffer(doc) {
   const lines = [
     `文档标题：${doc.title}`,
@@ -1193,78 +1652,103 @@ function buildMetaCardBuffer(doc) {
 }
 
 async function indexSingleDocumentToBailian(documentId, { replaceExisting = false, previousBailianFileId = null } = {}) {
-  const pool = getDbPool();
-  const [rows] = await pool.query(`
-    SELECT d.*, u.display_name AS owner_display_name, u.username AS owner_username,
-           dept.name AS dept_name, f.name AS folder_name
-      FROM kb_documents d
-      JOIN users u ON u.id = d.owner_user_id
-      LEFT JOIN departments dept ON dept.id = d.major_department_id
-      LEFT JOIN kb_folders f ON f.id = d.folder_id
-     WHERE d.id = ? LIMIT 1
-  `, [documentId]);
-  if (!rows.length) return;
-  const row = rows[0];
-  if (Number(row.is_archived || 0) === 1) return;
-
-  const config = await loadKbRuntimeConfig();
-  const oldFileId = previousBailianFileId || (replaceExisting ? row.bailian_file_id : null);
-  if (oldFileId && config.configured) {
-    await deleteBailianDocument(config, oldFileId);
-  }
-
-  if (!config.ready) {
-    await pool.query(
-      "UPDATE kb_documents SET index_status = 'unconfigured', index_error = '' WHERE id = ? AND is_archived = 0",
-      [documentId]
-    );
-    return;
-  }
+  const docId = Number(documentId);
+  if (!Number.isInteger(docId) || docId <= 0 || inFlightIndexDocs.has(docId)) return;
+  inFlightIndexDocs.add(docId);
 
   try {
-    const support = classifyBailianFileSupport(row.file_name, Number(row.file_size || 0));
-    let uploadBuf;
-    let uploadName;
-    let indexMode;
+    const pool = getDbPool();
+    const [rows] = await pool.query(`
+      SELECT d.*, u.display_name AS owner_display_name, u.username AS owner_username,
+             dept.name AS dept_name, f.name AS folder_name
+        FROM kb_documents d
+        JOIN users u ON u.id = d.owner_user_id
+        LEFT JOIN departments dept ON dept.id = d.major_department_id
+        LEFT JOIN kb_folders f ON f.id = d.folder_id
+       WHERE d.id = ? LIMIT 1
+    `, [docId]);
+    if (!rows.length) return;
+    const row = rows[0];
+    if (Number(row.is_archived || 0) === 1) return;
+    const expectedGeneration = Math.max(1, Number(row.index_generation || 1));
 
-    if (support.nativeSupported) {
-      const fullPath = resolveSafeFilePath(row.storage_key);
-      uploadBuf = await fs.readFile(fullPath);
-      uploadName = row.file_name;
-      indexMode = "native";
-    } else {
-      uploadBuf = buildMetaCardBuffer({
-        title: row.title,
-        fileName: row.file_name,
-        fileExt: row.file_ext,
-        versionNo: row.version_no,
-        scopeType: row.scope_type,
-        scopeLabel: row.scope_type === "company" ? "公司知识库" : (row.dept_name ? `${row.dept_name}知识库` : "个人知识库"),
-        majorDepartmentName: row.dept_name || "",
-        folderName: row.folder_name || "",
-        ownerName: row.owner_display_name || row.owner_username || "",
-        tags: row.tags || "",
-        description: row.description || ""
-      });
-      uploadName = `kb_meta_${documentId}_v${row.version_no || 1}.txt`;
-      indexMode = "meta_card";
+    const config = await loadKbRuntimeConfig();
+    const oldFileId = previousBailianFileId || (replaceExisting ? row.bailian_file_id : null);
+    if (oldFileId) {
+      await enqueueBailianCleanup(oldFileId);
     }
 
-    const { fileId } = await uploadBufferToBailianDataCenter(config, {
-      fileName: uploadName,
-      buffer: uploadBuf
-    });
+    if (!config.ready) {
+      await pool.query(
+        "UPDATE kb_documents SET index_status = 'unconfigured', index_error = '' WHERE id = ? AND is_archived = 0 AND index_generation = ?",
+        [docId, expectedGeneration]
+      );
+      return;
+    }
 
-    await pool.query(
-      "UPDATE kb_documents SET index_mode = ?, bailian_file_id = ?, bailian_job_id = NULL, index_status = 'parsing', index_error = '' WHERE id = ? AND is_archived = 0",
-      [indexMode, fileId, documentId]
-    );
-  } catch (err) {
-    console.error(`[kb] Bailian upload failed for doc #${documentId}:`, err?.message || err);
-    await pool.query(
-      "UPDATE kb_documents SET index_status = 'failed', index_error = ? WHERE id = ? AND is_archived = 0",
-      [String(err?.message || "提交 AI 解析失败").slice(0, 480), documentId]
-    );
+    await runWithIndexUploadSlot(async () => {
+      try {
+        // Re-check row right before reading potentially large file from disk
+        const [freshRows] = await pool.query(
+          "SELECT is_archived, index_generation FROM kb_documents WHERE id = ? LIMIT 1",
+          [docId]
+        );
+        if (!freshRows.length || Number(freshRows[0].is_archived || 0) === 1 || Number(freshRows[0].index_generation || 1) !== expectedGeneration) {
+          return;
+        }
+
+        const support = classifyBailianFileSupport(row.file_name, Number(row.file_size || 0));
+        let uploadBuf;
+        let uploadName;
+        let indexMode;
+
+        if (support.nativeSupported) {
+          const fullPath = resolveSafeFilePath(row.storage_key);
+          uploadBuf = await fs.readFile(fullPath);
+          uploadName = row.file_name;
+          indexMode = "native";
+        } else {
+          uploadBuf = buildMetaCardBuffer({
+            title: row.title,
+            fileName: row.file_name,
+            fileExt: row.file_ext,
+            versionNo: row.version_no,
+            scopeType: row.scope_type,
+            scopeLabel: row.scope_type === "company" ? "公司知识库" : (row.dept_name ? `${row.dept_name}知识库` : "个人知识库"),
+            majorDepartmentName: row.dept_name || "",
+            folderName: row.folder_name || "",
+            ownerName: row.owner_display_name || row.owner_username || "",
+            tags: row.tags || "",
+            description: row.description || ""
+          });
+          uploadName = `kb_meta_${docId}_v${row.version_no || 1}.txt`;
+          indexMode = "meta_card";
+        }
+
+        const { fileId } = await uploadBufferToBailianDataCenter(config, {
+          fileName: uploadName,
+          buffer: uploadBuf
+        });
+
+        // Optimistic concurrency check: only commit fileId if doc wasn't archived/deleted/replaced mid-upload
+        const [updateRes] = await pool.query(
+          "UPDATE kb_documents SET index_mode = ?, bailian_file_id = ?, bailian_job_id = NULL, index_status = 'parsing', index_error = '' WHERE id = ? AND is_archived = 0 AND index_generation = ?",
+          [indexMode, fileId, docId, expectedGeneration]
+        );
+        if (!updateRes.affectedRows && fileId) {
+          // Document was deleted, archived, or replaced while uploading -> clean up freshly uploaded remote file!
+          await enqueueBailianCleanup(fileId);
+        }
+      } catch (err) {
+        console.error(`[kb] remote index upload failed for doc #${docId}:`, err?.message || err);
+        await pool.query(
+          "UPDATE kb_documents SET index_status = 'failed', index_error = ? WHERE id = ? AND is_archived = 0 AND index_generation = ?",
+          [String(err?.message || "提交 AI 解析失败").slice(0, 480), docId, expectedGeneration]
+        );
+      }
+    });
+  } finally {
+    inFlightIndexDocs.delete(docId);
   }
 }
 
@@ -1273,7 +1757,10 @@ async function indexSingleDocumentToBailian(documentId, { replaceExisting = fals
 export async function createKbDocument(actor, {
   fileName,
   mimeType,
-  buffer,
+  buffer = null,
+  tempFilePath = null,
+  fileSize = 0,
+  sha256: precomputedSha256 = "",
   title = "",
   description = "",
   tags = "",
@@ -1283,10 +1770,12 @@ export async function createKbDocument(actor, {
   sharedDepartmentIds = [],
   sharedUserIds = []
 }) {
-  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+  const isStreamed = Boolean(tempFilePath);
+  const actualSize = isStreamed ? Number(fileSize || 0) : (Buffer.isBuffer(buffer) ? buffer.length : 0);
+  if ((!isStreamed && !Buffer.isBuffer(buffer)) || actualSize <= 0) {
     throw Object.assign(new Error("请选择要上传的文件"), { code: "EMPTY_FILE" });
   }
-  if (buffer.length > KB_MAX_FILE_BYTES) {
+  if (actualSize > KB_MAX_FILE_BYTES) {
     throw Object.assign(new Error("单个文件不能超过 50 MB"), { code: "FILE_TOO_LARGE" });
   }
 
@@ -1303,11 +1792,15 @@ export async function createKbDocument(actor, {
   const cleanDesc = String(description || "").trim().slice(0, 1000);
   const cleanTags = String(tags || "").trim().slice(0, 300);
   const safeMime = inferSafeMimeType(cleanFileName, mimeType);
-  const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+  const sha256 = precomputedSha256 || crypto.createHash("sha256").update(buffer).digest("hex");
+
+  const pool = getDbPool();
+  await assertStorageQuota(pool, actualSize);
 
   const departments = await listDepartments();
   const normalizedScope = normalizeScopeInput({
     actor,
+    ownerUserId: Number(actor.id),
     departments,
     scopeType,
     majorDepartmentId,
@@ -1315,16 +1808,15 @@ export async function createKbDocument(actor, {
     sharedUserIds
   });
 
-  const pool = getDbPool();
   const validatedFolderId = await validateFolderForScope(pool, folderId, {
     scopeType: normalizedScope.scopeType,
     majorDepartmentId: normalizedScope.majorDepartmentId,
     ownerUserId: Number(actor.id)
   });
 
-  const { storageKey } = await writeBufferToStorage(cleanFileName, buffer);
+  const { storageKey } = await commitUploadToStorage(cleanFileName, { buffer, tempFilePath });
   const kbCfg = await loadKbRuntimeConfig();
-  const support = classifyBailianFileSupport(cleanFileName, buffer.length);
+  const support = classifyBailianFileSupport(cleanFileName, actualSize);
   const initialIndexMode = support.nativeSupported ? "native" : "meta_card";
   const initialStatus = kbCfg.ready ? "pending" : "unconfigured";
 
@@ -1336,8 +1828,8 @@ export async function createKbDocument(actor, {
       `INSERT INTO kb_documents
         (title, description, tags, file_name, file_ext, mime_type, file_size, file_sha256, storage_key,
          scope_type, major_department_id, folder_id, owner_user_id, updated_by_user_id, version_no, is_archived,
-         index_mode, index_status, index_error)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, '')`,
+         index_mode, index_status, index_error, index_generation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, '', 1)`,
       [
         cleanTitle,
         cleanDesc,
@@ -1345,7 +1837,7 @@ export async function createKbDocument(actor, {
         cleanFileName,
         fileExt,
         safeMime,
-        buffer.length,
+        actualSize,
         sha256,
         storageKey,
         normalizedScope.scopeType,
@@ -1409,6 +1901,7 @@ export async function updateKbDocument(actor, documentId, patch = {}) {
     scopeChanged = true;
     nextScope = normalizeScopeInput({
       actor,
+      ownerUserId: existing.ownerUserId,
       departments,
       scopeType: patch.scopeType !== undefined ? patch.scopeType : existing.scopeType,
       majorDepartmentId: patch.majorDepartmentId !== undefined ? patch.majorDepartmentId : existing.majorDepartmentId,
@@ -1425,12 +1918,16 @@ export async function updateKbDocument(actor, documentId, patch = {}) {
     ownerUserId: existing.ownerUserId
   });
 
+  const metaTextChanged = nextTitle !== existing.title || nextDesc !== existing.description || nextTags !== existing.tags;
+  const shouldRefreshMetaCard = !existing.isArchived && existing.indexMode === "meta_card" && metaTextChanged;
+
   const conn = await pool.getConnection();
   try {
     await conn.beginTransaction();
     await conn.query(
       `UPDATE kb_documents
           SET title = ?, description = ?, tags = ?, scope_type = ?, major_department_id = ?, folder_id = ?, updated_by_user_id = ?
+              ${shouldRefreshMetaCard ? ", index_generation = index_generation + 1, index_status = 'pending', index_error = ''" : ""}
         WHERE id = ?`,
       [nextTitle, nextDesc, nextTags, nextScope.scopeType, nextScope.majorDepartmentId, nextFolderId, Number(actor.id), existing.id]
     );
@@ -1452,9 +1949,8 @@ export async function updateKbDocument(actor, documentId, patch = {}) {
     conn.release();
   }
 
-  // Refresh metadata card in Bailian when descriptive text changes on an active meta_card doc
-  const metaTextChanged = nextTitle !== existing.title || nextDesc !== existing.description || nextTags !== existing.tags;
-  if (!existing.isArchived && existing.indexMode === "meta_card" && metaTextChanged) {
+  // Refresh metadata card when descriptive text changes on an active meta_card doc
+  if (shouldRefreshMetaCard) {
     const kbCfg = await loadKbRuntimeConfig();
     if (kbCfg.ready) {
       setImmediate(() => {
@@ -1463,18 +1959,30 @@ export async function updateKbDocument(actor, documentId, patch = {}) {
     }
   }
 
-  const updated = await getKbDocumentForActor(actor, existing.id, { requireManage: false });
-  return presentDocForClient(updated);
+  // Safe post-update readback: if manager/admin changed scope so actor itself no longer sees the doc, never throw 403 after commit!
+  const { doc: updated, actorMajorDeptId } = await loadRawHydratedKbDocumentById(actor, existing.id);
+  const stillVisible = canActorViewKbDoc(actor, updated, {
+    actorMajorDeptId,
+    aclDeptIds: updated._aclDeptIds,
+    aclUserIds: updated._aclUserIds
+  });
+  return {
+    ...presentDocForClient(updated),
+    ...(stillVisible ? {} : { visibilityRevokedForActor: true })
+  };
 }
 
 /**
  * In-place version replacement: preserves document ID, permissions, folder, and share links,
- * increments version_no, replaces file on disk, deletes old Bailian vectors, and re-indexes new file.
+ * increments version_no and index_generation, replaces file on disk, queues old index cleanup, and re-indexes new file.
  */
 export async function replaceKbDocumentVersion(actor, documentId, {
   fileName,
   mimeType,
-  buffer,
+  buffer = null,
+  tempFilePath = null,
+  fileSize = 0,
+  sha256: precomputedSha256 = "",
   title = undefined,
   description = undefined,
   tags = undefined
@@ -1483,10 +1991,12 @@ export async function replaceKbDocumentVersion(actor, documentId, {
   if (existing.isArchived) {
     throw Object.assign(new Error("已归档文档请先恢复后再上传新版本"), { code: "DOC_ARCHIVED" });
   }
-  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+  const isStreamed = Boolean(tempFilePath);
+  const actualSize = isStreamed ? Number(fileSize || 0) : (Buffer.isBuffer(buffer) ? buffer.length : 0);
+  if ((!isStreamed && !Buffer.isBuffer(buffer)) || actualSize <= 0) {
     throw Object.assign(new Error("请选择要上传的新版本文件"), { code: "EMPTY_FILE" });
   }
-  if (buffer.length > KB_MAX_FILE_BYTES) {
+  if (actualSize > KB_MAX_FILE_BYTES) {
     throw Object.assign(new Error("单个文件不能超过 50 MB"), { code: "FILE_TOO_LARGE" });
   }
 
@@ -1501,25 +2011,29 @@ export async function replaceKbDocumentVersion(actor, documentId, {
   const nextDesc = description !== undefined ? String(description || "").trim().slice(0, 1000) : existing.description;
   const nextTags = tags !== undefined ? String(tags || "").trim().slice(0, 300) : existing.tags;
   const safeMime = inferSafeMimeType(cleanFileName, mimeType);
-  const sha256 = crypto.createHash("sha256").update(buffer).digest("hex");
+  const sha256 = precomputedSha256 || crypto.createHash("sha256").update(buffer).digest("hex");
 
-  const { storageKey: newStorageKey } = await writeBufferToStorage(cleanFileName, buffer);
+  const pool = getDbPool();
+  const netDelta = Math.max(0, actualSize - Number(existing.fileSize || 0));
+  if (netDelta > 0) await assertStorageQuota(pool, netDelta);
+
+  const { storageKey: newStorageKey } = await commitUploadToStorage(cleanFileName, { buffer, tempFilePath });
   const kbCfg = await loadKbRuntimeConfig();
-  const support = classifyBailianFileSupport(cleanFileName, buffer.length);
+  const support = classifyBailianFileSupport(cleanFileName, actualSize);
   const nextIndexMode = support.nativeSupported ? "native" : "meta_card";
   const nextStatus = kbCfg.ready ? "pending" : "unconfigured";
 
   const oldStorageKey = existing.storageKey;
   const oldBailianFileId = existing.bailianFileId;
-  const pool = getDbPool();
 
   try {
     await pool.query(
       `UPDATE kb_documents
           SET title = ?, description = ?, tags = ?,
               file_name = ?, file_ext = ?, mime_type = ?, file_size = ?, file_sha256 = ?, storage_key = ?,
-              version_no = version_no + 1, updated_by_user_id = ?,
-              index_mode = ?, bailian_file_id = NULL, bailian_job_id = NULL, index_status = ?, index_error = ''
+              version_no = version_no + 1, updated_by_user_id = ?, last_reviewed_at = CURRENT_TIMESTAMP,
+              index_mode = ?, bailian_file_id = NULL, bailian_job_id = NULL, index_status = ?, index_error = '',
+              index_generation = index_generation + 1
         WHERE id = ?`,
       [
         nextTitle,
@@ -1528,7 +2042,7 @@ export async function replaceKbDocumentVersion(actor, documentId, {
         cleanFileName,
         fileExt,
         safeMime,
-        buffer.length,
+        actualSize,
         sha256,
         newStorageKey,
         Number(actor.id),
@@ -1542,16 +2056,16 @@ export async function replaceKbDocumentVersion(actor, documentId, {
     throw err;
   }
 
-  // Clean up old disk file & replace Bailian index asynchronously
+  // Clean up old disk file & enqueue old index cleanup + re-index asynchronously
   if (oldStorageKey && oldStorageKey !== newStorageKey) {
     removeFileFromStorage(oldStorageKey).catch(() => {});
   }
-  if (kbCfg.ready || oldBailianFileId) {
+  if (oldBailianFileId) {
+    enqueueBailianCleanup(oldBailianFileId).catch(() => {});
+  }
+  if (kbCfg.ready) {
     setImmediate(() => {
-      indexSingleDocumentToBailian(existing.id, {
-        replaceExisting: true,
-        previousBailianFileId: oldBailianFileId
-      }).catch((err) => {
+      indexSingleDocumentToBailian(existing.id, { replaceExisting: false }).catch((err) => {
         console.error("[kb] version re-index error:", err?.message || err);
       });
     });
@@ -1563,7 +2077,7 @@ export async function replaceKbDocumentVersion(actor, documentId, {
 
 /**
  * Archives an outdated document: keeps original file for historical download,
- * removes it from Bailian index so AI never cites expired policies.
+ * removes it from remote AI index via persistent cleanup queue so AI never cites expired policies.
  */
 export async function archiveKbDocument(actor, documentId) {
   const existing = await getKbDocumentForActor(actor, documentId, { requireManage: true });
@@ -1574,18 +2088,14 @@ export async function archiveKbDocument(actor, documentId) {
         SET is_archived = 1, archived_at = CURRENT_TIMESTAMP,
             bailian_file_id = NULL, bailian_job_id = NULL,
             index_status = 'archived', index_error = '',
+            index_generation = index_generation + 1,
             updated_by_user_id = ?
       WHERE id = ?`,
     [Number(actor.id), existing.id]
   );
 
   if (oldBailianFileId) {
-    const config = await loadKbRuntimeConfig();
-    if (config.configured) {
-      setImmediate(() => {
-        deleteBailianDocument(config, oldBailianFileId).catch(() => {});
-      });
-    }
+    enqueueBailianCleanup(oldBailianFileId).catch(() => {});
   }
 
   const updated = await getKbDocumentForActor(actor, existing.id, { requireManage: false });
@@ -1593,7 +2103,7 @@ export async function archiveKbDocument(actor, documentId) {
 }
 
 /**
- * Restores an archived document back to active status and re-indexes it into Bailian.
+ * Restores an archived document back to active status and re-indexes it.
  */
 export async function restoreKbDocument(actor, documentId) {
   const existing = await getKbDocumentForActor(actor, documentId, { requireManage: true });
@@ -1604,6 +2114,7 @@ export async function restoreKbDocument(actor, documentId) {
     `UPDATE kb_documents
         SET is_archived = 0, archived_at = NULL,
             index_status = ?, index_error = '',
+            index_generation = index_generation + 1,
             updated_by_user_id = ?
       WHERE id = ?`,
     [nextStatus, Number(actor.id), existing.id]
@@ -1631,9 +2142,20 @@ export async function retryKbDocumentIndex(actor, documentId) {
     throw Object.assign(new Error("AI 知识库检索引擎尚未配置或未启用，请先在设置中心配置"), { code: "KB_NOT_CONFIGURED" });
   }
   const pool = getDbPool();
-  await pool.query("UPDATE kb_documents SET index_status = 'pending', index_error = '' WHERE id = ?", [existing.id]);
+  const oldFileId = existing.bailianFileId;
+  await pool.query(
+    `UPDATE kb_documents
+        SET bailian_file_id = NULL, bailian_job_id = NULL,
+            index_status = 'pending', index_error = '',
+            index_generation = index_generation + 1
+      WHERE id = ?`,
+    [existing.id]
+  );
+  if (oldFileId) {
+    enqueueBailianCleanup(oldFileId).catch(() => {});
+  }
   setImmediate(() => {
-    indexSingleDocumentToBailian(existing.id, { replaceExisting: Boolean(existing.bailianFileId) }).catch(() => {});
+    indexSingleDocumentToBailian(existing.id, { replaceExisting: false }).catch(() => {});
   });
   const refreshed = await getKbDocumentForActor(actor, existing.id, { requireManage: false });
   return presentDocForClient(refreshed);
@@ -1646,17 +2168,12 @@ export async function deleteKbDocument(actor, documentId) {
   await removeFileFromStorage(existing.storageKey);
 
   if (existing.bailianFileId) {
-    const config = await loadKbRuntimeConfig();
-    if (config.configured) {
-      setImmediate(() => {
-        deleteBailianDocument(config, existing.bailianFileId).catch(() => {});
-      });
-    }
+    enqueueBailianCleanup(existing.bailianFileId).catch(() => {});
   }
   return { deletedId: existing.id };
 }
 
-// ---- Background Bailian Parse / Index Status Poller ----
+// ---- Background Self-Healing Parse / Index / Cleanup Poller ----
 
 let pollerTimer = null;
 let pollingNow = false;
@@ -1665,7 +2182,40 @@ export async function advancePendingKbDocumentsOnce() {
   if (pollingNow) return;
   pollingNow = true;
   try {
+    // 1. Drain failed remote vector deletions with backoff & clean stale upload temp files
+    await processBailianCleanupQueueOnce();
+    await cleanupStaleUploadTempFilesOnce();
+
     const pool = getDbPool();
+    const config = await loadKbRuntimeConfig();
+    if (!config.ready) return;
+
+    // 2. Self-heal documents stranded in 'pending' (e.g. PM2 restart right after upload INSERT)
+    const [pendingRows] = await pool.query(
+      `SELECT id, updated_at
+         FROM kb_documents
+        WHERE is_archived = 0 AND index_status = 'pending'
+        ORDER BY updated_at ASC
+        LIMIT 8`
+    );
+    const nowMs = Date.now();
+    for (const pRow of pendingRows) {
+      const docId = Number(pRow.id);
+      if (inFlightIndexDocs.has(docId)) continue;
+      const ageMs = pRow.updated_at ? nowMs - new Date(pRow.updated_at).getTime() : 0;
+      if (ageMs > 20 * 60 * 1000) {
+        await pool.query(
+          "UPDATE kb_documents SET index_status = 'failed', index_error = 'AI 索引排队超时，请点击重试' WHERE id = ? AND is_archived = 0 AND index_status = 'pending'",
+          [docId]
+        );
+      } else if (ageMs >= 20 * 1000) {
+        indexSingleDocumentToBailian(docId, { replaceExisting: false }).catch((err) => {
+          console.warn(`[kb-poller] recovered pending doc #${docId} error:`, err?.message || err);
+        });
+      }
+    }
+
+    // 3. Advance documents currently in 'parsing' or 'indexing'
     const [rows] = await pool.query(
       `SELECT id, bailian_file_id, bailian_job_id, index_status, updated_at
          FROM kb_documents
@@ -1674,10 +2224,7 @@ export async function advancePendingKbDocumentsOnce() {
         LIMIT 12`
     );
     if (!rows.length) return;
-    const config = await loadKbRuntimeConfig();
-    if (!config.ready) return;
 
-    const nowMs = Date.now();
     for (const row of rows) {
       const docId = Number(row.id);
       const ageMs = row.updated_at ? nowMs - new Date(row.updated_at).getTime() : 0;
@@ -1758,11 +2305,112 @@ export async function searchKnowledgeBaseForActor(actor, {
   query = "",
   scope = "all", // "all" | "company" | "department" | "personal" | "shared"
   departmentId = null,
+  documentId = null,
   topK = 6
 } = {}) {
   const cleanQuery = String(query || "").trim();
-  if (!cleanQuery) {
+  const pinnedDocId = documentId ? Number(documentId) : null;
+  if (!cleanQuery && (!Number.isInteger(pinnedDocId) || pinnedDocId <= 0)) {
     return { ragEnabled: false, totalAccessibleDocs: 0, hits: [], matchedFiles: [] };
+  }
+
+  // ---- Pinned Single-Document Deep Search Mode (Strict ACL + Local Full-Text Supplement) ----
+  if (Number.isInteger(pinnedDocId) && pinnedDocId > 0) {
+    const doc = await getKbDocumentForActor(actor, pinnedDocId, { requireManage: false });
+    const config = await loadKbRuntimeConfig();
+    const limit = Math.min(10, Math.max(1, Number(topK || 6)));
+    const sourceMeta = {
+      documentId: doc.id,
+      title: doc.title,
+      fileName: doc.fileName,
+      fileExt: doc.fileExt,
+      versionNo: doc.versionNo,
+      folderName: doc.folderName || "",
+      scopeLabel: doc.scopeLabel,
+      majorDepartmentName: doc.majorDepartmentName || "",
+      ownerName: doc.ownerName || "",
+      canPreview: doc.canPreview,
+      previewKind: doc.previewKind,
+      previewUrl: doc.previewUrl,
+      downloadUrl: doc.downloadUrl
+    };
+
+    const hits = [];
+    let ragError = "";
+    let retrievalStrategy = "pinned_document";
+
+    if (config.ready && !doc.isArchived && doc.indexStatus === "ready" && doc.bailianFileId && cleanQuery) {
+      try {
+        const rawNodes = await retrieveFromBailianIndex(config, {
+          query: cleanQuery,
+          denseTopK: 60,
+          sparseTopK: 60,
+          enableReranking: false
+        });
+        const seen = new Set();
+        const docNodes = [];
+        for (const node of rawNodes) {
+          if (String(node.docId) !== String(doc.bailianFileId)) continue;
+          const dedupeKey = node.text.slice(0, 140);
+          if (seen.has(dedupeKey)) continue;
+          seen.add(dedupeKey);
+          docNodes.push({ doc, score: Number(node.score || 0), text: node.text, title: doc.title, tags: doc.tags });
+        }
+        docNodes.sort((a, b) => b.score - a.score);
+        const topNodes = rerankAuthorizedCandidatesLocal(cleanQuery, docNodes, limit);
+        for (const picked of topNodes) {
+          hits.push({
+            ...sourceMeta,
+            score: Number(picked.score.toFixed(4)),
+            excerpt: picked.text.slice(0, 1400)
+          });
+        }
+        if (hits.length) retrievalStrategy = "pinned_document_rag";
+      } catch (err) {
+        ragError = err?.message || "知识库智能检索暂时不可用";
+      }
+    }
+
+    // Supplement with direct local text extraction for summaries, short/unindexed docs, or sparse RAG chunks
+    const wantsFullDocSummary = !cleanQuery || /总结|概括|要点|全文|梳理|介绍|主要内容|核心|提炼|翻译|改写|大纲/.test(cleanQuery);
+    let directText = "";
+    if (wantsFullDocSummary || hits.length < 2) {
+      try {
+        const fullPath = resolveSafeFilePath(doc.storageKey);
+        directText = await extractKbPlainTextForAi(fullPath, {
+          fileExt: doc.fileExt,
+          mimeType: doc.mimeType,
+          maxChars: 10000
+        });
+      } catch {
+        directText = "";
+      }
+    }
+    if (directText) {
+      retrievalStrategy = hits.length ? "pinned_document_rag_plus_text" : "pinned_document_direct_text";
+      hits.unshift({
+        ...sourceMeta,
+        score: 1,
+        excerpt: directText
+      });
+    }
+
+    recordKbAiHits([doc.id]);
+    return {
+      ragEnabled: config.ready,
+      ragError: ragError || undefined,
+      retrievalStrategy,
+      pinnedDocument: sourceMeta,
+      totalAccessibleDocs: 1,
+      indexedAccessibleDocs: doc.indexStatus === "ready" ? 1 : 0,
+      hits: hits.slice(0, limit),
+      matchedFiles: [{
+        ...sourceMeta,
+        description: String(doc.description || "").slice(0, 200),
+        tags: doc.tags || "",
+        indexStatus: doc.indexStatus
+      }]
+    };
   }
 
   const pool = getDbPool();
@@ -1835,7 +2483,7 @@ export async function searchKnowledgeBaseForActor(actor, {
     pool.query(`SELECT COUNT(*) AS cnt FROM kb_documents d WHERE ${baseWhere}`, whereParams),
     pool.query("SELECT COUNT(*) AS cnt FROM kb_documents WHERE is_archived = 0 AND index_status = 'ready' AND bailian_file_id IS NOT NULL"),
     pool.query(`
-      SELECT d.id, d.title, d.file_name, d.tags, d.scope_type, d.major_department_id, d.version_no,
+      SELECT d.id, d.title, d.file_name, d.file_ext, d.mime_type, d.tags, d.scope_type, d.major_department_id, d.version_no,
              d.bailian_file_id, u.display_name AS owner_display_name, u.username AS owner_username,
              f.name AS folder_name
         FROM kb_documents d
@@ -1845,7 +2493,7 @@ export async function searchKnowledgeBaseForActor(actor, {
     `, whereParams),
     likeClauses.length
       ? pool.query(`
-          SELECT d.id, d.title, d.file_name, d.description, d.tags, d.scope_type, d.major_department_id,
+          SELECT d.id, d.title, d.file_name, d.file_ext, d.mime_type, d.description, d.tags, d.scope_type, d.major_department_id,
                  d.version_no, d.index_status, u.display_name AS owner_display_name, u.username AS owner_username,
                  f.name AS folder_name
             FROM kb_documents d
@@ -1880,36 +2528,50 @@ export async function searchKnowledgeBaseForActor(actor, {
     .filter((item) => item.score > 0)
     .sort((a, b) => b.score - a.score)
     .slice(0, 6)
-    .map(({ r, majorDeptName, ownerName }) => ({
-      documentId: Number(r.id),
-      title: r.title,
-      fileName: r.file_name,
-      versionNo: Math.max(1, Number(r.version_no || 1)),
-      folderName: r.folder_name || "",
-      scopeLabel: scopeLabelForDoc({ scopeType: r.scope_type, majorDepartmentId: r.major_department_id }, deptNameById),
-      majorDepartmentName: majorDeptName,
-      ownerName,
-      description: String(r.description || "").slice(0, 200),
-      tags: r.tags || "",
-      indexStatus: r.index_status,
-      downloadUrl: `/api/kb/documents/${Number(r.id)}/download`
-    }));
+    .map(({ r, majorDeptName, ownerName }) => {
+      const docId = Number(r.id);
+      const previewKind = getKbPreviewKind(r.mime_type, r.file_ext);
+      return {
+        documentId: docId,
+        title: r.title,
+        fileName: r.file_name,
+        fileExt: r.file_ext || "",
+        versionNo: Math.max(1, Number(r.version_no || 1)),
+        folderName: r.folder_name || "",
+        scopeLabel: scopeLabelForDoc({ scopeType: r.scope_type, majorDepartmentId: r.major_department_id }, deptNameById),
+        majorDepartmentName: majorDeptName,
+        ownerName,
+        description: String(r.description || "").slice(0, 200),
+        tags: r.tags || "",
+        indexStatus: r.index_status,
+        canPreview: Boolean(previewKind),
+        previewKind,
+        previewUrl: previewKind ? (isStructuredPreviewKind(previewKind) ? `/api/kb/documents/${docId}/preview-data` : `/api/kb/documents/${docId}/preview`) : null,
+        downloadUrl: `/api/kb/documents/${docId}/download`
+      };
+    });
 
-  // 2. Bailian semantic RAG retrieval with anti-dilution Wide Recall + Authorized-Only Rerank!
+  // 2. Semantic RAG retrieval with anti-dilution Wide Recall + Authorized-Only Rerank!
   const allowedByFileId = new Map();
   for (const r of readyAuthRows) {
+    const docId = Number(r.id);
     const majorDeptName = r.major_department_id ? (deptNameById.get(Number(r.major_department_id)) || "") : "";
+    const previewKind = getKbPreviewKind(r.mime_type, r.file_ext);
     allowedByFileId.set(String(r.bailian_file_id), {
-      id: Number(r.id),
+      id: docId,
       title: r.title,
       fileName: r.file_name,
+      fileExt: r.file_ext || "",
       tags: r.tags || "",
       versionNo: Math.max(1, Number(r.version_no || 1)),
       folderName: r.folder_name || "",
       scopeLabel: scopeLabelForDoc({ scopeType: r.scope_type, majorDepartmentId: r.major_department_id }, deptNameById),
       majorDepartmentName: majorDeptName,
       ownerName: r.owner_display_name || r.owner_username || "",
-      downloadUrl: `/api/kb/documents/${Number(r.id)}/download`
+      canPreview: Boolean(previewKind),
+      previewKind,
+      previewUrl: previewKind ? (isStructuredPreviewKind(previewKind) ? `/api/kb/documents/${docId}/preview-data` : `/api/kb/documents/${docId}/preview`) : null,
+      downloadUrl: `/api/kb/documents/${docId}/download`
     });
   }
 
@@ -1924,7 +2586,6 @@ export async function searchKnowledgeBaseForActor(actor, {
   if (config.ready && allowedByFileId.size > 0) {
     try {
       if (!needsWideRecall) {
-        // Zero dilution possible: every indexed doc is authorized -> 1-hop Bailian native rerank
         retrievalStrategy = "bailian_native_rerank";
         const nodes = await retrieveFromBailianIndex(config, {
           query: cleanQuery,
@@ -1941,6 +2602,7 @@ export async function searchKnowledgeBaseForActor(actor, {
             documentId: authorizedDoc.id,
             title: authorizedDoc.title,
             fileName: authorizedDoc.fileName,
+            fileExt: authorizedDoc.fileExt,
             versionNo: authorizedDoc.versionNo,
             folderName: authorizedDoc.folderName,
             scopeLabel: authorizedDoc.scopeLabel,
@@ -1948,13 +2610,14 @@ export async function searchKnowledgeBaseForActor(actor, {
             ownerName: authorizedDoc.ownerName,
             score: Number(node.score.toFixed(4)),
             excerpt: node.text.slice(0, 1200),
+            canPreview: authorizedDoc.canPreview,
+            previewKind: authorizedDoc.previewKind,
+            previewUrl: authorizedDoc.previewUrl,
             downloadUrl: authorizedDoc.downloadUrl
           });
           if (hits.length >= limit) break;
         }
       } else {
-        // Anti-dilution 2-stage RAG:
-        // Stage 1: Wide recall (~120 raw dense+sparse chunks) with Bailian internal rerank disabled
         const rawNodes = await retrieveFromBailianIndex(config, {
           query: cleanQuery,
           denseTopK: 60,
@@ -1962,7 +2625,6 @@ export async function searchKnowledgeBaseForActor(actor, {
           enableReranking: false
         });
 
-        // Stage 2: HARD ACL GATE — keep ONLY authorized chunks & deduplicate
         const seen = new Set();
         const authorizedCandidates = [];
         for (const node of rawNodes) {
@@ -1983,7 +2645,6 @@ export async function searchKnowledgeBaseForActor(actor, {
         authorizedCandidates.sort((a, b) => b.score - a.score);
         const poolForRerank = authorizedCandidates.slice(0, 35);
 
-        // Stage 3: Precision Rerank on AUTHORIZED chunks ONLY (DashScope gte-rerank-v2 -> local fallback)
         if (poolForRerank.length > 0) {
           let reranked = null;
           try {
@@ -2010,6 +2671,7 @@ export async function searchKnowledgeBaseForActor(actor, {
                 documentId: picked.doc.id,
                 title: picked.doc.title,
                 fileName: picked.doc.fileName,
+                fileExt: picked.doc.fileExt,
                 versionNo: picked.doc.versionNo,
                 folderName: picked.doc.folderName,
                 scopeLabel: picked.doc.scopeLabel,
@@ -2017,6 +2679,9 @@ export async function searchKnowledgeBaseForActor(actor, {
                 ownerName: picked.doc.ownerName,
                 score: Number(item.score.toFixed(4)),
                 excerpt: picked.text.slice(0, 1200),
+                canPreview: picked.doc.canPreview,
+                previewKind: picked.doc.previewKind,
+                previewUrl: picked.doc.previewUrl,
                 downloadUrl: picked.doc.downloadUrl
               };
             });
@@ -2027,6 +2692,7 @@ export async function searchKnowledgeBaseForActor(actor, {
               documentId: picked.doc.id,
               title: picked.doc.title,
               fileName: picked.doc.fileName,
+              fileExt: picked.doc.fileExt,
               versionNo: picked.doc.versionNo,
               folderName: picked.doc.folderName,
               scopeLabel: picked.doc.scopeLabel,
@@ -2034,6 +2700,9 @@ export async function searchKnowledgeBaseForActor(actor, {
               ownerName: picked.doc.ownerName,
               score: Number(picked.score.toFixed(4)),
               excerpt: picked.text.slice(0, 1200),
+              canPreview: picked.doc.canPreview,
+              previewKind: picked.doc.previewKind,
+              previewUrl: picked.doc.previewUrl,
               downloadUrl: picked.doc.downloadUrl
             }));
           }
@@ -2045,6 +2714,10 @@ export async function searchKnowledgeBaseForActor(actor, {
       ragError = err?.message || "知识库智能检索暂时不可用";
       console.warn("[kb] retrieveFromBailianIndex error:", ragError);
     }
+  }
+
+  if (hits.length) {
+    recordKbAiHits(hits.map((h) => h.documentId));
   }
 
   return {

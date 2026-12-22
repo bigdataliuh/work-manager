@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { Readable } from "node:stream";
 import { describe, test } from "node:test";
 
 import {
@@ -17,6 +20,7 @@ import {
 } from "../server/ai-service.js";
 import {
   applyProposalOperationsToState,
+  buildAgentSystemPrompt,
   buildAgentToolDefinitions,
   createStreamRoundAccumulator
 } from "../server/ai-agent.js";
@@ -27,6 +31,14 @@ import {
   signAliyunRoaV3Request,
   validateBailianEndpoint
 } from "../server/bailian-kb-client.js";
+import { parseMultipartKbUpload } from "../server/kb-multipart.js";
+import {
+  getKbPreviewKind,
+  parseCsvBuffer,
+  parseDocxBuffer,
+  parsePptxBuffer,
+  parseXlsxBuffer
+} from "../server/kb-office-preview.js";
 import {
   buildKbVisibilitySql,
   buildMajorDepartmentList,
@@ -1120,9 +1132,13 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     const deptMember = { id: 11, username: "dev", role: "user", departmentId: 3, deptRole: "member" };
     const financeMember = { id: 20, username: "fin", role: "user", departmentId: 4, deptRole: "member" };
 
+    const financeMgr = { id: 21, username: "fin_mgr", role: "user", departmentId: 4, deptRole: "manager" };
+
     const companyDoc = { id: 101, scopeType: "company", majorDepartmentId: 4, ownerUserId: 20 };
     assert.equal(canActorViewKbDoc(deptMember, companyDoc, { actorMajorDeptId: 1 }), true);
     assert.equal(canActorManageKbDoc(deptMember, companyDoc, { actorMajorDeptId: 1 }), false);
+    assert.equal(canActorManageKbDoc(deptMgr, companyDoc, { actorMajorDeptId: 1 }), false); // manager of another dept cannot manage Finance's company doc
+    assert.equal(canActorManageKbDoc(financeMgr, companyDoc, { actorMajorDeptId: 4 }), true); // Finance manager CAN co-manage Finance's company doc!
     assert.equal(canActorManageKbDoc(superAdmin, companyDoc, { actorMajorDeptId: null }), true);
     assert.equal(canActorManageKbDoc(financeMember, companyDoc, { actorMajorDeptId: 4 }), true);
 
@@ -1217,6 +1233,201 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     ], 2);
     assert.equal(reranked.length, 2);
     assert.equal(reranked[0].docId, "f2");
+
+    // 7. Pinned single-document AI Q&A tool schema & system prompt wiring
+    const tools = buildAgentToolDefinitions({ canAccessTeam: false });
+    const kbTool = tools.find((t) => t.function?.name === "search_knowledge_base");
+    assert.ok(kbTool);
+    assert.equal(kbTool.function.parameters.properties.documentId?.type, "number");
+    const sysPrompt = buildAgentSystemPrompt({
+      actor: deptMember,
+      todayKey: "2026-12-22",
+      weekdayName: "二",
+      hhmm: "10:00",
+      weekStart: "2026-12-21",
+      weekEnd: "2026-12-27",
+      currentView: "kb",
+      pinnedKbDoc: { id: 88, title: "2026差旅报销制度", scopeLabel: "公司知识库 · 财务部" }
+    });
+    assert.match(sysPrompt, /documentId=88/);
+    assert.match(sysPrompt, /《2026差旅报销制度》/);
+  });
+
+  test("streaming multipart KB upload handles large UTF-8 meta, chunk-split boundaries, exact SHA-256, and cleans up on oversize abort", async () => {
+    const boundary = "----WorkManagerKbBoundary987654321";
+    const bigMeta = JSON.stringify({
+      fileName: "差旅制度修订版.docx",
+      title: "2026 差旅报销制度",
+      description: "中文说明".repeat(800), // ~9.6 KB UTF-8 (> Nginx 8KB header limit!)
+      sharedUserIds: Array.from({ length: 60 }, (_, i) => i + 10)
+    });
+    const fileBytes = Buffer.concat([
+      Buffer.from("PK\x03\x04fake-office-binary-content-", "utf8"),
+      crypto.randomBytes(12000)
+    ]);
+    const expectedSha = crypto.createHash("sha256").update(fileBytes).digest("hex");
+
+    const rawBody = Buffer.concat([
+      Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="meta"\r\n\r\n`, "utf8"),
+      Buffer.from(bigMeta, "utf8"),
+      Buffer.from(`\r\n--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="test.docx"\r\nContent-Type: application/octet-stream\r\n\r\n`, "utf8"),
+      fileBytes,
+      Buffer.from(`\r\n--${boundary}--\r\n`, "utf8")
+    ]);
+
+    // Slice into tiny odd-sized chunks (37 bytes) to stress boundary splits across chunk boundaries
+    const chunks = [];
+    for (let i = 0; i < rawBody.length; i += 37) {
+      chunks.push(rawBody.subarray(i, i + 37));
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wm-kb-mp-"));
+    try {
+      const parsed = await parseMultipartKbUpload(
+        Readable.from(chunks),
+        `multipart/form-data; boundary=${boundary}`,
+        { maxFileBytes: 1024 * 1024, tempDir: tmpDir }
+      );
+      assert.equal(parsed.fields.meta, bigMeta);
+      assert.equal(parsed.file.size, fileBytes.length);
+      assert.equal(parsed.file.sha256, expectedSha);
+      assert.deepEqual(fs.readFileSync(parsed.file.tempFilePath), fileBytes);
+      fs.unlinkSync(parsed.file.tempFilePath);
+
+      // Oversize file must reject with FILE_TOO_LARGE and leave zero temp files behind
+      await assert.rejects(
+        () => parseMultipartKbUpload(
+          Readable.from(chunks),
+          `multipart/form-data; boundary=${boundary}`,
+          { maxFileBytes: 4096, tempDir: tmpDir }
+        ),
+        (err) => err?.code === "FILE_TOO_LARGE"
+      );
+      assert.deepEqual(fs.readdirSync(tmpDir), []);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test("zero-dependency Office preview parses DOCX, XLSX, PPTX, CSV cleanly and rejects legacy binary formats safely", () => {
+    // Minimal stored-ZIP builder helper (matches OOXML Central Directory structure)
+    const buildZip = (fileMap) => {
+      const localParts = [];
+      const centralParts = [];
+      let offset = 0;
+      for (const [name, content] of Object.entries(fileMap)) {
+        const nameBuf = Buffer.from(name, "utf8");
+        const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+        const localHdr = Buffer.alloc(30);
+        localHdr.writeUInt32LE(0x04034b50, 0);
+        localHdr.writeUInt16LE(20, 4);
+        localHdr.writeUInt16LE(0, 8); // stored
+        localHdr.writeUInt32LE(dataBuf.length, 18);
+        localHdr.writeUInt32LE(dataBuf.length, 22);
+        localHdr.writeUInt16LE(nameBuf.length, 26);
+        localParts.push(localHdr, nameBuf, dataBuf);
+
+        const cdHdr = Buffer.alloc(46);
+        cdHdr.writeUInt32LE(0x02014b50, 0);
+        cdHdr.writeUInt16LE(20, 4);
+        cdHdr.writeUInt16LE(20, 6);
+        cdHdr.writeUInt16LE(0, 10);
+        cdHdr.writeUInt32LE(dataBuf.length, 20);
+        cdHdr.writeUInt32LE(dataBuf.length, 24);
+        cdHdr.writeUInt16LE(nameBuf.length, 28);
+        cdHdr.writeUInt32LE(offset, 42);
+        centralParts.push(cdHdr, nameBuf);
+        offset += 30 + nameBuf.length + dataBuf.length;
+      }
+      const cdBuf = Buffer.concat(centralParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(Object.keys(fileMap).length, 8);
+      eocd.writeUInt16LE(Object.keys(fileMap).length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...localParts, cdBuf, eocd]);
+    };
+
+    // 1. Preview kind classification
+    assert.equal(getKbPreviewKind("", ".docx"), "docx");
+    assert.equal(getKbPreviewKind("", ".xlsx"), "xlsx");
+    assert.equal(getKbPreviewKind("", ".pptx"), "pptx");
+    assert.equal(getKbPreviewKind("", ".csv"), "csv");
+    assert.equal(isPreviewableMime("application/vnd.openxmlformats-officedocument.wordprocessingml.document", ".docx"), true);
+    assert.equal(isPreviewableMime("application/msword", ".doc"), false);
+
+    // 2. DOCX (heading + styled run + table with gridSpan)
+    const docxZip = buildZip({
+      "word/styles.xml": `<w:styles><w:style w:styleId="2"><w:name w:val="heading 1"/></w:style></w:styles>`,
+      "word/document.xml": `
+        <w:document><w:body>
+          <w:p><w:pPr><w:pStyle w:val="2"/></w:pPr><w:r><w:t>差旅费报销制度</w:t></w:r></w:p>
+          <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>一线城市</w:t></w:r><w:r><w:t>：住宿上限 600 元/天</w:t></w:r></w:p>
+          <w:tbl>
+            <w:tr><w:tc><w:tcPr><w:gridSpan w:val="2"/></w:tcPr><w:p><w:r><w:t>报销标准表</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:p><w:r><w:t>城市等级</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>限额</w:t></w:r></w:p></w:tc></w:tr>
+          </w:tbl>
+        </w:body></w:document>
+      `
+    });
+    const docx = parseDocxBuffer(docxZip);
+    assert.equal(docx.kind, "docx");
+    assert.equal(docx.blocks[0].type, "heading");
+    assert.equal(docx.blocks[0].level, 1);
+    assert.equal(docx.blocks[0].runs[0].text, "差旅费报销制度");
+    assert.equal(docx.blocks[1].runs[0].bold, true);
+    assert.equal(docx.blocks[2].type, "table");
+    assert.equal(docx.blocks[2].rows[0][0].colspan, 2);
+
+    // 3. XLSX (shared strings + date serial + mergeCells)
+    const xlsxZip = buildZip({
+      "xl/workbook.xml": `<workbook><sheets><sheet name="预算明细" r:id="rId1"/></sheets></workbook>`,
+      "xl/_rels/workbook.xml.rels": `<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`,
+      "xl/sharedStrings.xml": `<sst><si><t>项目名称</t></si><si><t>大报恩寺</t></si></sst>`,
+      "xl/styles.xml": `<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>`,
+      "xl/worksheets/sheet1.xml": `
+        <worksheet><sheetData>
+          <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="inlineStr"><is><t>日期</t></is></c></row>
+          <row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" s="1"><v>46012</v></c></row>
+        </sheetData><mergeCells><mergeCell ref="A1:A1"/></mergeCells></worksheet>
+      `
+    });
+    const xlsx = parseXlsxBuffer(xlsxZip);
+    assert.equal(xlsx.kind, "xlsx");
+    assert.equal(xlsx.sheets.length, 1);
+    assert.equal(xlsx.sheets[0].name, "预算明细");
+    assert.equal(xlsx.sheets[0].rows[0][0], "项目名称");
+    assert.equal(xlsx.sheets[0].rows[1][0], "大报恩寺");
+    assert.match(xlsx.sheets[0].rows[1][1], /^2025-12-21$/);
+
+    // 4. PPTX (ordered slides + title + bullet + speaker notes)
+    const pptxZip = buildZip({
+      "ppt/presentation.xml": `<p:presentation><p:sldIdLst><p:sldId id="256" r:id="rId1"/></p:sldIdLst></p:presentation>`,
+      "ppt/_rels/presentation.xml.rels": `<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/></Relationships>`,
+      "ppt/slides/slide1.xml": `
+        <p:sld><p:cSld><p:spTree>
+          <p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>江苏文创汇报</a:t></a:r></a:p></p:txBody></p:sp>
+          <p:sp><p:txBody><a:p><a:pPr lvl="1"/><a:r><a:t>数智产品落地成果</a:t></a:r></a:p></p:txBody></p:sp>
+        </p:spTree></p:cSld></p:sld>
+      `,
+      "ppt/slides/_rels/slide1.xml.rels": `<Relationships><Relationship Id="rId9" Target="../notesSlides/notesSlide1.xml"/></Relationships>`,
+      "ppt/notesSlides/notesSlide1.xml": `<p:notes><p:txBody><a:p><a:r><a:t>强调核心 ROI 数据</a:t></a:r></a:p></p:txBody></p:notes>`
+    });
+    const pptx = parsePptxBuffer(pptxZip);
+    assert.equal(pptx.kind, "pptx");
+    assert.equal(pptx.slides.length, 1);
+    assert.equal(pptx.slides[0].title, "江苏文创汇报");
+    assert.equal(pptx.slides[0].items[0].text, "数智产品落地成果");
+    assert.equal(pptx.slides[0].notes, "强调核心 ROI 数据");
+
+    // 5. CSV & legacy OLE2 binary rejection
+    const csv = parseCsvBuffer(Buffer.from('部门,预算\n"数智,产品部",120万\n', "utf8"));
+    assert.equal(csv.sheets[0].rows[1][0], "数智,产品部");
+    assert.throws(
+      () => parseDocxBuffer(Buffer.from([0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1, ...new Array(30).fill(0)])),
+      (err) => err?.code === "LEGACY_OFFICE_FORMAT"
+    );
   });
 
   test("platform UI consistency guard: custom PlatformTooltip mounted, zero raw native checkboxes/selects/date inputs, and clean department copy", () => {
@@ -1257,6 +1468,16 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
       const code = fs.readFileSync(file, "utf8");
       const rel = path.relative(process.cwd(), file);
       assert.equal(code.includes("大部门"), false, `${rel} should not contain awkward 大部门 copy`);
+    }
+
+    // Outward-facing KB & AI UI must never expose underlying vendor names
+    for (const uiFile of [
+      "src/views/KnowledgeView.jsx",
+      "src/components/KbPreviewModal.jsx",
+      "src/components/AiAgentPanel.jsx"
+    ]) {
+      const uiSrc = fs.readFileSync(path.resolve(uiFile), "utf8");
+      assert.equal(/百炼|阿里云|DashScope|通义/.test(uiSrc), false, `${uiFile} should not expose vendor names`);
     }
   });
 });

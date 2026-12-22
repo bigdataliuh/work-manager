@@ -242,11 +242,34 @@ export async function deleteDepartment(departmentId) {
       { code: "INVALID_DEPARTMENT" }
     );
   }
+  const [kbDeptDocs] = await pool.query(
+    "SELECT id, title FROM kb_documents WHERE major_department_id = ? AND scope_type = 'department' LIMIT 3",
+    [id]
+  ).catch(() => [[]]);
+  if (kbDeptDocs.length) {
+    const names = kbDeptDocs.map((d) => `《${d.title}》`).join("、");
+    throw Object.assign(
+      new Error(`该部门知识库下仍有未清理文档（${names}等），为防止文档失联，请先调整归属或归档清理后再删除部门`),
+      { code: "INVALID_DEPARTMENT" }
+    );
+  }
+  const [kbFolders] = await pool.query(
+    "SELECT id, name FROM kb_folders WHERE major_department_id = ? LIMIT 3",
+    [id]
+  ).catch(() => [[]]);
+  if (kbFolders.length) {
+    const names = kbFolders.map((f) => `「${f.name}」`).join("、");
+    throw Object.assign(
+      new Error(`该部门在知识库中仍有专属目录（${names}等），请先删除或整理目录后再删除部门`),
+      { code: "INVALID_DEPARTMENT" }
+    );
+  }
   const [result] = await pool.query("DELETE FROM departments WHERE id = ?", [id]);
   if (!result.affectedRows) {
     throw Object.assign(new Error("部门不存在"), { code: "DEPARTMENT_NOT_FOUND" });
   }
   await pool.query("UPDATE dingtalk_webhooks SET is_enabled = 0 WHERE scope_type = 'department' AND scope_id = ?", [id]).catch(() => {});
+  await pool.query("DELETE FROM kb_doc_acl WHERE target_type = 'department' AND target_id = ?", [id]).catch(() => {});
   return { id };
 }
 

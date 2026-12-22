@@ -744,8 +744,47 @@ export async function deleteUser(userId) {
       { code: "USER_HAS_DEPENDENCIES" }
     );
   }
+  const [sharedKbDocs] = await pool.query(
+    "SELECT id, title FROM kb_documents WHERE owner_user_id = ? AND scope_type <> 'personal' LIMIT 3",
+    [userId]
+  ).catch(() => [[]]);
+  if (sharedKbDocs.length) {
+    const [[cntRow]] = await pool.query(
+      "SELECT COUNT(*) AS cnt FROM kb_documents WHERE owner_user_id = ? AND scope_type <> 'personal'",
+      [userId]
+    ).catch(() => [[{ cnt: sharedKbDocs.length }]]);
+    const names = sharedKbDocs.map((d) => `《${d.title}》`).join("、");
+    throw Object.assign(
+      new Error(`该账号名下仍有 ${Number(cntRow?.cnt || sharedKbDocs.length)} 份公司/部门/共享知识库文档（${names}等），为防止级联清空团队资产，请先停用账号或点击「转交知识库」移交后再删除`),
+      { code: "USER_HAS_DEPENDENCIES" }
+    );
+  }
+  const [sharedKbFolders] = await pool.query(
+    "SELECT id, name FROM kb_folders WHERE created_by = ? AND scope_type <> 'personal' LIMIT 3",
+    [userId]
+  ).catch(() => [[]]);
+  if (sharedKbFolders.length) {
+    const names = sharedKbFolders.map((f) => `「${f.name}」`).join("、");
+    throw Object.assign(
+      new Error(`该账号创建了公司/部门知识库目录（${names}等），请先停用账号或点击「转交知识库」移交后再删除`),
+      { code: "USER_HAS_DEPENDENCIES" }
+    );
+  }
 
+  // Collect personal KB files/vectors before CASCADE deletes rows so we leave zero disk/index orphans
+  const [personalKbRows] = await pool.query(
+    "SELECT storage_key, bailian_file_id FROM kb_documents WHERE owner_user_id = ? AND scope_type = 'personal'",
+    [userId]
+  ).catch(() => [[]]);
+
+  await pool.query("DELETE FROM kb_doc_acl WHERE target_type = 'user' AND target_id = ?", [userId]).catch(() => {});
   await pool.query("DELETE FROM users WHERE id = ?", [userId]);
+
+  if (personalKbRows.length) {
+    import("./kb-repository.js")
+      .then(({ cleanupPersonalKbFilesAndVectors }) => cleanupPersonalKbFilesAndVectors(personalKbRows))
+      .catch((err) => console.warn("[kb] personal cleanup after user delete failed:", err?.message || err));
+  }
   return target;
 }
 

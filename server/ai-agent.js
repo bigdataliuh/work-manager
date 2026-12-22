@@ -508,7 +508,8 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
         parameters: {
           type: "object",
           properties: {
-            query: { type: "string", description: "检索问题或关键词（例如：上海出差住宿报销标准、咪咕接口文档、朝天宫展陈方案）" },
+            query: { type: "string", description: "检索问题或关键词（例如：上海出差住宿报销标准、咪咕接口文档、总结核心要点）" },
+            documentId: { type: "number", description: "可选，精准锁定单篇知识库文档数字 ID（当上下文已锁定某篇文档或针对特定文档总结/提炼要点时必传）" },
             scope: {
               type: "string",
               enum: ["all", "company", "department", "personal", "shared"],
@@ -702,6 +703,7 @@ export function buildAgentSystemPrompt({
   selectedProjectName = "",
   activeTaskId = "",
   activeTaskName = "",
+  pinnedKbDoc = null,
   isImpersonating = false,
   workspaceUserName = "",
   categories = [],
@@ -743,6 +745,9 @@ export function buildAgentSystemPrompt({
   if (activeTaskId && activeTaskName) {
     screenHints.push(`当前打开的任务详情：「${activeTaskName}」(taskId=${activeTaskId})`);
   }
+  if (pinnedKbDoc?.id && pinnedKbDoc?.title) {
+    screenHints.push(`当前已锁定知识库文档：《${pinnedKbDoc.title}》(documentId=${pinnedKbDoc.id}${pinnedKbDoc.scopeLabel ? `，${pinnedKbDoc.scopeLabel}` : ""})——回答相关问题时必须优先调用 search_knowledge_base 并传入 documentId=${pinnedKbDoc.id} 精准读取该文档`);
+  }
 
   const orgContextLine = canAccessTeam
     ? `可查看部门列表：${JSON.stringify((visibleDepartments || []).slice(0, 30).map((d) => ({ id: d.id, name: d.name })))}。\n`
@@ -773,7 +778,7 @@ ${orgContextLine}${webhookLine}
    - 当用户说“这个项目 / 这个任务 / 她下周忙不忙”时，优先结合上方“当前界面”上下文直接定位，无需反问。
 3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的只读确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、勾选完成、改字段/清单、发评论 @同事、处理 @提醒、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
 4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，一次调 \`query_workspace({ startDay: "${todayKey}", endDay: "${todayKey}" })\` 拿到已有排期、全部活跃任务、逾期、阻塞和顺延项，挑出最值得聚焦的 3~5 件事，调用 \`propose_update_workspace\`（\`add_daily_plan\`）生成确认卡片。
-5. 排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现；提到用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。`;
+5. 排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现；提到用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；引用知识库文档时尽量用完整书名号《文档标题》括起来（前端会自动渲染为可点击预览/下载来源）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。`;
 }
 
 // ---- Pure State Mutation Engine for Confirmed Proposals (also unit-tested) ----
@@ -1547,10 +1552,17 @@ async function executeAgentTool(name, args, ctx) {
     };
   }
 
-  // 5b. Knowledge Base Semantic + Metadata Search (Strict ACL)
+  // 5b. Knowledge Base Semantic + Metadata Search (Strict ACL + Pinned Single-Doc Support)
   if (name === "search_knowledge_base") {
-    const query = String(safeArgs.query || "").trim();
-    if (!query) {
+    const explicitDocId = safeArgs.documentId ? Number(safeArgs.documentId) : null;
+    const pinnedDocId = !explicitDocId && !safeArgs.scope && !safeArgs.departmentId && ctx.pinnedKbDoc?.id
+      ? Number(ctx.pinnedKbDoc.id)
+      : null;
+    const effectiveDocId = Number.isInteger(explicitDocId) && explicitDocId > 0
+      ? explicitDocId
+      : (Number.isInteger(pinnedDocId) && pinnedDocId > 0 ? pinnedDocId : null);
+    const query = String(safeArgs.query || "").trim() || (effectiveDocId ? "总结核心要点" : "");
+    if (!query && !effectiveDocId) {
       return { summary: "缺少知识库检索词", data: { error: "请提供具体的查询关键词或问题" } };
     }
     const allowedScopes = new Set(["all", "company", "department", "personal", "shared"]);
@@ -1559,15 +1571,38 @@ async function executeAgentTool(name, args, ctx) {
       query,
       scope,
       departmentId: safeArgs.departmentId ? Number(safeArgs.departmentId) : null,
+      documentId: effectiveDocId,
       topK: safeArgs.topK ? Number(safeArgs.topK) : 6
     });
     const hitCount = (result.hits || []).length;
     const fileCount = (result.matchedFiles || []).length;
+    const sourceMap = new Map();
+    for (const item of [...(result.hits || []), ...(result.matchedFiles || [])]) {
+      const id = Number(item?.documentId || 0);
+      if (!id || sourceMap.has(id)) continue;
+      sourceMap.set(id, {
+        documentId: id,
+        title: item.title || "",
+        fileName: item.fileName || "",
+        fileExt: item.fileExt || "",
+        versionNo: Math.max(1, Number(item.versionNo || 1)),
+        scopeLabel: item.scopeLabel || "",
+        canPreview: Boolean(item.canPreview),
+        previewKind: item.previewKind || null,
+        previewUrl: item.previewUrl || null,
+        downloadUrl: item.downloadUrl || `/api/kb/documents/${id}/download`
+      });
+      if (sourceMap.size >= 8) break;
+    }
+    const kbSources = [...sourceMap.values()];
     return {
-      summary: hitCount > 0
-        ? `命中 ${hitCount} 条知识库原文片段`
-        : (fileCount > 0 ? `匹配到 ${fileCount} 份知识库文件` : `在 ${result.totalAccessibleDocs} 份可见文档中未命中相关内容`),
-      data: result
+      summary: effectiveDocId && result.pinnedDocument?.title
+        ? `已精准读取《${result.pinnedDocument.title}》${hitCount > 0 ? `（${hitCount} 段原文）` : ""}`
+        : hitCount > 0
+          ? `命中 ${hitCount} 条知识库原文片段`
+          : (fileCount > 0 ? `匹配到 ${fileCount} 份知识库文件` : `在 ${result.totalAccessibleDocs} 份可见文档中未命中相关内容`),
+      data: result,
+      kbSources
     };
   }
 
@@ -2337,6 +2372,15 @@ export async function runAgentChatStream({
       }
     }
 
+    const rawPinnedDoc = context?.pinnedKbDoc && Number(context.pinnedKbDoc.id) > 0
+      ? {
+          id: Number(context.pinnedKbDoc.id),
+          title: String(context.pinnedKbDoc.title || "").trim().slice(0, 200),
+          fileName: String(context.pinnedKbDoc.fileName || "").trim().slice(0, 200),
+          scopeLabel: String(context.pinnedKbDoc.scopeLabel || "").trim().slice(0, 80)
+        }
+      : null;
+
     const systemPrompt = buildAgentSystemPrompt({
       actor,
       todayKey,
@@ -2349,6 +2393,7 @@ export async function runAgentChatStream({
       selectedProjectName: String(context?.selectedProjectName || "").slice(0, 80),
       activeTaskId: String(context?.activeTaskId || "").slice(0, 64),
       activeTaskName: String(context?.activeTaskName || "").slice(0, 100),
+      pinnedKbDoc: rawPinnedDoc,
       isImpersonating: Boolean(context?.isImpersonating),
       workspaceUserName: String(context?.workspaceUserName || "").slice(0, 40),
       categories: stateRec.state?.categories || [],
@@ -2436,6 +2481,7 @@ export async function runAgentChatStream({
               weekStart,
               weekEnd,
               canAccessTeam,
+              pinnedKbDoc: rawPinnedDoc,
               proposals,
               mentionUsers,
               visibleProjects,
@@ -2453,7 +2499,8 @@ export async function runAgentChatStream({
             label,
             summary: toolOut?.summary || (ok ? "完成" : "失败"),
             ok,
-            durationMs: Date.now() - stepStarted
+            durationMs: Date.now() - stepStarted,
+            ...(Array.isArray(toolOut?.kbSources) && toolOut.kbSources.length ? { kbSources: toolOut.kbSources } : {})
           };
           toolSteps.push(stepRecord);
           emit("tool_end", stepRecord);

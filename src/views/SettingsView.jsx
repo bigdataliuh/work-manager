@@ -7,6 +7,7 @@ import { SettingsDingTalkPanel } from "../components/SettingsDingTalkPanel.jsx";
 import { SettingsHistoryPanel } from "../components/SettingsHistoryPanel.jsx";
 import { SettingsOrgPanel } from "../components/SettingsOrgPanel.jsx";
 import { Avatar, Modal } from "../components/UI.jsx";
+import { transferUserKbAssets } from "../sync.js";
 import { PasswordStrengthChecklist, checkStrongPassword } from "./LoginView.jsx";
 
 const SHORTCUTS = [
@@ -113,6 +114,9 @@ export function SettingsView({
   const [resetPasswordVal, setResetPasswordVal] = useState("");
   const [showResetPw, setShowResetPw] = useState(false);
   const [resetBusy, setResetBusy] = useState(false);
+  const [transferKbTarget, setTransferKbTarget] = useState(null);
+  const [transferToUserId, setTransferToUserId] = useState("");
+  const [transferBusy, setTransferBusy] = useState(false);
 
   const tabs = useMemo(() => [
     { key: "account", label: "账号与安全", icon: <Icon.Shield size={15} /> },
@@ -692,21 +696,35 @@ export function SettingsView({
                           <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                             <button type="button" className="btn btn-secondary btn-sm" onClick={() => onSwitchWorkspace(user)}>工作台</button>
                             {isSuperAdmin && manageable ? (
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
-                                onClick={() => {
-                                  setEditingUserOrg(user);
-                                  setEditOrgForm({
-                                    displayName: user.displayName || "",
-                                    jobTitle: user.jobTitle || "",
-                                    departmentId: user.departmentId ? String(user.departmentId) : "",
-                                    deptRole: user.deptRole === "manager" ? "manager" : "member"
-                                  });
-                                }}
-                              >
-                                部门/职位
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => {
+                                    setEditingUserOrg(user);
+                                    setEditOrgForm({
+                                      displayName: user.displayName || "",
+                                      jobTitle: user.jobTitle || "",
+                                      departmentId: user.departmentId ? String(user.departmentId) : "",
+                                      deptRole: user.deptRole === "manager" ? "manager" : "member"
+                                    });
+                                  }}
+                                >
+                                  部门/职位
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  data-tooltip="将该成员名下的公司/部门/共享知识库文档与目录一键转交给指定同事（离职交接）"
+                                  onClick={() => {
+                                    setTransferKbTarget(user);
+                                    const firstActive = adminUsers.find((u) => u.isActive && Number(u.id) !== Number(user.id));
+                                    setTransferToUserId(firstActive ? String(firstActive.id) : "");
+                                  }}
+                                >
+                                  转交知识库
+                                </button>
+                              </>
                             ) : null}
                             {manageable ? (
                               <>
@@ -800,6 +818,67 @@ export function SettingsView({
             options={categories.filter((c) => c !== deletingCat).map((c) => ({ value: c, label: c, color: catColor(c, categoryColors) }))}
             ariaLabel="迁移目标分类"
           />
+        </div>
+      </Modal>
+
+      {/* Transfer KB Assets Modal (Offboarding Safety) */}
+      <Modal
+        open={Boolean(transferKbTarget)}
+        onClose={() => { if (!transferBusy) setTransferKbTarget(null); }}
+        title={`转交知识库资产：${transferKbTarget?.displayName || transferKbTarget?.username || ""}`}
+        subtitle="将该成员上传的公司公开、部门及定向共享知识库文档与自建目录安全移交给接任同事，避免账号清理导致资产流失"
+        width={450}
+        footer={(
+          <>
+            <span />
+            <div style={{ display: "flex", gap: 8 }}>
+              <button type="button" className="btn btn-secondary" disabled={transferBusy} onClick={() => setTransferKbTarget(null)}>取消</button>
+              <button
+                type="button"
+                className="btn btn-primary"
+                disabled={transferBusy || !transferToUserId}
+                onClick={async () => {
+                  if (!transferKbTarget || !transferToUserId) return;
+                  setTransferBusy(true);
+                  try {
+                    const res = await transferUserKbAssets(transferKbTarget.id, { toUserId: Number(transferToUserId) });
+                    onToast?.(
+                      `已转交 ${res.transferredDocs || 0} 份文档、${res.transferredFolders || 0} 个目录给「${res.toUserName}」`,
+                      "success"
+                    );
+                    setTransferKbTarget(null);
+                  } catch (err) {
+                    onToast?.(err?.message || "知识库资产转交失败", "error");
+                  } finally {
+                    setTransferBusy(false);
+                  }
+                }}
+              >
+                {transferBusy ? "转交中…" : "确认转交"}
+              </button>
+            </div>
+          </>
+        )}
+      >
+        <div className="field">
+          <label className="field-label" htmlFor="kb-transfer-target">选择接收同事（在职账号）</label>
+          <CustomSelect
+            id="kb-transfer-target"
+            value={transferToUserId}
+            onChange={setTransferToUserId}
+            options={adminUsers
+              .filter((u) => u.isActive && Number(u.id) !== Number(transferKbTarget?.id))
+              .map((u) => ({
+                value: String(u.id),
+                label: u.displayName || u.username,
+                sub: u.departmentName || u.jobTitle || undefined
+              }))}
+            placeholder="请选择接收人"
+            ariaLabel="知识库资产接收人"
+          />
+          <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 6 }}>
+            注：仅移交公司/部门/定向共享文档及公共目录，不影响原文档权限范围与 AI 检索状态；个人私密文档保持私密。
+          </div>
         </div>
       </Modal>
 

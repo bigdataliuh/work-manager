@@ -2,28 +2,35 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from "react"
 import { groupUsersByDepartment, rankMentionCandidates } from "../mentions.js";
 import {
   archiveKbDocument,
+  checkDuplicateKbDocument,
+  computeFileSha256,
   createKbFolder,
   deleteKbDocument,
   deleteKbFolder,
+  getKbAnalytics,
   getKbDocumentUrl,
   listKbDocuments,
   listKbFolders,
+  markKbDocumentReviewed,
   renameKbFolder,
   replaceKbDocumentVersion,
   restoreKbDocument,
   retryKbDocumentIndex,
+  searchKbDocuments,
   updateKbDocument,
   uploadKbDocument
 } from "../sync.js";
 import { Checkbox, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
+import { KbPreviewModal } from "../components/KbPreviewModal.jsx";
 import { EmptyState, Modal } from "../components/UI.jsx";
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
+const MAX_BATCH_FILES = 20;
 const VIEW_MODE_KEY = "wm_kb_view_mode_v1";
 const PAGE_SIZE_KEY = "wm_kb_page_size_v1";
 
-const BAILIAN_NATIVE_EXTS = new Set([
+const AI_NATIVE_PARSE_EXTS = new Set([
   ".pdf", ".doc", ".docx", ".wps", ".ppt", ".pptx",
   ".txt", ".md", ".markdown", ".html", ".htm", ".xls", ".xlsx",
   ".png", ".jpg", ".jpeg", ".bmp", ".gif"
@@ -41,6 +48,7 @@ const FILE_GROUP_OPTIONS = [
 const SORT_OPTIONS = [
   { value: "updated_desc", label: "按最近更新" },
   { value: "created_desc", label: "按最新上传" },
+  { value: "popular_desc", label: "按热度排序" },
   { value: "size_desc", label: "按文件大小" },
   { value: "title_asc", label: "按标题排序" }
 ];
@@ -102,10 +110,27 @@ function getExtInfo(fileExt = "", fileName = "") {
   return { label, tone: "other" };
 }
 
-function isImageDoc(doc) {
-  const mime = String(doc?.mimeType || "").toLowerCase();
-  const ext = String(doc?.fileExt || "").toLowerCase();
-  return mime.startsWith("image/") || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].includes(ext);
+function defaultTitleFromFileName(name = "") {
+  const clean = String(name || "").trim();
+  const dot = clean.lastIndexOf(".");
+  return dot > 0 ? clean.slice(0, dot) : clean;
+}
+
+function highlightKeywords(text = "", query = "") {
+  const raw = String(text || "");
+  const terms = String(query || "")
+    .trim()
+    .split(/[\s,，。；;、/|?？!！()（）《》「」]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2)
+    .slice(0, 6);
+  if (!raw || !terms.length) return raw;
+  const escaped = terms.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+  const re = new RegExp(`(${escaped.join("|")})`, "gi");
+  const parts = raw.split(re);
+  return parts.map((part, idx) => (
+    idx % 2 === 1 ? <mark key={idx} className="kb-search-mark">{part}</mark> : <React.Fragment key={idx}>{part}</React.Fragment>
+  ));
 }
 
 function splitTags(tagsStr) {
@@ -121,7 +146,7 @@ function getFileIndexHint(file) {
   const name = String(file.name || "");
   const dot = name.lastIndexOf(".");
   const ext = dot >= 0 ? name.slice(dot).toLowerCase() : "";
-  if (BAILIAN_NATIVE_EXTS.has(ext)) {
+  if (AI_NATIVE_PARSE_EXTS.has(ext)) {
     return {
       native: true,
       text: "支持 AI 全文解析：上传后 AI 助手可直接阅读文档全文并引用出处回答"
@@ -269,7 +294,7 @@ function KbDocModal({
   onSaved,
   onToast
 }) {
-  const [file, setFile] = useState(null);
+  const [fileItems, setFileItems] = useState([]);
   const [dragActive, setDragActive] = useState(false);
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
@@ -282,15 +307,19 @@ function KbDocModal({
   const [selectedUserIds, setSelectedUserIds] = useState([]);
   const [userFilter, setUserFilter] = useState("");
   const [busy, setBusy] = useState(false);
+  const [overwriteProgress, setOverwriteProgress] = useState(null);
   const fileInputRef = useRef(null);
+  const dupCheckSeqRef = useRef(0);
 
   useEffect(() => {
     if (!open) return;
     setDragActive(false);
     setUserFilter("");
     setBusy(false);
+    setOverwriteProgress(null);
+    dupCheckSeqRef.current += 1;
     if (mode === "edit" && initialDoc) {
-      setFile(null);
+      setFileItems([]);
       setTitle(initialDoc.title || "");
       setDescription(initialDoc.description || "");
       setTags(initialDoc.tags || "");
@@ -308,7 +337,7 @@ function KbDocModal({
         || actorMajorDeptId
         || (initialScope === "department" && isSuperAdmin && majorDepartments[0] ? majorDepartments[0].id : null);
       const numericDefaultFolder = defaultFolderId && defaultFolderId !== "unfiled" ? Number(defaultFolderId) : null;
-      setFile(null);
+      setFileItems([]);
       setTitle("");
       setDescription("");
       setTags("");
@@ -380,23 +409,119 @@ function KbDocModal({
     [selectableUsers]
   );
 
-  function handlePickFile(picked) {
-    if (!picked) return;
-    if (picked.size <= 0) {
-      onToast?.("所选文件为空，请重新选择", "warning");
+  function runDuplicateCheckForItems(newItems) {
+    const seq = ++dupCheckSeqRef.current;
+    for (const item of newItems) {
+      computeFileSha256(item.file)
+        .then((sha256) => {
+          if (!sha256 || dupCheckSeqRef.current !== seq) return null;
+          return checkDuplicateKbDocument({ sha256, fileName: item.file.name });
+        })
+        .then((res) => {
+          if (!res || dupCheckSeqRef.current !== seq) return;
+          const dups = Array.isArray(res.duplicates) ? res.duplicates : [];
+          if (!dups.length) return;
+          setFileItems((prev) => prev.map((entry) => (
+            entry.uid === item.uid ? { ...entry, duplicates: dups } : entry
+          )));
+        })
+        .catch(() => {});
+    }
+  }
+
+  function handlePickFiles(rawFileList, { append = false } = {}) {
+    const picked = Array.from(rawFileList || []).filter(Boolean);
+    if (!picked.length) return;
+    const valid = [];
+    let skippedEmpty = 0;
+    let skippedLarge = 0;
+    for (const f of picked) {
+      if (f.size <= 0) {
+        skippedEmpty += 1;
+        continue;
+      }
+      if (f.size > MAX_UPLOAD_BYTES) {
+        skippedLarge += 1;
+        continue;
+      }
+      valid.push(f);
+    }
+    if (skippedEmpty) onToast?.(`已忽略 ${skippedEmpty} 个空文件`, "warning");
+    if (skippedLarge) onToast?.(`已忽略 ${skippedLarge} 个超过 50 MB 的文件`, "warning");
+    if (!valid.length) return;
+
+    const existingCount = append ? fileItems.length : 0;
+    const remaining = Math.max(0, MAX_BATCH_FILES - existingCount);
+    if (remaining <= 0) {
+      onToast?.(`单次批量上传最多支持 ${MAX_BATCH_FILES} 份文件`, "warning");
       return;
     }
-    if (picked.size > MAX_UPLOAD_BYTES) {
-      onToast?.("单个文件不能超过 50 MB", "warning");
-      return;
+    if (valid.length > remaining) {
+      onToast?.(`单次最多上传 ${MAX_BATCH_FILES} 份文件，已截取前 ${remaining} 份`, "warning");
     }
-    setFile(picked);
-    setTitle((prev) => {
-      if (prev.trim()) return prev;
-      const name = String(picked.name || "");
-      const dot = name.lastIndexOf(".");
-      return dot > 0 ? name.slice(0, dot) : name;
+
+    const created = valid.slice(0, remaining).map((f) => ({
+      uid: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      file: f,
+      title: defaultTitleFromFileName(f.name),
+      status: "ready",
+      progress: 0,
+      loaded: 0,
+      total: f.size,
+      error: "",
+      duplicates: []
+    }));
+
+    const nextList = append ? [...fileItems, ...created] : created;
+    setFileItems(nextList);
+    if (nextList.length === 1) {
+      setTitle((prev) => (append && prev.trim() ? prev : nextList[0].title));
+    }
+    runDuplicateCheckForItems(created);
+  }
+
+  function removeFileItem(uid) {
+    setFileItems((prev) => {
+      const next = prev.filter((it) => it.uid !== uid);
+      if (next.length === 1) {
+        setTitle(next[0].title);
+      }
+      return next;
     });
+  }
+
+  function updateFileItemTitle(uid, nextTitle) {
+    setFileItems((prev) => prev.map((it) => (it.uid === uid ? { ...it, title: nextTitle } : it)));
+  }
+
+  async function handleOverwriteDuplicate(targetDoc, fileObj) {
+    if (busy || !targetDoc || !fileObj) return;
+    setBusy(true);
+    setOverwriteProgress({ percent: 0, loaded: 0, total: fileObj.size });
+    try {
+      const updated = await replaceKbDocumentVersion(
+        targetDoc.id,
+        fileObj,
+        {
+          fileName: fileObj.name,
+          mimeType: fileObj.type || "application/octet-stream",
+          title: title.trim() || targetDoc.title,
+          description: description.trim() || targetDoc.description,
+          tags: tags.trim() || targetDoc.tags
+        },
+        {
+          onProgress: (p) => setOverwriteProgress(p)
+        }
+      );
+      onToast?.(`已直接覆盖《${targetDoc.title}》至 v${updated.versionNo}，AI 索引同步更新中`);
+      onSaved?.();
+      onClose?.();
+    } catch (err) {
+      onToast?.(err?.message || "覆盖更新失败", "error");
+    } finally {
+      setBusy(false);
+      setOverwriteProgress(null);
+    }
   }
 
   function handleScopeSwitch(nextScope) {
@@ -423,12 +548,13 @@ function KbDocModal({
   async function handleSubmit(event) {
     event?.preventDefault();
     if (busy) return;
-    if (mode === "upload" && !file) {
+    const isBatch = mode === "upload" && fileItems.length > 1;
+    if (mode === "upload" && fileItems.length === 0) {
       onToast?.("请先选择要上传的文件", "warning");
       return;
     }
     const cleanTitle = title.trim();
-    if (!cleanTitle) {
+    if (!isBatch && !cleanTitle) {
       onToast?.("请填写文档标题", "warning");
       return;
     }
@@ -452,8 +578,7 @@ function KbDocModal({
         ? Number(folderId)
         : null;
 
-      const payload = {
-        title: cleanTitle,
+      const basePayload = {
         description: description.trim(),
         tags: tags.trim(),
         scopeType,
@@ -463,27 +588,116 @@ function KbDocModal({
         sharedUserIds: scopeType === "custom" ? selectedUserIds : []
       };
 
-      if (mode === "upload") {
-        await uploadKbDocument(file, {
-          ...payload,
-          fileName: file.name,
-          mimeType: file.type || "application/octet-stream"
-        });
-        onToast?.("文件已上传至知识库，正在后台同步 AI 解析");
-      } else {
-        await updateKbDocument(initialDoc.id, payload);
-        onToast?.("知识库文档信息、目录与权限已更新（即时生效）");
+      if (mode === "edit") {
+        const updated = await updateKbDocument(initialDoc.id, { ...basePayload, title: cleanTitle });
+        onToast?.(
+          updated?.visibilityRevokedForActor
+            ? "权限已更新（当前文档对你本人不再可见，已从列表移出）"
+            : "知识库文档信息、目录与权限已更新（即时生效）"
+        );
+        onSaved?.();
+        onClose?.();
+        return;
       }
+
+      if (!isBatch) {
+        const item = fileItems[0];
+        setFileItems((prev) => prev.map((it) => (it.uid === item.uid ? { ...it, status: "uploading", progress: 0, error: "" } : it)));
+        await uploadKbDocument(
+          item.file,
+          {
+            ...basePayload,
+            title: cleanTitle,
+            fileName: item.file.name,
+            mimeType: item.file.type || "application/octet-stream"
+          },
+          {
+            onProgress: (p) => {
+              setFileItems((prev) => prev.map((it) => (
+                it.uid === item.uid ? { ...it, progress: p.percent, loaded: p.loaded, total: p.total } : it
+              )));
+            }
+          }
+        );
+        onToast?.("文件已上传至知识库，正在后台同步 AI 解析");
+        onSaved?.();
+        onClose?.();
+        return;
+      }
+
+      // Batch upload mode: concurrency = 2 to stay gentle on bandwidth & server memory
+      const pendingItems = fileItems.filter((it) => it.status !== "done");
+      if (!pendingItems.length) {
+        onSaved?.();
+        onClose?.();
+        return;
+      }
+      let okCount = 0;
+      let failCount = 0;
+      let cursor = 0;
+
+      const worker = async () => {
+        while (cursor < pendingItems.length) {
+          const idx = cursor;
+          cursor += 1;
+          const item = pendingItems[idx];
+          setFileItems((prev) => prev.map((it) => (
+            it.uid === item.uid ? { ...it, status: "uploading", progress: 0, error: "" } : it
+          )));
+          try {
+            await uploadKbDocument(
+              item.file,
+              {
+                ...basePayload,
+                title: (item.title || defaultTitleFromFileName(item.file.name)).trim().slice(0, 200),
+                fileName: item.file.name,
+                mimeType: item.file.type || "application/octet-stream"
+              },
+              {
+                onProgress: (p) => {
+                  setFileItems((prev) => prev.map((it) => (
+                    it.uid === item.uid ? { ...it, progress: p.percent, loaded: p.loaded, total: p.total } : it
+                  )));
+                }
+              }
+            );
+            okCount += 1;
+            setFileItems((prev) => prev.map((it) => (
+              it.uid === item.uid ? { ...it, status: "done", progress: 100, error: "" } : it
+            )));
+          } catch (err) {
+            failCount += 1;
+            setFileItems((prev) => prev.map((it) => (
+              it.uid === item.uid ? { ...it, status: "error", error: err?.message || "上传失败" } : it
+            )));
+          }
+        }
+      };
+
+      await Promise.all([worker(), worker()]);
       onSaved?.();
-      onClose?.();
+      if (failCount === 0) {
+        onToast?.(`已批量上传 ${okCount} 份知识文档，正在后台同步 AI 解析`);
+        onClose?.();
+      } else {
+        onToast?.(`批量上传完成：成功 ${okCount} 份，失败 ${failCount} 份（可直接点「重试失败项」）`, "warning");
+      }
     } catch (err) {
+      if (mode === "upload" && fileItems.length === 1) {
+        setFileItems((prev) => prev.map((it, i) => (i === 0 ? { ...it, status: "error", error: err?.message || "上传失败" } : it)));
+      }
       onToast?.(err?.message || (mode === "upload" ? "上传失败" : "更新失败"), "error");
     } finally {
       setBusy(false);
     }
   }
 
-  const fileHint = getFileIndexHint(file);
+  const isBatchMode = mode === "upload" && fileItems.length > 1;
+  const singleItem = fileItems.length === 1 ? fileItems[0] : null;
+  const singleFile = singleItem?.file || null;
+  const fileHint = getFileIndexHint(singleFile);
+  const failedBatchCount = fileItems.filter((it) => it.status === "error").length;
+  const pendingBatchCount = fileItems.filter((it) => it.status !== "done").length;
   const folderOptions = useMemo(() => buildFolderSelectOptions(availableFolders), [availableFolders]);
 
   const scopeOptions = [
@@ -520,11 +734,11 @@ function KbDocModal({
     <Modal
       open={open}
       onClose={busy ? undefined : onClose}
-      title={mode === "upload" ? "上传知识到知识库" : "编辑文档、目录与权限"}
+      title={mode === "upload" ? (isBatchMode ? `批量上传知识（${fileItems.length} 份）` : "上传知识到知识库") : "编辑文档、目录与权限"}
       subtitle={mode === "upload"
-        ? "支持任意格式文件（单个最大 50 MB），上传后可随时调整目录或公开范围"
+        ? `支持单份或一次拖入最多 ${MAX_BATCH_FILES} 份文件（单个最大 50 MB），上传后可随时调整目录或权限`
         : `原文件：${initialDoc?.fileName || ""}（v${initialDoc?.versionNo || 1} · ${formatFileSize(initialDoc?.fileSize)}）`}
-      width={630}
+      width={650}
       footer={(
         <>
           <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
@@ -535,10 +749,16 @@ function KbDocModal({
             <button
               type="button"
               className="btn btn-primary"
-              disabled={busy || (mode === "upload" && !file) || !title.trim()}
+              disabled={busy || (mode === "upload" && pendingBatchCount === 0) || (!isBatchMode && !title.trim())}
               onClick={handleSubmit}
             >
-              {busy ? (mode === "upload" ? "上传中…" : "保存中…") : (mode === "upload" ? "确认上传" : "保存更改")}
+              {busy
+                ? (mode === "upload" ? "上传中…" : "保存中…")
+                : mode === "edit"
+                  ? "保存更改"
+                  : isBatchMode
+                    ? (failedBatchCount > 0 ? `重试失败项 (${failedBatchCount})` : `开始批量上传 (${pendingBatchCount} 份)`)
+                    : "确认上传"}
             </button>
           </div>
         </>
@@ -550,71 +770,193 @@ function KbDocModal({
             <input
               ref={fileInputRef}
               type="file"
+              multiple
               style={{ display: "none" }}
               onChange={(e) => {
-                const picked = e.target.files?.[0];
-                if (picked) handlePickFile(picked);
+                const picked = e.target.files;
+                if (picked?.length) handlePickFiles(picked, { append: fileItems.length > 0 });
                 e.target.value = "";
               }}
             />
             <div
-              className={`kb-dropzone ${dragActive ? "active" : ""} ${file ? "has-file" : ""}`}
+              className={`kb-dropzone ${dragActive ? "active" : ""} ${fileItems.length ? "has-file" : ""}`}
               role="button"
               tabIndex={0}
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => { if (!busy) fileInputRef.current?.click(); }}
               onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
+                if (!busy && (e.key === "Enter" || e.key === " ")) {
                   e.preventDefault();
                   fileInputRef.current?.click();
                 }
               }}
               onDragOver={(e) => {
                 e.preventDefault();
-                setDragActive(true);
+                if (!busy) setDragActive(true);
               }}
               onDragLeave={() => setDragActive(false)}
               onDrop={(e) => {
                 e.preventDefault();
                 setDragActive(false);
-                const dropped = e.dataTransfer?.files?.[0];
-                if (dropped) handlePickFile(dropped);
+                if (busy) return;
+                const dropped = e.dataTransfer?.files;
+                if (dropped?.length) handlePickFiles(dropped, { append: fileItems.length > 0 });
               }}
             >
-              {file ? (
+              {singleItem ? (
                 <div className="kb-dropzone-file">
-                  <div className={`kb-ext-badge ${getExtInfo("", file.name).tone}`}>
-                    {getExtInfo("", file.name).label}
+                  <div className={`kb-ext-badge ${getExtInfo("", singleFile.name).tone}`}>
+                    {getExtInfo("", singleFile.name).label}
                   </div>
                   <div style={{ flex: 1, minWidth: 0, textAlign: "left" }}>
                     <div style={{ fontWeight: 600, fontSize: 13.5, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {file.name}
+                      {singleFile.name}
                     </div>
                     <div style={{ fontSize: 12, color: "var(--ink-muted)", marginTop: 2 }}>
-                      {formatFileSize(file.size)} · 点击或拖拽可更换文件
+                      {formatFileSize(singleFile.size)} · 点击或继续拖入更多文件可自动切换批量上传
                     </div>
                   </div>
                   <button
                     type="button"
                     className="btn btn-ghost btn-sm"
+                    disabled={busy}
                     onClick={(e) => {
                       e.stopPropagation();
-                      setFile(null);
+                      setFileItems([]);
                     }}
                   >
                     重选
                   </button>
                 </div>
+              ) : isBatchMode ? (
+                <div className="kb-dropzone-batch-bar">
+                  <Icon.Upload size={15} style={{ color: "var(--accent)" }} />
+                  <span>已选择 <strong>{fileItems.length}</strong> 份文件 · 点击或拖入继续添加（上限 {MAX_BATCH_FILES} 份）</span>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    disabled={busy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setFileItems([]);
+                    }}
+                  >
+                    清空
+                  </button>
+                </div>
               ) : (
                 <div className="kb-dropzone-empty">
                   <Icon.Upload size={22} style={{ color: "var(--accent)" }} />
-                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>点击选择文件，或将任意文件拖放到此处</div>
+                  <div style={{ fontWeight: 600, fontSize: 13.5 }}>点击选择文件，或将单份 / 多份文件拖放到此处</div>
                   <div style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-                    不限格式（PDF / Word / Excel / PPT / 图片 / 压缩包 / 设计稿 / 音视频均可，上限 50 MB）
+                    不限格式（PDF / Word / Excel / PPT / 图片 / 压缩包 / 设计稿等，支持批量上传，单文件上限 50 MB）
                   </div>
                 </div>
               )}
             </div>
-            {fileHint ? (
+
+            {/* Single-file upload real-time progress bar */}
+            {singleItem && (singleItem.status === "uploading" || overwriteProgress) ? (
+              <div className="kb-upload-progress">
+                <div className="kb-upload-progress-bar">
+                  <div
+                    className="kb-upload-progress-fill"
+                    style={{ width: `${(overwriteProgress || singleItem).progress ?? (overwriteProgress?.percent || 0)}%` }}
+                  />
+                </div>
+                <div className="kb-upload-progress-meta tabular">
+                  <span>{overwriteProgress ? "正在覆盖更新版本…" : "正在上传原件…"}</span>
+                  <span>
+                    {overwriteProgress
+                      ? `${overwriteProgress.percent}% (${formatFileSize(overwriteProgress.loaded)} / ${formatFileSize(overwriteProgress.total)})`
+                      : `${singleItem.progress}% (${formatFileSize(singleItem.loaded)} / ${formatFileSize(singleItem.total)})`}
+                  </span>
+                </div>
+              </div>
+            ) : null}
+
+            {/* Single-file SHA-256 duplicate warning with 1-click version overwrite */}
+            {singleItem && singleItem.duplicates?.length > 0 ? (
+              <div className="kb-dup-banner">
+                <Icon.Alert size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontWeight: 600 }}>
+                    检测到库内已有完全相同的原件：《{singleItem.duplicates[0].title}》
+                  </div>
+                  <div style={{ fontSize: 11.5, marginTop: 2, opacity: 0.9 }}>
+                    归属：{singleItem.duplicates[0].scopeLabel} · 当前 v{singleItem.duplicates[0].versionNo} · 上传人：{singleItem.duplicates[0].ownerName}
+                  </div>
+                </div>
+                {singleItem.duplicates[0].canManage ? (
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-xs"
+                    disabled={busy}
+                    onClick={() => handleOverwriteDuplicate(singleItem.duplicates[0], singleFile)}
+                  >
+                    直接覆盖为新版
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Batch queue list */}
+            {isBatchMode ? (
+              <div className="kb-batch-list">
+                {fileItems.map((item) => {
+                  const ext = getExtInfo("", item.file.name);
+                  return (
+                    <div key={item.uid} className={`kb-batch-item is-${item.status}`}>
+                      <div className={`kb-ext-badge sm ${ext.tone}`}>{ext.label}</div>
+                      <div className="kb-batch-item-main">
+                        <div className="kb-batch-item-top">
+                          <input
+                            className="kb-batch-title-input"
+                            value={item.title}
+                            maxLength={200}
+                            disabled={busy || item.status === "done"}
+                            onChange={(e) => updateFileItemTitle(item.uid, e.target.value)}
+                            aria-label={`文档标题 ${item.file.name}`}
+                          />
+                          <span className="kb-batch-size tabular">{formatFileSize(item.file.size)}</span>
+                          <span className={`kb-batch-state is-${item.status} tabular`}>
+                            {item.status === "done"
+                              ? "已入库"
+                              : item.status === "uploading"
+                                ? `${item.progress}%`
+                                : item.status === "error"
+                                  ? "失败"
+                                  : "待上传"}
+                          </span>
+                          {!busy && item.status !== "done" ? (
+                            <button
+                              type="button"
+                              className="kb-batch-remove"
+                              aria-label={`移除 ${item.file.name}`}
+                              onClick={() => removeFileItem(item.uid)}
+                            >
+                              <Icon.X size={12} />
+                            </button>
+                          ) : null}
+                        </div>
+                        {item.status === "uploading" ? (
+                          <div className="kb-upload-progress-bar compact">
+                            <div className="kb-upload-progress-fill" style={{ width: `${item.progress}%` }} />
+                          </div>
+                        ) : null}
+                        {item.duplicates?.length > 0 && item.status !== "done" ? (
+                          <div className="kb-batch-dup-tip">
+                            提示：与库内《{item.duplicates[0].title}》原件内容相同
+                          </div>
+                        ) : null}
+                        {item.error ? <div className="kb-batch-err-tip">{item.error}</div> : null}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
+            {!isBatchMode && fileHint ? (
               <div className={`kb-file-hint ${fileHint.native ? "native" : "meta"}`}>
                 <Icon.Sparkles size={13} style={{ flexShrink: 0, marginTop: 2 }} />
                 <span>{fileHint.text}</span>
@@ -623,20 +965,24 @@ function KbDocModal({
           </div>
         ) : null}
 
-        <div className="field" style={{ marginBottom: 0 }}>
-          <label className="field-label" htmlFor="kb-doc-title">文档标题 *</label>
-          <input
-            id="kb-doc-title"
-            className="field-input"
-            value={title}
-            maxLength={200}
-            onChange={(e) => setTitle(e.target.value)}
-            placeholder="例如：2026 年差旅费报销制度（财务部修订版）"
-          />
-        </div>
+        {!isBatchMode ? (
+          <div className="field" style={{ marginBottom: 0 }}>
+            <label className="field-label" htmlFor="kb-doc-title">文档标题 *</label>
+            <input
+              id="kb-doc-title"
+              className="field-input"
+              value={title}
+              maxLength={200}
+              onChange={(e) => setTitle(e.target.value)}
+              placeholder="例如：2026 年差旅费报销制度（财务部修订版）"
+            />
+          </div>
+        ) : null}
 
         <div className="field" style={{ marginBottom: 0 }}>
-          <label className="field-label" htmlFor="kb-doc-desc">内容摘要 / 适用说明（选填）</label>
+          <label className="field-label" htmlFor="kb-doc-desc">
+            {isBatchMode ? "统一说明 / 备注（选填，将应用于本次所有文档）" : "内容摘要 / 适用说明（选填）"}
+          </label>
           <textarea
             id="kb-doc-desc"
             className="field-textarea"
@@ -877,6 +1223,7 @@ function KbVersionModal({ open, doc, onClose, onSaved, onToast }) {
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(null);
   const inputRef = useRef(null);
 
   useEffect(() => {
@@ -886,6 +1233,7 @@ function KbVersionModal({ open, doc, onClose, onSaved, onToast }) {
     setTitle(doc.title || "");
     setDescription(doc.description || "");
     setBusy(false);
+    setProgress(null);
   }, [open, doc]);
 
   function pick(picked) {
@@ -905,13 +1253,19 @@ function KbVersionModal({ open, doc, onClose, onSaved, onToast }) {
     event?.preventDefault();
     if (!doc || !file || busy) return;
     setBusy(true);
+    setProgress({ percent: 0, loaded: 0, total: file.size });
     try {
-      const updated = await replaceKbDocumentVersion(doc.id, file, {
-        fileName: file.name,
-        mimeType: file.type || "application/octet-stream",
-        title: title.trim() || doc.title,
-        description: description.trim()
-      });
+      const updated = await replaceKbDocumentVersion(
+        doc.id,
+        file,
+        {
+          fileName: file.name,
+          mimeType: file.type || "application/octet-stream",
+          title: title.trim() || doc.title,
+          description: description.trim()
+        },
+        { onProgress: (p) => setProgress(p) }
+      );
       onToast?.(`已更新至 v${updated.versionNo}，旧版 AI 索引将自动清理并重新解析`);
       onSaved?.();
       onClose?.();
@@ -919,6 +1273,7 @@ function KbVersionModal({ open, doc, onClose, onSaved, onToast }) {
       onToast?.(err?.message || "上传新版本失败", "error");
     } finally {
       setBusy(false);
+      setProgress(null);
     }
   }
 
@@ -994,6 +1349,18 @@ function KbVersionModal({ open, doc, onClose, onSaved, onToast }) {
             </div>
           )}
         </div>
+
+        {progress ? (
+          <div className="kb-upload-progress">
+            <div className="kb-upload-progress-bar">
+              <div className="kb-upload-progress-fill" style={{ width: `${progress.percent}%` }} />
+            </div>
+            <div className="kb-upload-progress-meta tabular">
+              <span>正在上传新版本…</span>
+              <span>{progress.percent}% ({formatFileSize(progress.loaded)} / {formatFileSize(progress.total)})</span>
+            </div>
+          </div>
+        ) : null}
 
         <div className="field" style={{ marginBottom: 0 }}>
           <label className="field-label" htmlFor="kb-ver-title">文档标题（可按需更新）</label>
@@ -1143,8 +1510,15 @@ export function KnowledgeView({
   // List filters, sorting, view mode, pagination
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [searchMode, setSearchMode] = useState("filter"); // "filter" | "fulltext"
+  const [fulltextLoading, setFulltextLoading] = useState(false);
+  const [fulltextResult, setFulltextResult] = useState(null); // { query, hits, matchedFiles, ragEnabled }
   const [fileGroup, setFileGroup] = useState("all");
   const [onlyMine, setOnlyMine] = useState(false);
+  const [onlyNeedsReview, setOnlyNeedsReview] = useState(false);
+  const [showAnalytics, setShowAnalytics] = useState(false);
+  const [analytics, setAnalytics] = useState(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
   const [sortBy, setSortBy] = useState("updated_desc");
   const [viewMode, setViewMode] = useState(loadSavedViewMode);
   const [page, setPage] = useState(1);
@@ -1164,6 +1538,7 @@ export function KnowledgeView({
     shared: 0,
     myUploads: 0,
     archived: 0,
+    needsReview: 0,
     companyByMajorDept: {},
     companyUnassigned: 0,
     byMajorDept: {},
@@ -1183,12 +1558,13 @@ export function KnowledgeView({
   const reqSeqRef = useRef(0);
 
   useEffect(() => {
+    if (searchMode !== "filter") return undefined;
     const timer = window.setTimeout(() => {
       setDebouncedQuery(query.trim());
       setPage(1);
     }, 220);
     return () => window.clearTimeout(timer);
-  }, [query]);
+  }, [query, searchMode]);
 
   // Close row dropdown menu on outside click, Escape, scroll, or resize
   useEffect(() => {
@@ -1230,9 +1606,10 @@ export function KnowledgeView({
         scope: showArchived ? "all" : scope,
         majorDepartmentId: effectiveMajorDeptId,
         folderId: showArchived ? null : selectedFolderId,
-        query: debouncedQuery,
+        query: searchMode === "filter" ? debouncedQuery : "",
         fileGroup,
         onlyMine,
+        onlyNeedsReview: showArchived ? false : onlyNeedsReview,
         archived: showArchived,
         sortBy,
         page,
@@ -1245,7 +1622,7 @@ export function KnowledgeView({
       setFolders(Array.isArray(res?.folders) ? res.folders : []);
       setFolderCounts(res?.folderCounts || { unfiled: 0, byFolderId: {} });
       setCounts(res?.counts || {
-        company: 0, department: 0, personal: 0, shared: 0, myUploads: 0, archived: 0,
+        company: 0, department: 0, personal: 0, shared: 0, myUploads: 0, archived: 0, needsReview: 0,
         companyByMajorDept: {}, companyUnassigned: 0, byMajorDept: {}, sharedByMajorDept: {}
       });
       setPagination(res?.pagination || { page: 1, pageSize, total: 0, totalPages: 1 });
@@ -1256,7 +1633,80 @@ export function KnowledgeView({
     } finally {
       if (reqSeqRef.current === seq && !silent) setLoading(false);
     }
-  }, [showArchived, scope, effectiveMajorDeptId, selectedFolderId, debouncedQuery, fileGroup, onlyMine, sortBy, page, pageSize, onToast]);
+  }, [showArchived, scope, effectiveMajorDeptId, selectedFolderId, searchMode, debouncedQuery, fileGroup, onlyMine, onlyNeedsReview, sortBy, page, pageSize, onToast]);
+
+  const loadAnalytics = useCallback(async () => {
+    setAnalyticsLoading(true);
+    try {
+      const data = await getKbAnalytics();
+      setAnalytics(data || null);
+    } catch (err) {
+      onToast?.(err?.message || "加载知识库运营统计失败", "error");
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  }, [onToast]);
+
+  useEffect(() => {
+    if (showAnalytics) loadAnalytics();
+  }, [showAnalytics, loadAnalytics]);
+
+  async function runFulltextSearch(rawQuery = query) {
+    const clean = String(rawQuery || "").trim();
+    if (!clean) {
+      setFulltextResult(null);
+      return;
+    }
+    setFulltextLoading(true);
+    try {
+      const deptParam = effectiveMajorDeptId && effectiveMajorDeptId !== "unassigned" ? Number(effectiveMajorDeptId) : null;
+      const res = await searchKbDocuments({
+        query: clean,
+        scope: showArchived ? "all" : scope,
+        departmentId: deptParam,
+        topK: 8
+      });
+      setFulltextResult({
+        query: clean,
+        hits: Array.isArray(res?.hits) ? res.hits : [],
+        matchedFiles: Array.isArray(res?.matchedFiles) ? res.matchedFiles : [],
+        ragEnabled: Boolean(res?.ragEnabled),
+        totalAccessibleDocs: Number(res?.totalAccessibleDocs || 0)
+      });
+    } catch (err) {
+      onToast?.(err?.message || "全文智能检索失败", "error");
+    } finally {
+      setFulltextLoading(false);
+    }
+  }
+
+  function handleAskAiPinnedDoc(doc) {
+    if (!doc) return;
+    const docId = Number(doc.id || doc.documentId || 0);
+    if (!docId) return;
+    onAskAi?.("", {
+      autoSend: false,
+      newChat: true,
+      kbDoc: {
+        id: docId,
+        title: doc.title || doc.fileName || "文档",
+        fileName: doc.fileName || "",
+        scopeLabel: doc.scopeLabel || "",
+        versionNo: doc.versionNo || 1
+      }
+    });
+  }
+
+  async function handleMarkReviewed(doc) {
+    try {
+      await markKbDocumentReviewed(doc.id);
+      onToast?.(`已确认《${doc.title}》仍为现行有效版本`);
+      await loadDocuments({ silent: true });
+      if (showAnalytics) loadAnalytics();
+    } catch (err) {
+      onToast?.(err?.message || "复审标记失败", "error");
+    }
+  }
 
   useEffect(() => {
     loadDocuments();
@@ -1294,6 +1744,7 @@ export function KnowledgeView({
     setSelectedFolderId(null);
     setCompanyDeptFilter(null);
     setSharedDeptFilter(null);
+    setFulltextResult(null);
     setPage(1);
   }
 
@@ -1302,6 +1753,15 @@ export function KnowledgeView({
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
+      return next;
+    });
+  }
+
+  function ensureExpanded(key) {
+    setExpandedNodes((prev) => {
+      if (prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.add(key);
       return next;
     });
   }
@@ -1488,7 +1948,7 @@ export function KnowledgeView({
     [pagination.page, pagination.totalPages]
   );
 
-  const hasActiveFilters = Boolean(debouncedQuery || fileGroup !== "all" || onlyMine);
+  const hasActiveFilters = Boolean((searchMode === "filter" && debouncedQuery) || fileGroup !== "all" || onlyMine || onlyNeedsReview);
 
   return (
     <div className="stage-scroll">
@@ -1624,7 +2084,7 @@ export function KnowledgeView({
                   {majorDepartments.map((dept) => {
                     const subFolders = companyFoldersByDept.get(dept.id) || [];
                     const expandKey = `co:${dept.id}`;
-                    const isExpanded = expandedNodes.has(expandKey) || (Number(companyDeptFilter) === Number(dept.id) && subFolders.length > 0);
+                    const isExpanded = expandedNodes.has(expandKey);
                     const isDeptActive = !showArchived && Number(companyDeptFilter) === Number(dept.id) && !selectedFolderId;
                     const canAddSub = isSuperAdmin || (actorMajorDeptId && Number(actorMajorDeptId) === Number(dept.id));
                     const deptCnt = counts.companyByMajorDept?.[dept.id] || 0;
@@ -1636,7 +2096,9 @@ export function KnowledgeView({
                             <button
                               type="button"
                               className="kb-tree-caret"
+                              data-tooltip={isExpanded ? "收起子目录" : "展开子目录"}
                               aria-label={isExpanded ? "收起子目录" : "展开子目录"}
+                              aria-expanded={isExpanded}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 toggleExpand(expandKey);
@@ -1655,6 +2117,7 @@ export function KnowledgeView({
                               setCompanyDeptFilter(dept.id);
                               setSelectedFolderId(null);
                               setPage(1);
+                              if (subFolders.length > 0) ensureExpanded(expandKey);
                             }}
                           >
                             <Icon.Folder size={14} className="kb-tree-icon" />
@@ -1788,7 +2251,7 @@ export function KnowledgeView({
                   {rootCustomFolders.map((folder) => {
                     const children = childFoldersByParent.get(folder.id) || [];
                     const expandKey = `f:${folder.id}`;
-                    const isExpanded = expandedNodes.has(expandKey) || children.some((c) => Number(selectedFolderId) === Number(c.id));
+                    const isExpanded = expandedNodes.has(expandKey);
                     const isActive = !showArchived && Number(selectedFolderId) === Number(folder.id);
 
                     return (
@@ -1798,7 +2261,9 @@ export function KnowledgeView({
                             <button
                               type="button"
                               className="kb-tree-caret"
+                              data-tooltip={isExpanded ? "收起子目录" : "展开子目录"}
                               aria-label={isExpanded ? "收起子目录" : "展开子目录"}
+                              aria-expanded={isExpanded}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 toggleExpand(expandKey);
@@ -1816,6 +2281,7 @@ export function KnowledgeView({
                               setShowArchived(false);
                               setSelectedFolderId(folder.id);
                               setPage(1);
+                              if (children.length > 0) ensureExpanded(expandKey);
                             }}
                           >
                             <Icon.Folder size={14} className="kb-tree-icon" />
@@ -2026,7 +2492,7 @@ export function KnowledgeView({
               </div>
             ) : null}
 
-            {/* Toolbar Row 1: Breadcrumb + Search + Primary Actions */}
+            {/* Toolbar Row 1: Breadcrumb + Search (Filter / Full-Text) + Primary Actions */}
             <div className="kb-toolbar">
               <div className="kb-toolbar-left">
                 <span className="kb-breadcrumb" data-tooltip={currentBreadcrumb}>{currentBreadcrumb}</span>
@@ -2034,17 +2500,70 @@ export function KnowledgeView({
               </div>
 
               <div className="kb-toolbar-right">
-                <div className="search-box kb-search-box">
-                  <Icon.Search size={14} className="search-box-icon" />
-                  <input
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder="搜索标题、文件名、标签或上传人…"
-                    aria-label="搜索知识库文档"
-                  />
-                  {query ? (
-                    <button type="button" className="search-box-clear" aria-label="清空搜索" onClick={() => setQuery("")}>
-                      <Icon.X size={13} />
+                <div className="kb-search-combo">
+                  <div className="kb-search-mode-toggle" role="group" aria-label="搜索模式">
+                    <button
+                      type="button"
+                      className={`kb-search-mode-btn ${searchMode === "filter" ? "active" : ""}`}
+                      onClick={() => {
+                        setSearchMode("filter");
+                        setFulltextResult(null);
+                        setDebouncedQuery(query.trim());
+                        setPage(1);
+                      }}
+                    >
+                      标题
+                    </button>
+                    <button
+                      type="button"
+                      className={`kb-search-mode-btn ${searchMode === "fulltext" ? "active" : ""}`}
+                      data-tooltip="跨文档语义检索正文内容"
+                      onClick={() => {
+                        setSearchMode("fulltext");
+                        setDebouncedQuery("");
+                        if (query.trim()) runFulltextSearch(query.trim());
+                      }}
+                    >
+                      <Icon.Sparkles size={11} /> 搜全文
+                    </button>
+                  </div>
+                  <div className="search-box kb-search-box">
+                    <Icon.Search size={14} className="search-box-icon" />
+                    <input
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" && searchMode === "fulltext") {
+                          e.preventDefault();
+                          runFulltextSearch(query);
+                        }
+                      }}
+                      placeholder={searchMode === "fulltext" ? "输入问题或正文关键词，按回车搜全文…" : "搜索标题、文件名、标签或上传人…"}
+                      aria-label="搜索知识库文档"
+                    />
+                    {query ? (
+                      <button
+                        type="button"
+                        className="search-box-clear"
+                        aria-label="清空搜索"
+                        onClick={() => {
+                          setQuery("");
+                          setDebouncedQuery("");
+                          setFulltextResult(null);
+                        }}
+                      >
+                        <Icon.X size={13} />
+                      </button>
+                    ) : null}
+                  </div>
+                  {searchMode === "fulltext" ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={fulltextLoading || !query.trim()}
+                      onClick={() => runFulltextSearch(query)}
+                    >
+                      {fulltextLoading ? "检索中…" : "检索"}
                     </button>
                   ) : null}
                 </div>
@@ -2063,7 +2582,7 @@ export function KnowledgeView({
               </div>
             </div>
 
-            {/* Toolbar Row 2: Type Filters + Only Mine + Sort + View Mode */}
+            {/* Toolbar Row 2: Type Filters + Only Mine + Needs Review + Analytics Toggle + Sort + View Mode */}
             <div className="kb-subtoolbar">
               <div className="kb-type-pills" role="group" aria-label="按格式筛选">
                 {FILE_GROUP_OPTIONS.map((opt) => (
@@ -2083,9 +2602,27 @@ export function KnowledgeView({
                 >
                   仅看我上传
                 </button>
+                {!showArchived && (counts.needsReview || 0) > 0 ? (
+                  <button
+                    type="button"
+                    className={`filter-pill kb-review-pill ${onlyNeedsReview ? "active" : ""}`}
+                    data-tooltip="超过 1 年未更新或复审的公司/部门文档"
+                    onClick={() => { setOnlyNeedsReview((v) => !v); setPage(1); }}
+                  >
+                    <Icon.Clock size={11} /> 待复审 ({counts.needsReview})
+                  </button>
+                ) : null}
               </div>
 
               <div className="kb-toolbar-right">
+                <button
+                  type="button"
+                  className={`btn btn-ghost btn-xs kb-ops-toggle ${showAnalytics ? "active" : ""}`}
+                  data-tooltip="展开/收起阅读、下载、AI 命中与容量概览"
+                  onClick={() => setShowAnalytics((v) => !v)}
+                >
+                  <Icon.BarChart size={13} /> 运营概览
+                </button>
                 <CustomSelect
                   variant="compact"
                   value={sortBy}
@@ -2116,12 +2653,188 @@ export function KnowledgeView({
                   className="btn btn-ghost btn-icon btn-sm"
                   data-tooltip="刷新列表"
                   aria-label="刷新列表"
-                  onClick={() => loadDocuments()}
+                  onClick={() => {
+                    loadDocuments();
+                    if (showAnalytics) loadAnalytics();
+                  }}
                 >
                   <Icon.Refresh size={15} />
                 </button>
               </div>
             </div>
+
+            {/* Collapsible Lightweight Knowledge Operations Analytics Strip */}
+            {showAnalytics ? (
+              <div className="card kb-analytics-panel">
+                {analyticsLoading && !analytics ? (
+                  <div className="kb-analytics-loading">正在汇总知识库运营数据…</div>
+                ) : analytics ? (
+                  <>
+                    <div className="kb-analytics-kpis">
+                      <div className="kb-kpi-card">
+                        <span className="kb-kpi-label">在用文档</span>
+                        <strong className="kb-kpi-val tabular">{analytics.activeDocs} 篇</strong>
+                        <span className="kb-kpi-sub tabular">已归档 {analytics.archivedDocs} 篇</span>
+                      </div>
+                      <div className="kb-kpi-card">
+                        <span className="kb-kpi-label">累计查阅 / 下载</span>
+                        <strong className="kb-kpi-val tabular">{analytics.totalViews} / {analytics.totalDownloads}</strong>
+                        <span className="kb-kpi-sub">在线预览与原件下载</span>
+                      </div>
+                      <div className="kb-kpi-card">
+                        <span className="kb-kpi-label">AI 引用命中</span>
+                        <strong className="kb-kpi-val tabular">{analytics.totalAiHits} 次</strong>
+                        <span className="kb-kpi-sub">智能问答与全文检索</span>
+                      </div>
+                      <div className="kb-kpi-card">
+                        <span className="kb-kpi-label">存储容量</span>
+                        <strong className="kb-kpi-val tabular">
+                          {formatFileSize(analytics.totalStorageBytes)} / {(analytics.storageQuotaBytes / (1024 * 1024 * 1024)).toFixed(0)} GB
+                        </strong>
+                        <div className="kb-quota-bar">
+                          <div
+                            className="kb-quota-fill"
+                            style={{ width: `${Math.min(100, Math.round((analytics.totalStorageBytes / Math.max(1, analytics.storageQuotaBytes)) * 100))}%` }}
+                          />
+                        </div>
+                      </div>
+                    </div>
+
+                    {(analytics.topDocs?.length > 0 || analytics.needsReviewCount > 0) ? (
+                      <div className="kb-analytics-bottom">
+                        {analytics.topDocs?.length > 0 ? (
+                          <div className="kb-hot-docs">
+                            <span className="kb-hot-label"><Icon.Zap size={12} /> 高频文档：</span>
+                            <div className="kb-hot-chips">
+                              {analytics.topDocs.map((d) => (
+                                <button
+                                  key={d.id}
+                                  type="button"
+                                  className="kb-hot-chip"
+                                  data-tooltip={`阅读 ${d.viewCount} · 下载 ${d.downloadCount} · AI 命中 ${d.aiHitCount}`}
+                                  onClick={() => (d.canPreview ? setPreviewDoc(d) : handleAskAiPinnedDoc(d))}
+                                >
+                                  <span>《{d.title}》</span>
+                                  <span className="kb-hot-stat tabular">AI {d.aiHitCount} · 阅 {d.viewCount}</span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        ) : null}
+
+                        {analytics.needsReviewCount > 0 ? (
+                          <button
+                            type="button"
+                            className="kb-stale-cta"
+                            onClick={() => {
+                              setShowArchived(false);
+                              setOnlyNeedsReview(true);
+                              setPage(1);
+                            }}
+                          >
+                            <Icon.Clock size={13} />
+                            <span>有 <strong>{analytics.needsReviewCount}</strong> 篇制度/文档超过 1 年未更新复审，点击集中核验</span>
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </>
+                ) : null}
+              </div>
+            ) : null}
+
+            {/* Full-Text Semantic Search Results Panel */}
+            {searchMode === "fulltext" && (fulltextLoading || fulltextResult) ? (
+              <div className="card kb-fulltext-panel">
+                <div className="kb-fulltext-head">
+                  <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                    <Icon.Sparkles size={15} style={{ color: "var(--accent)" }} />
+                    <strong>
+                      {fulltextLoading
+                        ? `正在全文语义检索「${query.trim()}」…`
+                        : `全文智能检索「${fulltextResult?.query || ""}」：命中 ${fulltextResult?.hits?.length || 0} 段原文${fulltextResult?.matchedFiles?.length ? ` · ${fulltextResult.matchedFiles.length} 份标题匹配` : ""}`}
+                    </strong>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-ghost btn-xs"
+                    onClick={() => {
+                      setSearchMode("filter");
+                      setFulltextResult(null);
+                    }}
+                  >
+                    返回文档列表
+                  </button>
+                </div>
+
+                {fulltextLoading ? (
+                  <div className="kb-preview-loading" style={{ padding: 36 }}>
+                    <span className="kb-dot-pulse" />
+                    <span>正在跨文档检索授权正文片段…</span>
+                  </div>
+                ) : (fulltextResult?.hits?.length || 0) === 0 && (fulltextResult?.matchedFiles?.length || 0) === 0 ? (
+                  <div className="kb-preview-empty" style={{ padding: 32 }}>
+                    在当前范围内未检索到匹配正文片段，可切换知识库层级或换个关键词重试。
+                  </div>
+                ) : (
+                  <div className="kb-fulltext-list">
+                    {(fulltextResult?.hits || []).map((hit, idx) => (
+                      <article key={`${hit.documentId}-${idx}`} className="kb-hit-card">
+                        <div className="kb-hit-top">
+                          <div className="kb-hit-title-wrap">
+                            <span className={`kb-ext-badge sm ${getExtInfo(hit.fileExt, hit.fileName).tone}`}>
+                              {getExtInfo(hit.fileExt, hit.fileName).label}
+                            </span>
+                            {hit.canPreview ? (
+                              <button
+                                type="button"
+                                className="kb-table-title-link"
+                                onClick={() => setPreviewDoc({ id: hit.documentId, ...hit })}
+                              >
+                                {hit.title}
+                              </button>
+                            ) : (
+                              <span className="kb-table-title-text">{hit.title}</span>
+                            )}
+                            {hit.versionNo > 1 ? <span className="kb-ver-pill tabular">v{hit.versionNo}</span> : null}
+                            <span className="kb-hit-scope">{hit.scopeLabel}</span>
+                          </div>
+                          <div className="kb-table-actions">
+                            {hit.canPreview ? (
+                              <button
+                                type="button"
+                                className="btn btn-ghost btn-xs"
+                                data-tooltip="在线预览"
+                                onClick={() => setPreviewDoc({ id: hit.documentId, ...hit })}
+                              >
+                                <Icon.Eye size={13} /> 预览
+                              </button>
+                            ) : null}
+                            <a
+                              className="btn btn-ghost btn-xs"
+                              href={getKbDocumentUrl(hit.documentId, "download")}
+                              download={hit.fileName}
+                            >
+                              <Icon.Download size={13} />
+                            </a>
+                            <button
+                              type="button"
+                              className="btn btn-kb-ai btn-xs"
+                              onClick={() => handleAskAiPinnedDoc({ id: hit.documentId, ...hit })}
+                            >
+                              <Icon.Sparkles size={12} /> 问AI
+                            </button>
+                          </div>
+                        </div>
+                        <p className="kb-hit-excerpt">
+                          {highlightKeywords(hit.excerpt, fulltextResult?.query)}
+                        </p>
+                      </article>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : null}
 
             {/* Document Content Area */}
             {loading && !documents.length ? (
@@ -2144,7 +2857,7 @@ export function KnowledgeView({
                         <button
                           type="button"
                           className="btn btn-secondary"
-                          onClick={() => { setQuery(""); setFileGroup("all"); setOnlyMine(false); setPage(1); }}
+                          onClick={() => { setQuery(""); setDebouncedQuery(""); setFileGroup("all"); setOnlyMine(false); setOnlyNeedsReview(false); setPage(1); }}
                         >
                           清除筛选条件
                         </button>
@@ -2212,6 +2925,11 @@ export function KnowledgeView({
                                       onRetry={handleRetryIndex}
                                       retrying={retryingIds.has(doc.id)}
                                     />
+                                    {doc.needsReview ? (
+                                      <span className="kb-status-pill review" data-tooltip={`已 ${doc.daysSinceReview} 天未更新或复审，建议确认是否仍有效`}>
+                                        <Icon.Clock size={10} /> 待复审
+                                      </span>
+                                    ) : null}
                                   </div>
                                   {(doc.description || tagList.length > 0) ? (
                                     <div className="kb-table-sub-line">
@@ -2221,7 +2939,7 @@ export function KnowledgeView({
                                           key={tag}
                                           type="button"
                                           className="kb-tag-chip inline"
-                                          onClick={() => { setQuery(tag); setPage(1); }}
+                                          onClick={() => { setSearchMode("filter"); setFulltextResult(null); setQuery(tag); setPage(1); }}
                                         >
                                           #{tag}
                                         </button>
@@ -2237,7 +2955,15 @@ export function KnowledgeView({
                             <td>
                               <div className="kb-table-meta-col tabular">
                                 <span>{formatFileSize(doc.fileSize)} · {doc.ownerName}</span>
-                                <span className="kb-table-meta-date">{formatDateTime(doc.updatedAt || doc.createdAt, { compact: true })}</span>
+                                <span className="kb-table-meta-date">
+                                  {formatDateTime(doc.updatedAt || doc.createdAt, { compact: true })}
+                                  {(doc.viewCount > 0 || doc.downloadCount > 0 || doc.aiHitCount > 0) ? (
+                                    <span className="kb-table-usage" data-tooltip={`预览 ${doc.viewCount} 次 · 下载 ${doc.downloadCount} 次 · AI 引用 ${doc.aiHitCount} 次`}>
+                                      {doc.aiHitCount > 0 ? ` · AI ${doc.aiHitCount}` : ""}
+                                      {(doc.viewCount + doc.downloadCount) > 0 ? ` · 阅 ${doc.viewCount + doc.downloadCount}` : ""}
+                                    </span>
+                                  ) : null}
+                                </span>
                               </div>
                             </td>
                             <td>
@@ -2259,8 +2985,8 @@ export function KnowledgeView({
                                   <button
                                     type="button"
                                     className="btn btn-kb-ai btn-xs"
-                                    data-tooltip={doc.indexStatus === "ready" ? "AI 已就绪，点击针对这篇文档提问" : "向 AI 助手提问这篇文档"}
-                                    onClick={() => onAskAi?.(`请结合知识库文档《${doc.title}》回答：`, { autoSend: false, newChat: true })}
+                                    data-tooltip="锁定这篇文档直接向 AI 提问"
+                                    onClick={() => handleAskAiPinnedDoc(doc)}
                                   >
                                     <Icon.Sparkles size={12} /> 问AI
                                   </button>
@@ -2326,6 +3052,11 @@ export function KnowledgeView({
                             onRetry={handleRetryIndex}
                             retrying={retryingIds.has(doc.id)}
                           />
+                          {doc.needsReview ? (
+                            <span className="kb-status-pill review" data-tooltip={`已 ${doc.daysSinceReview} 天未更新或复审`}>
+                              <Icon.Clock size={10} /> 待复审
+                            </span>
+                          ) : null}
                         </div>
 
                         {doc.description ? <p className="kb-doc-desc">{doc.description}</p> : null}
@@ -2339,6 +3070,11 @@ export function KnowledgeView({
                           <span>{formatFileSize(doc.fileSize)}</span>
                           <span>上传人：{doc.ownerName}</span>
                           <span>更新于 {formatDateTime(doc.updatedAt || doc.createdAt)}</span>
+                          {(doc.viewCount > 0 || doc.downloadCount > 0 || doc.aiHitCount > 0) ? (
+                            <span className="tabular">
+                              预览 {doc.viewCount} · 下载 {doc.downloadCount} · AI 命中 {doc.aiHitCount}
+                            </span>
+                          ) : null}
                         </div>
 
                         {tagList.length > 0 ? (
@@ -2348,7 +3084,7 @@ export function KnowledgeView({
                                 key={tag}
                                 type="button"
                                 className="kb-tag-chip"
-                                onClick={() => { setQuery(tag); setPage(1); }}
+                                onClick={() => { setSearchMode("filter"); setFulltextResult(null); setQuery(tag); setPage(1); }}
                                 data-tooltip={`按标签「${tag}」筛选`}
                               >
                                 #{tag}
@@ -2371,7 +3107,7 @@ export function KnowledgeView({
                           <button
                             type="button"
                             className="btn btn-kb-ai btn-sm"
-                            onClick={() => onAskAi?.(`请结合知识库文档《${doc.title}》回答：`, { autoSend: false, newChat: true })}
+                            onClick={() => handleAskAiPinnedDoc(doc)}
                           >
                             <Icon.Sparkles size={13} /> 问 AI
                           </button>
@@ -2483,6 +3219,15 @@ export function KnowledgeView({
               <Icon.Upload size={13} /> 上传新版本（覆盖）
             </button>
           ) : null}
+          {openMenu.doc.needsReview ? (
+            <button
+              type="button"
+              className="kb-action-menu-item"
+              onClick={() => { const d = openMenu.doc; setOpenMenu(null); handleMarkReviewed(d); }}
+            >
+              <Icon.CheckCircle size={13} /> 确认仍有效（完成复审）
+            </button>
+          ) : null}
           <button
             type="button"
             className="kb-action-menu-item"
@@ -2490,6 +3235,15 @@ export function KnowledgeView({
           >
             <Icon.Edit size={13} /> 编辑目录与权限
           </button>
+          {!openMenu.doc.isArchived && ragReady ? (
+            <button
+              type="button"
+              className="kb-action-menu-item"
+              onClick={() => { const d = openMenu.doc; setOpenMenu(null); handleRetryIndex(d); }}
+            >
+              <Icon.Refresh size={13} /> 重新建立 AI 索引
+            </button>
+          ) : null}
           {openMenu.doc.isArchived ? (
             <button
               type="button"
@@ -2568,56 +3322,12 @@ export function KnowledgeView({
         onToast={onToast}
       />
 
-      {/* Safe In-App Preview Modal (PDF / Image / Plaintext) */}
-      <Modal
-        open={Boolean(previewDoc)}
+      {/* Shared Safe In-App Preview Modal (PDF / Image / Word / Excel / PPT / CSV / Text) */}
+      <KbPreviewModal
+        doc={previewDoc}
         onClose={() => setPreviewDoc(null)}
-        title={previewDoc?.title || "文件预览"}
-        subtitle={previewDoc ? `${previewDoc.fileName} · v${previewDoc.versionNo || 1} · ${formatFileSize(previewDoc.fileSize)} · ${previewDoc.scopeLabel}` : ""}
-        width={880}
-        footer={previewDoc ? (
-          <>
-            <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-              上传人：{previewDoc.ownerName}
-            </span>
-            <div style={{ display: "flex", gap: 8 }}>
-              <a
-                className="btn btn-secondary"
-                href={getKbDocumentUrl(previewDoc.id, "preview")}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                <Icon.ExternalLink size={14} /> 新窗口打开
-              </a>
-              <a
-                className="btn btn-primary"
-                href={getKbDocumentUrl(previewDoc.id, "download")}
-                download={previewDoc.fileName}
-              >
-                <Icon.Download size={14} /> 下载原件
-              </a>
-            </div>
-          </>
-        ) : null}
-      >
-        {previewDoc ? (
-          <div className="kb-preview-stage">
-            {isImageDoc(previewDoc) ? (
-              <img
-                src={getKbDocumentUrl(previewDoc.id, "preview")}
-                alt={previewDoc.title}
-                className="kb-preview-img"
-              />
-            ) : (
-              <iframe
-                title={previewDoc.title}
-                src={getKbDocumentUrl(previewDoc.id, "preview")}
-                className="kb-preview-frame"
-              />
-            )}
-          </div>
-        ) : null}
-      </Modal>
+        onAskAi={onAskAi}
+      />
     </div>
   );
 }

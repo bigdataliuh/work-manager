@@ -6,6 +6,7 @@
 # Usage:
 #   deploy-work-manager              deploy /home/deploy/work-manager-release.tgz
 #   deploy-work-manager rollback     restore the most recent pre-deploy backup
+#   deploy-work-manager backup-kb    snapshot /var/lib/work-manager/kb-files to /var/backups/work-manager
 #   deploy-work-manager seed-org     run idempotent company org seed
 #   deploy-work-manager migrate-admin-to-liuhao  back up DB and migrate admin data to liuhao work account
 #   deploy-work-manager setup-https  install Certbot, issue TLS cert, enable auto-renew & update .env
@@ -337,11 +338,27 @@ PY
   log "setup-https complete for $domain"
 }
 
+backup_kb() {
+  local kb_dir=/var/lib/work-manager/kb-files
+  local ts out_file
+  ts=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$BACKUP_DIR" "$kb_dir"
+  chmod 700 "$BACKUP_DIR"
+  out_file="$BACKUP_DIR/kb-files-$ts.tgz"
+  tar -czf "$out_file" -C "$kb_dir" --exclude='./.tmp' .
+  chmod 600 "$out_file"
+  ls -1t "$BACKUP_DIR"/kb-files-*.tgz 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | while read -r old; do
+    rm -f "$old"
+  done
+  log "kb files backup written: $out_file ($(stat -c%s "$out_file" 2>/dev/null || echo 0) bytes)"
+}
+
 case "${1:-deploy}" in
   deploy) deploy ;;
   rollback) rollback ;;
+  backup-kb) backup_kb ;;
   seed-org) seed_org ;;
   migrate-admin-to-liuhao) shift; migrate_admin_to_liuhao "$@" ;;
   setup-https) setup_https "${2:-$DOMAIN}" "${3:-}" ;;
-  *) fail "unknown command: $1 (expected: deploy | rollback | seed-org | migrate-admin-to-liuhao | setup-https)" ;;
+  *) fail "unknown command: $1 (expected: deploy | rollback | backup-kb | seed-org | migrate-admin-to-liuhao | setup-https)" ;;
 esac

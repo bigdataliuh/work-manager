@@ -420,21 +420,22 @@ export async function listAdminAiModels() {
   return request("/admin/ai-config/models");
 }
 
-// ---- Knowledge Base (3-Tier + Custom ACL + Bailian RAG) ----
-
-function encodeUtf8Base64(text) {
-  const bytes = new TextEncoder().encode(String(text || ""));
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
+// ---- Knowledge Base (3-Tier + Custom ACL + Smart RAG + Streaming Multipart Upload) ----
 
 export function getKbDocumentUrl(documentId, kind = "download") {
   const safeKind = kind === "preview" ? "preview" : "download";
   return `${getApiBase()}/kb/documents/${encodeURIComponent(documentId)}/${safeKind}`;
+}
+
+export async function computeFileSha256(file) {
+  try {
+    if (!file || !globalThis.crypto?.subtle || file.size > 50 * 1024 * 1024) return "";
+    const buf = await file.arrayBuffer();
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+  } catch {
+    return "";
+  }
 }
 
 export async function getAdminKbConfig() {
@@ -456,6 +457,7 @@ export async function listKbDocuments({
   query = "",
   fileGroup = "all",
   onlyMine = false,
+  onlyNeedsReview = false,
   archived = false,
   sortBy = "updated_desc",
   page = 1,
@@ -472,6 +474,7 @@ export async function listKbDocuments({
   if (query) params.set("query", query);
   if (fileGroup && fileGroup !== "all") params.set("fileGroup", fileGroup);
   if (onlyMine) params.set("onlyMine", "1");
+  if (onlyNeedsReview) params.set("onlyNeedsReview", "1");
   if (archived) params.set("archived", "1");
   if (sortBy && sortBy !== "updated_desc") params.set("sortBy", sortBy);
   if (page && Number(page) > 1) params.set("page", String(page));
@@ -508,68 +511,88 @@ export async function deleteKbFolder(folderId) {
   return request(`/kb/folders/${encodeURIComponent(folderId)}`, { method: "DELETE" });
 }
 
-async function sendKbBinaryUpload(path, file, metaPayload, { signal } = {}) {
-  const controller = new AbortController();
-  let timedOut = false;
-  const onExternalAbort = () => controller.abort();
-  if (signal) {
-    if (signal.aborted) controller.abort();
-    else signal.addEventListener("abort", onExternalAbort, { once: true });
-  }
-  const timerId = globalThis.setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, 120000);
-
-  let response;
-  let payload = null;
-  try {
-    response = await fetch(`${getApiBase()}${path}`, {
-      method: "POST",
-      credentials: "include",
-      signal: controller.signal,
-      headers: {
-        "Content-Type": "application/octet-stream",
-        "X-Requested-With": "fetch",
-        "X-KB-Meta": encodeUtf8Base64(JSON.stringify(metaPayload))
-      },
-      body: file
-    });
-    try {
-      payload = await response.json();
-    } catch {
-      payload = null;
-    }
-  } catch (err) {
-    if (timedOut) {
-      const timeoutErr = new Error("文件上传超时，请检查网络或文件大小后重试");
-      timeoutErr.code = "REQUEST_TIMEOUT";
-      throw timeoutErr;
-    }
-    if (err?.name === "AbortError" || signal?.aborted) {
+function sendKbBinaryUpload(path, file, metaPayload, { signal, onProgress } = {}) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
       const abortErr = new Error("上传已取消");
       abortErr.name = "AbortError";
       abortErr.code = "ABORTED";
-      throw abortErr;
+      reject(abortErr);
+      return;
     }
-    throw err;
-  } finally {
-    globalThis.clearTimeout(timerId);
-    if (signal) signal.removeEventListener("abort", onExternalAbort);
-  }
 
-  if (!response.ok) {
-    const error = new Error(payload?.message || `上传失败 (${response.status})`);
-    error.status = response.status;
-    error.payload = payload;
-    if (response.status === 401) unauthorizedHandler?.(error);
-    throw error;
-  }
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", `${getApiBase()}${path}`, true);
+    xhr.withCredentials = true;
+    xhr.timeout = 180000;
+    xhr.setRequestHeader("X-Requested-With", "fetch");
 
-  return payload?.document || payload;
+    const onExternalAbort = () => xhr.abort();
+    if (signal) signal.addEventListener("abort", onExternalAbort, { once: true });
+    const cleanup = () => {
+      if (signal) signal.removeEventListener("abort", onExternalAbort);
+    };
+
+    if (xhr.upload && typeof onProgress === "function") {
+      xhr.upload.onprogress = (evt) => {
+        const total = evt.lengthComputable && evt.total > 0 ? evt.total : (file?.size || 0);
+        const loaded = Math.min(total || evt.loaded, evt.loaded);
+        const percent = total > 0 ? Math.min(99, Math.round((loaded / total) * 100)) : 0;
+        onProgress({ loaded, total, percent });
+      };
+    }
+
+    xhr.onload = () => {
+      cleanup();
+      let payload = null;
+      try {
+        payload = xhr.responseText ? JSON.parse(xhr.responseText) : null;
+      } catch {
+        payload = null;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        if (typeof onProgress === "function") {
+          const total = file?.size || 0;
+          onProgress({ loaded: total, total, percent: 100 });
+        }
+        resolve(payload?.document || payload);
+        return;
+      }
+      const error = new Error(payload?.message || `上传失败 (${xhr.status})`);
+      error.status = xhr.status;
+      error.payload = payload;
+      if (xhr.status === 401) unauthorizedHandler?.(error);
+      reject(error);
+    };
+
+    xhr.onerror = () => {
+      cleanup();
+      reject(new Error("网络连接异常，文件上传失败，请重试"));
+    };
+
+    xhr.ontimeout = () => {
+      cleanup();
+      const timeoutErr = new Error("文件上传超时，请检查网络或文件大小后重试");
+      timeoutErr.code = "REQUEST_TIMEOUT";
+      reject(timeoutErr);
+    };
+
+    xhr.onabort = () => {
+      cleanup();
+      const abortErr = new Error("上传已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      reject(abortErr);
+    };
+
+    const formData = new FormData();
+    formData.append("meta", JSON.stringify(metaPayload));
+    formData.append("file", file, metaPayload?.fileName || file?.name || "document");
+    xhr.send(formData);
+  });
 }
 
-export async function uploadKbDocument(file, meta = {}, { signal } = {}) {
+export async function uploadKbDocument(file, meta = {}, { signal, onProgress } = {}) {
   const metaPayload = {
     fileName: meta.fileName || file?.name || "document",
     mimeType: meta.mimeType || file?.type || "application/octet-stream",
@@ -582,10 +605,10 @@ export async function uploadKbDocument(file, meta = {}, { signal } = {}) {
     sharedDepartmentIds: Array.isArray(meta.sharedDepartmentIds) ? meta.sharedDepartmentIds : [],
     sharedUserIds: Array.isArray(meta.sharedUserIds) ? meta.sharedUserIds : []
   };
-  return sendKbBinaryUpload("/kb/documents/upload", file, metaPayload, { signal });
+  return sendKbBinaryUpload("/kb/documents/upload", file, metaPayload, { signal, onProgress });
 }
 
-export async function replaceKbDocumentVersion(documentId, file, meta = {}, { signal } = {}) {
+export async function replaceKbDocumentVersion(documentId, file, meta = {}, { signal, onProgress } = {}) {
   const metaPayload = {
     fileName: meta.fileName || file?.name || "document",
     mimeType: meta.mimeType || file?.type || "application/octet-stream",
@@ -593,7 +616,39 @@ export async function replaceKbDocumentVersion(documentId, file, meta = {}, { si
     ...(meta.description !== undefined ? { description: meta.description } : {}),
     ...(meta.tags !== undefined ? { tags: meta.tags } : {})
   };
-  return sendKbBinaryUpload(`/kb/documents/${encodeURIComponent(documentId)}/version`, file, metaPayload, { signal });
+  return sendKbBinaryUpload(`/kb/documents/${encodeURIComponent(documentId)}/version`, file, metaPayload, { signal, onProgress });
+}
+
+export async function checkDuplicateKbDocument({ sha256 = "", fileName = "" } = {}) {
+  return request("/kb/documents/check-duplicate", {
+    method: "POST",
+    body: JSON.stringify({ sha256, fileName })
+  });
+}
+
+export async function getKbDocumentStructuredPreview(documentId, { signal } = {}) {
+  return request(`/kb/documents/${encodeURIComponent(documentId)}/preview-data`, {
+    signal,
+    timeoutMs: 30000
+  });
+}
+
+export async function markKbDocumentReviewed(documentId) {
+  const json = await request(`/kb/documents/${encodeURIComponent(documentId)}/review`, {
+    method: "POST"
+  });
+  return json.document;
+}
+
+export async function getKbAnalytics() {
+  return request("/kb/analytics");
+}
+
+export async function transferUserKbAssets(fromUserId, { toUserId, includePersonal = false }) {
+  return request(`/admin/users/${encodeURIComponent(fromUserId)}/transfer-kb`, {
+    method: "POST",
+    body: JSON.stringify({ toUserId: Number(toUserId), includePersonal: Boolean(includePersonal) })
+  });
 }
 
 export async function updateKbDocument(documentId, patch) {
@@ -631,10 +686,10 @@ export async function deleteKbDocument(documentId) {
   });
 }
 
-export async function searchKbDocuments({ query = "", scope = "all", departmentId = null, topK = 6 } = {}) {
+export async function searchKbDocuments({ query = "", scope = "all", departmentId = null, documentId = null, topK = 6 } = {}) {
   return request("/kb/search", {
     method: "POST",
-    body: JSON.stringify({ query, scope, departmentId, topK }),
+    body: JSON.stringify({ query, scope, departmentId, documentId, topK }),
     timeoutMs: AI_TIMEOUT_MS
   });
 }
