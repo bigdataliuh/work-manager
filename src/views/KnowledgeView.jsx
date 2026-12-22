@@ -165,7 +165,7 @@ function buildFolderSelectOptions(folders = []) {
 function KbIndexStatusBadge({ doc, onRetry, retrying }) {
   if (doc.isArchived) {
     return (
-      <span className="kb-status-pill muted" title="已归档文档不参与 AI 检索，原件仍可查阅下载">
+      <span className="kb-status-pill muted" data-tooltip="已归档文档不参与 AI 检索，原件仍可查阅下载">
         <Icon.Archive size={11} /> 已归档
       </span>
     );
@@ -178,7 +178,7 @@ function KbIndexStatusBadge({ doc, onRetry, retrying }) {
   if (status === "pending" || status === "parsing" || status === "indexing") {
     const label = status === "indexing" ? "写入索引中…" : "AI 解析中…";
     return (
-      <span className="kb-status-pill working" title="系统正在异步解析文档并建立 AI 检索索引，通常需要 15~60 秒">
+      <span className="kb-status-pill working" data-tooltip="系统正在异步解析文档并建立 AI 检索索引，通常需要 15~60 秒">
         <span className="kb-dot-pulse" />
         {label}
       </span>
@@ -186,13 +186,13 @@ function KbIndexStatusBadge({ doc, onRetry, retrying }) {
   }
   if (status === "unconfigured") {
     return (
-      <span className="kb-status-pill muted" title="文件已安全存储并支持关键词搜索；管理员在设置中心启用 AI 知识库引擎后即可支持全文问答">
+      <span className="kb-status-pill muted" data-tooltip="文件已安全存储并支持关键词搜索；管理员在设置中心启用 AI 知识库引擎后即可支持全文问答">
         原件已存
       </span>
     );
   }
   return (
-    <span className="kb-status-pill failed" title={doc.indexError || "AI 解析失败"}>
+    <span className="kb-status-pill failed" data-tooltip={doc.indexError || "AI 解析失败"}>
       <Icon.Alert size={11} />
       解析失败
       {doc.canManage ? (
@@ -215,7 +215,7 @@ function KbIndexStatusBadge({ doc, onRetry, retrying }) {
 function KbVisibilityBadge({ doc, compact = false }) {
   if (doc.scopeType === "company") {
     return (
-      <span className="kb-scope-pill company" title={doc.majorDepartmentName ? `公司知识库 · ${doc.majorDepartmentName}` : "全员公开"}>
+      <span className="kb-scope-pill company" data-tooltip={doc.majorDepartmentName ? `公司知识库 · ${doc.majorDepartmentName}` : "全员公开"}>
         <Icon.Globe size={11} />
         {compact ? "全员公开" : (doc.majorDepartmentName ? `全员 · ${doc.majorDepartmentName}` : "全员公开")}
       </span>
@@ -239,7 +239,7 @@ function KbVisibilityBadge({ doc, compact = false }) {
       userNames.length ? `共享同事：${userNames.join("、")}` : ""
     ].filter(Boolean).join(" | ");
     return (
-      <span className="kb-scope-pill custom" title={fullTip || "自定义共享"}>
+      <span className="kb-scope-pill custom" data-tooltip={fullTip || "自定义共享"}>
         <Icon.Share2 size={11} /> {compact ? "定向共享" : `定向共享${summaryParts.length ? ` · ${summaryParts.join(" / ")}` : ""}`}
       </span>
     );
@@ -1548,7 +1548,7 @@ export function KnowledgeView({
                 <button
                   type="button"
                   className="btn btn-ghost btn-xs"
-                  title="新建目录"
+                  data-tooltip="新建目录"
                   onClick={() => setFolderModal({
                     open: true,
                     state: {
@@ -1658,13 +1658,13 @@ export function KnowledgeView({
                             }}
                           >
                             <Icon.Folder size={14} className="kb-tree-icon" />
-                            <span className="kb-tree-name" title={dept.name}>{dept.name}</span>
+                            <span className="kb-tree-name" data-tooltip={dept.name}>{dept.name}</span>
                           </button>
                           {canAddSub ? (
                             <button
                               type="button"
                               className="kb-tree-hover-btn"
-                              title={`在「${dept.name}」下新建子目录`}
+                              data-tooltip={`在「${dept.name}」下新建子目录`}
                               aria-label={`在 ${dept.name} 下新建子目录`}
                               onClick={(e) => {
                                 e.stopPropagation();
@@ -1704,14 +1704,14 @@ export function KnowledgeView({
                                     }}
                                   >
                                     <Icon.Folder size={13} className="kb-tree-icon" />
-                                    <span className="kb-tree-name" title={sf.name}>{sf.name}</span>
+                                    <span className="kb-tree-name" data-tooltip={sf.name}>{sf.name}</span>
                                   </button>
                                   {sf.canManage ? (
                                     <div className="kb-tree-hover-actions">
                                       <button
                                         type="button"
                                         className="kb-tree-hover-btn"
-                                        title="重命名目录"
+                                        data-tooltip="重命名目录"
                                         aria-label={`重命名目录 ${sf.name}`}
                                         onClick={(e) => {
                                           e.stopPropagation();
@@ -1723,7 +1723,7 @@ export function KnowledgeView({
                                       <button
                                         type="button"
                                         className="kb-tree-hover-btn danger"
-                                        title="删除目录"
+                                        data-tooltip="删除目录"
                                         aria-label={`删除目录 ${sf.name}`}
                                         onClick={(e) => {
                                           e.stopPropagation();
@@ -1819,14 +1819,14 @@ export function KnowledgeView({
                             }}
                           >
                             <Icon.Folder size={14} className="kb-tree-icon" />
-                            <span className="kb-tree-name" title={folder.name}>{folder.name}</span>
+                            <span className="kb-tree-name" data-tooltip={folder.name}>{folder.name}</span>
                           </button>
                           <div className="kb-tree-hover-actions">
                             {canCreateFolderInCurrentTree ? (
                               <button
                                 type="button"
                                 className="kb-tree-hover-btn"
-                                title="新建二级子目录"
+                                data-tooltip="新建二级子目录"
                                 aria-label={`在 ${folder.name} 下新建子目录`}
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -1850,7 +1850,7 @@ export function KnowledgeView({
                                 <button
                                   type="button"
                                   className="kb-tree-hover-btn"
-                                  title="重命名目录"
+                                  data-tooltip="重命名目录"
                                   aria-label={`重命名目录 ${folder.name}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -1862,7 +1862,7 @@ export function KnowledgeView({
                                 <button
                                   type="button"
                                   className="kb-tree-hover-btn danger"
-                                  title="删除目录"
+                                  data-tooltip="删除目录"
                                   aria-label={`删除目录 ${folder.name}`}
                                   onClick={(e) => {
                                     e.stopPropagation();
@@ -1893,14 +1893,14 @@ export function KnowledgeView({
                                     }}
                                   >
                                     <Icon.Folder size={13} className="kb-tree-icon" />
-                                    <span className="kb-tree-name" title={cf.name}>{cf.name}</span>
+                                    <span className="kb-tree-name" data-tooltip={cf.name}>{cf.name}</span>
                                   </button>
                                   {cf.canManage ? (
                                     <div className="kb-tree-hover-actions">
                                       <button
                                         type="button"
                                         className="kb-tree-hover-btn"
-                                        title="重命名"
+                                        data-tooltip="重命名"
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           setFolderModal({ open: true, state: { mode: "rename", folder: cf } });
@@ -1911,7 +1911,7 @@ export function KnowledgeView({
                                       <button
                                         type="button"
                                         className="kb-tree-hover-btn danger"
-                                        title="删除"
+                                        data-tooltip="删除"
                                         onClick={(e) => {
                                           e.stopPropagation();
                                           handleDeleteFolder(cf);
@@ -2029,7 +2029,7 @@ export function KnowledgeView({
             {/* Toolbar Row 1: Breadcrumb + Search + Primary Actions */}
             <div className="kb-toolbar">
               <div className="kb-toolbar-left">
-                <span className="kb-breadcrumb" title={currentBreadcrumb}>{currentBreadcrumb}</span>
+                <span className="kb-breadcrumb" data-tooltip={currentBreadcrumb}>{currentBreadcrumb}</span>
                 <span className="kb-total-chip tabular">共 {pagination.total} 篇</span>
               </div>
 
@@ -2097,7 +2097,7 @@ export function KnowledgeView({
                   <button
                     type="button"
                     className={`segmented-item ${viewMode === "table" ? "active" : ""}`}
-                    title="紧凑表格视图（适合大量文档）"
+                    data-tooltip="紧凑表格视图（适合大量文档）"
                     onClick={() => handleChangeViewMode("table")}
                   >
                     <Icon.List size={13} /> 表格
@@ -2105,7 +2105,7 @@ export function KnowledgeView({
                   <button
                     type="button"
                     className={`segmented-item ${viewMode === "card" ? "active" : ""}`}
-                    title="详情卡片视图"
+                    data-tooltip="详情卡片视图"
                     onClick={() => handleChangeViewMode("card")}
                   >
                     <Icon.LayoutGrid size={13} /> 卡片
@@ -2114,7 +2114,7 @@ export function KnowledgeView({
                 <button
                   type="button"
                   className="btn btn-ghost btn-icon btn-sm"
-                  title="刷新列表"
+                  data-tooltip="刷新列表"
                   aria-label="刷新列表"
                   onClick={() => loadDocuments()}
                 >
@@ -2191,16 +2191,16 @@ export function KnowledgeView({
                                       <button
                                         type="button"
                                         className="kb-table-title-link"
-                                        title={`点击预览：${doc.title}`}
+                                        data-tooltip={`点击预览：${doc.title}`}
                                         onClick={() => setPreviewDoc(doc)}
                                       >
                                         {doc.title}
                                       </button>
                                     ) : (
-                                      <span className="kb-table-title-text" title={doc.title}>{doc.title}</span>
+                                      <span className="kb-table-title-text" data-tooltip={doc.title}>{doc.title}</span>
                                     )}
                                     {doc.versionNo > 1 ? (
-                                      <span className="kb-ver-pill tabular" title={`已迭代至第 ${doc.versionNo} 版`}>v{doc.versionNo}</span>
+                                      <span className="kb-ver-pill tabular" data-tooltip={`已迭代至第 ${doc.versionNo} 版`}>v{doc.versionNo}</span>
                                     ) : null}
                                     {doc.folderName ? (
                                       <span className="kb-folder-pill">
@@ -2243,13 +2243,13 @@ export function KnowledgeView({
                             <td>
                               <div className="kb-table-actions">
                                 {doc.canPreview ? (
-                                  <button type="button" className="btn btn-ghost btn-xs" title="在线预览" onClick={() => setPreviewDoc(doc)}>
+                                  <button type="button" className="btn btn-ghost btn-xs" data-tooltip="在线预览" onClick={() => setPreviewDoc(doc)}>
                                     <Icon.Eye size={13} />
                                   </button>
                                 ) : null}
                                 <a
                                   className="btn btn-ghost btn-xs"
-                                  title={`下载原件 (${doc.fileName})`}
+                                  data-tooltip={`下载原件 (${doc.fileName})`}
                                   href={getKbDocumentUrl(doc.id, "download")}
                                   download={doc.fileName}
                                 >
@@ -2259,7 +2259,7 @@ export function KnowledgeView({
                                   <button
                                     type="button"
                                     className="btn btn-kb-ai btn-xs"
-                                    title={doc.indexStatus === "ready" ? "AI 已就绪，点击针对这篇文档提问" : "向 AI 助手提问这篇文档"}
+                                    data-tooltip={doc.indexStatus === "ready" ? "AI 已就绪，点击针对这篇文档提问" : "向 AI 助手提问这篇文档"}
                                     onClick={() => onAskAi?.(`请结合知识库文档《${doc.title}》回答：`, { autoSend: false, newChat: true })}
                                   >
                                     <Icon.Sparkles size={12} /> 问AI
@@ -2313,7 +2313,7 @@ export function KnowledgeView({
 
                       <div className="kb-doc-main">
                         <div className="kb-doc-title-row">
-                          <h3 className="kb-doc-title" title={doc.title}>{doc.title}</h3>
+                          <h3 className="kb-doc-title" data-tooltip={doc.title}>{doc.title}</h3>
                           {doc.versionNo > 1 ? <span className="kb-ver-pill tabular">v{doc.versionNo}</span> : null}
                           {doc.folderName ? (
                             <span className="kb-folder-pill">
@@ -2332,7 +2332,7 @@ export function KnowledgeView({
 
                         <div className="kb-doc-meta">
                           {showFileName ? (
-                            <span className="kb-doc-filename" title={doc.fileName}>
+                            <span className="kb-doc-filename" data-tooltip={doc.fileName}>
                               <Icon.File size={12} /> {doc.fileName}
                             </span>
                           ) : null}
@@ -2349,7 +2349,7 @@ export function KnowledgeView({
                                 type="button"
                                 className="kb-tag-chip"
                                 onClick={() => { setQuery(tag); setPage(1); }}
-                                title={`按标签「${tag}」筛选`}
+                                data-tooltip={`按标签「${tag}」筛选`}
                               >
                                 #{tag}
                               </button>
@@ -2398,7 +2398,7 @@ export function KnowledgeView({
                             <button
                               type="button"
                               className="btn btn-ghost btn-icon btn-sm kb-delete-btn"
-                              title="彻底删除"
+                              data-tooltip="彻底删除"
                               aria-label={`删除文档 ${doc.title}`}
                               onClick={() => handleDeleteDoc(doc)}
                             >

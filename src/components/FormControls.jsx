@@ -453,19 +453,19 @@ export function CustomDatePicker({
               </div>
               <div className="cdate-head">
                 <div style={{ display: "flex", gap: 2 }}>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" title="上一年" onClick={() => stepMonth(-12)}>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" data-tooltip="上一年" onClick={() => stepMonth(-12)}>
                     <Icon.ChevronLeft size={13} />
                   </button>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" title="上个月" onClick={() => stepMonth(-1)}>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" data-tooltip="上个月" onClick={() => stepMonth(-1)}>
                     <Icon.ChevronLeft size={15} />
                   </button>
                 </div>
                 <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
                 <div style={{ display: "flex", gap: 2 }}>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" title="下个月" onClick={() => stepMonth(1)}>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" data-tooltip="下个月" onClick={() => stepMonth(1)}>
                     <Icon.ChevronRight size={15} />
                   </button>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" title="下一年" onClick={() => stepMonth(12)}>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" data-tooltip="下一年" onClick={() => stepMonth(12)}>
                     <Icon.ChevronRight size={13} />
                   </button>
                 </div>
@@ -769,7 +769,7 @@ export function CustomWeekPicker({
         id={id}
         type="button"
         disabled={disabled}
-        title={fullLabel}
+        data-tooltip={fullLabel}
         aria-label={ariaLabel}
         aria-expanded={open}
         className={`cselect-trigger cselect-${variant} ${open ? "open" : ""} ${disabled ? "disabled" : ""} ${className}`.trim()}

@@ -1191,7 +1191,7 @@ export function ProjectsView({
             {selectedMemberUsers.map(({ user: u, role }) => {
               const label = getMentionLabel(u);
               return (
-                <span key={u.id} className="mention-selected-chip" title={[label, u.departmentName, u.jobTitle].filter(Boolean).join(" · ")}>
+                <span key={u.id} className="mention-selected-chip" data-tooltip={[label, u.departmentName, u.jobTitle].filter(Boolean).join(" · ")}>
                   <Avatar name={label} seed={u.username || label} size={18} />
                   <span className="mention-selected-name">{label}</span>
                   {role === "lead" ? <span className="project-lead-tag">负责人</span> : null}

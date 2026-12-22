@@ -2355,7 +2355,7 @@ function App() {
               <button
                 type="button"
                 className="btn btn-ghost btn-icon btn-sm"
-                title={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
+                data-tooltip={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
                 aria-label={sidebarCollapsed ? "展开侧边栏" : "收起侧边栏"}
                 onClick={() => setSidebarCollapsed((v) => !v)}
               >
@@ -2366,7 +2366,9 @@ function App() {
             <button
               type="button"
               className="cmd-trigger"
-              title="搜索或快捷命令 (Ctrl/⌘ + K)"
+              data-tooltip="搜索或快捷命令"
+              data-tooltip-kbd="⌘K"
+              data-tooltip-pos={sidebarCollapsed ? "right" : undefined}
               onClick={() => setShowCommandPalette(true)}
             >
               <Icon.Search size={14} />
@@ -2379,7 +2381,7 @@ function App() {
             </button>
 
             <div className="nav-group">
-              <button type="button" className={`nav-item ${view === "today" ? "active" : ""}`} title="今日聚焦 (1)" onClick={() => setView("today")}>
+              <button type="button" className={`nav-item ${view === "today" ? "active" : ""}`} data-tooltip="今日聚焦" data-tooltip-kbd="1" data-tooltip-pos="right" onClick={() => setView("today")}>
                 <Icon.Target size={16} />
                 {!sidebarCollapsed ? (
                   <>
@@ -2389,12 +2391,12 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "week" ? "active" : ""}`} title="周历排期 (2)" onClick={() => setView("week")}>
+              <button type="button" className={`nav-item ${view === "week" ? "active" : ""}`} data-tooltip="周历排期" data-tooltip-kbd="2" data-tooltip-pos="right" onClick={() => setView("week")}>
                 <Icon.Calendar size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">周历排期</span> : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "tasks" ? "active" : ""}`} title="全部任务 (3)" onClick={() => setView("tasks")}>
+              <button type="button" className={`nav-item ${view === "tasks" ? "active" : ""}`} data-tooltip="全部任务" data-tooltip-kbd="3" data-tooltip-pos="right" onClick={() => setView("tasks")}>
                 <Icon.ListTodo size={16} />
                 {!sidebarCollapsed ? (
                   <>
@@ -2404,7 +2406,7 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "projects" ? "active" : ""}`} title="项目空间 (4)" onClick={() => setView("projects")}>
+              <button type="button" className={`nav-item ${view === "projects" ? "active" : ""}`} data-tooltip="项目空间" data-tooltip-kbd="4" data-tooltip-pos="right" onClick={() => setView("projects")}>
                 <Icon.Briefcase size={16} />
                 {!sidebarCollapsed ? (
                   <>
@@ -2414,18 +2416,18 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} title="工作汇报：日报 / 周报 / 月报 (5)" onClick={() => { setReportTarget({ scope: "personal", mode: "weekly", departmentId: null, projectId: null }); setView("report"); }}>
+              <button type="button" className={`nav-item ${view === "report" ? "active" : ""}`} data-tooltip="工作汇报：日报 / 周报 / 月报" data-tooltip-kbd="5" data-tooltip-pos="right" onClick={() => { setReportTarget({ scope: "personal", mode: "weekly", departmentId: null, projectId: null }); setView("report"); }}>
                 <Icon.FileText size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">工作汇报</span> : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "kb" ? "active" : ""}`} title="知识库：公司 / 部门 / 个人 (6)" onClick={() => navigateToView("kb")}>
+              <button type="button" className={`nav-item ${view === "kb" ? "active" : ""}`} data-tooltip="知识库：公司 / 部门 / 个人" data-tooltip-kbd="6" data-tooltip-pos="right" onClick={() => navigateToView("kb")}>
                 <Icon.BookOpen size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">知识库</span> : null}
               </button>
 
               {canAccessTeam ? (
-                <button type="button" className={`nav-item ${view === "team" ? "active" : ""}`} title="团队总览" onClick={() => navigateToView("team")}>
+                <button type="button" className={`nav-item ${view === "team" ? "active" : ""}`} data-tooltip={sidebarCollapsed ? "团队总览" : undefined} data-tooltip-pos="right" onClick={() => navigateToView("team")}>
                   <Icon.Users size={16} />
                   {!sidebarCollapsed ? <span className="nav-item-label">团队总览</span> : null}
                 </button>
@@ -2435,7 +2437,7 @@ function App() {
             {!sidebarCollapsed ? <div className="nav-section-label">更多工具</div> : <div style={{ height: 12 }} />}
 
             <div className="nav-group">
-              <button type="button" className={`nav-item ${view === "archive" ? "active" : ""}`} title="已完结归档" onClick={() => setView("archive")}>
+              <button type="button" className={`nav-item ${view === "archive" ? "active" : ""}`} data-tooltip={sidebarCollapsed ? "已完结归档" : undefined} data-tooltip-pos="right" onClick={() => setView("archive")}>
                 <Icon.Archive size={16} />
                 {!sidebarCollapsed ? (
                   <>
@@ -2445,7 +2447,7 @@ function App() {
                 ) : null}
               </button>
 
-              <button type="button" className={`nav-item ${view === "settings" ? "active" : ""}`} title="设置中心" onClick={() => navigateToView("settings")}>
+              <button type="button" className={`nav-item ${view === "settings" ? "active" : ""}`} data-tooltip={sidebarCollapsed ? "设置中心" : undefined} data-tooltip-pos="right" onClick={() => navigateToView("settings")}>
                 <Icon.Settings size={16} />
                 {!sidebarCollapsed ? <span className="nav-item-label">设置中心</span> : null}
               </button>
@@ -2457,7 +2459,7 @@ function App() {
               <button
                 type="button"
                 className={`sync-chip ${sync.status === "error" ? "clickable" : ""}`}
-                title={sync.errorMessage || syncMeta[1]}
+                data-tooltip={sync.errorMessage || syncMeta[1]}
                 onClick={sync.status === "error" ? sync.retry : undefined}
               >
                 <span className={`sync-dot ${syncMeta[0]}`} />
@@ -2474,7 +2476,7 @@ function App() {
                     <button
                       key={t.key}
                       type="button"
-                      title={t.label}
+                      data-tooltip={t.label}
                       aria-label={`切换到${t.label}主题`}
                       className={`segmented-item ${preferences.themeMode === t.key ? "active" : ""}`}
                       style={{ height: 26, fontSize: 11.5 }}
@@ -2502,7 +2504,7 @@ function App() {
                             : (isSuperAdmin ? "公司最高权限" : isAdmin ? "管理员" : "团队成员")}
                       </div>
                     </div>
-                    <button type="button" className="btn btn-ghost btn-icon btn-sm" title="退出登录" aria-label="退出登录" onClick={handleLogout}>
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" data-tooltip="退出登录" aria-label="退出登录" onClick={handleLogout}>
                       <Icon.LogOut size={15} />
                     </button>
                   </>
@@ -2583,14 +2585,14 @@ function App() {
                 <button
                   type="button"
                   className={`btn btn-ai-subtle ${agentOpen ? "active" : ""}`}
-                  title="打开 / 收起工作台智能体 (Ctrl/⌘ + J)"
+                  data-tooltip="打开 / 收起工作台智能体 (Ctrl/⌘ + J)"
                   aria-pressed={agentOpen}
                   onClick={() => setAgentOpen((prev) => !prev)}
                 >
                   <Icon.Sparkles size={14} /> AI 助手
                 </button>
 
-                <button type="button" className="btn btn-ghost btn-icon notif-btn" title="通知中心" aria-label="通知中心" onClick={handleOpenNotifications}>
+                <button type="button" className="btn btn-ghost btn-icon notif-btn" data-tooltip="通知中心" aria-label="通知中心" onClick={handleOpenNotifications}>
                   <Icon.Bell size={17} />
                   {unreadNotifications > 0 ? <span className="notif-dot" /> : null}
                 </button>

@@ -431,7 +431,7 @@ export function TasksView({
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon btn-sm"
-                          title="记录今日计划"
+                          data-tooltip="记录今日计划"
                           aria-label="记录今日计划"
                           onClick={() => onOpenPlanDrawer(task.id, todayKey)}
                         >
@@ -440,7 +440,7 @@ export function TasksView({
                         <button
                           type="button"
                           className="btn btn-ghost btn-icon btn-sm"
-                          title="完结归档"
+                          data-tooltip="完结归档"
                           aria-label="完结归档"
                           onClick={() => onArchiveTask(task.id)}
                         >

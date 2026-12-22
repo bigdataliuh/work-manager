@@ -334,7 +334,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
                     <button
                       key={m}
                       type="button"
-                      title={presetHints[m] || m}
+                      data-tooltip={presetHints[m] || m}
                       className={`mention-chip ${form.model === m ? "active" : ""}`}
                       style={form.model === m ? { borderColor: "var(--accent)", color: "var(--accent)" } : undefined}
                       onClick={() => setForm((f) => ({ ...f, model: m }))}

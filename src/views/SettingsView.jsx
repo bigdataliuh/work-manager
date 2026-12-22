@@ -472,7 +472,7 @@ export function SettingsView({
                                     type="button"
                                     className="swatch-dot"
                                     style={{ background: currentColor, width: 14, height: 14 }}
-                                    title="点击切换分类颜色"
+                                    data-tooltip="点击切换分类颜色"
                                     aria-label={`修改分类 ${category} 颜色`}
                                     onClick={() => setColorPickerCat(colorPickerCat === category ? null : category)}
                                   />

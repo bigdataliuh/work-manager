@@ -183,7 +183,7 @@ export function MobileShell({
             type="button"
             className={`mobile-sync-btn ${sync.status === "error" || sync.status === "conflict" ? "is-error" : ""}`}
             aria-label={sync.status === "error" ? "同步失败，点击重试" : `同步状态：${sync.status}`}
-            title={sync.errorMessage || sync.status}
+            data-tooltip={sync.errorMessage || sync.status}
             onClick={sync.status === "error" ? sync.retry : undefined}
           >
             <span className={`sync-dot ${syncDotCls}`} />
@@ -212,7 +212,7 @@ export function MobileShell({
               className="btn btn-ghost btn-icon btn-sm"
               style={view === "projects" ? { color: "var(--accent)", background: "var(--accent-soft)" } : undefined}
               aria-label="项目空间"
-              title={`项目空间 (${projects.length})`}
+              data-tooltip={`项目空间 (${projects.length})`}
               onClick={() => setView("projects")}
             >
               <Icon.Briefcase size={17} />
@@ -223,7 +223,7 @@ export function MobileShell({
             className="btn btn-ghost btn-icon btn-sm"
             style={view === "kb" ? { color: "var(--accent)", background: "var(--accent-soft)" } : undefined}
             aria-label="知识库"
-            title="知识库"
+            data-tooltip="知识库"
             onClick={() => setView("kb")}
           >
             <Icon.BookOpen size={17} />

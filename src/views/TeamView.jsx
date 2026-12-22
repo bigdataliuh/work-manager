@@ -252,7 +252,7 @@ const MemberRow = React.memo(function MemberRow({ item, currentUserId, showDept,
         ) : (
           <>
             {item.topTasks.slice(0, 2).map((task) => (
-              <div key={task.id} className="org-member-task-chip" title={task.name}>
+              <div key={task.id} className="org-member-task-chip" data-tooltip={task.name}>
                 <PriorityBadge priority={task.priority} />
                 {task.blocked ? <span className="badge badge-blocked" style={{ padding: "0 4px", fontSize: 10 }}>阻塞</span> : null}
                 <span className="org-member-task-title">{task.name}</span>
@@ -266,18 +266,18 @@ const MemberRow = React.memo(function MemberRow({ item, currentUserId, showDept,
       </div>
 
       <div className="org-member-stats tabular">
-        <div className="org-stat-cell" title="今日计划完成 / 总数">
+        <div className="org-stat-cell" data-tooltip="今日计划完成 / 总数">
           <span className="org-stat-val">{item.todayPlanDone}/{item.todayPlanTotal}</span>
           <span className="org-stat-lbl">今日</span>
         </div>
-        <div className="org-stat-cell" title="活跃任务数（高优先级数）">
+        <div className="org-stat-cell" data-tooltip="活跃任务数（高优先级数）">
           <span className="org-stat-val">
             {item.activeTaskCount}
             {item.highPriorityCount > 0 ? <small className="org-stat-high"> · 高{item.highPriorityCount}</small> : null}
           </span>
           <span className="org-stat-lbl">活跃任务</span>
         </div>
-        <div className="org-stat-progress" title="本周计划完成率">
+        <div className="org-stat-progress" data-tooltip="本周计划完成率">
           <div className="org-stat-progress-top">
             <span>本周</span>
             <span>{item.weekPlanTotal ? `${weekPct}%` : "—"}</span>
@@ -578,12 +578,12 @@ export function TeamView({
             <span className="org-tree-caret-spacer" />
           )}
 
-          <span className="org-tree-name" title={node.name}>{node.name}</span>
+          <span className="org-tree-name" data-tooltip={node.name}>{node.name}</span>
 
           <span className="org-tree-meta tabular">
-            {risk > 0 ? <span className="org-tree-risk-dot" title={`阻塞/逾期 ${risk} 项`}>{risk}</span> : null}
+            {risk > 0 ? <span className="org-tree-risk-dot" data-tooltip={`阻塞/逾期 ${risk} 项`}>{risk}</span> : null}
             {node.stats.activeTasks > 0 ? (
-              <span className="org-tree-task-pill" title={`活跃任务 ${node.stats.activeTasks} 项`}>
+              <span className="org-tree-task-pill" data-tooltip={`活跃任务 ${node.stats.activeTasks} 项`}>
                 {node.stats.activeTasks}项
               </span>
             ) : null}
@@ -790,7 +790,7 @@ export function TeamView({
                       type="button"
                       className="btn btn-ghost btn-sm"
                       onClick={() => setExpandedIds(new Set(departments.map((d) => Number(d.id))))}
-                      title="展开全部部门"
+                      data-tooltip="展开全部部门"
                     >
                       展开
                     </button>
@@ -798,7 +798,7 @@ export function TeamView({
                       type="button"
                       className="btn btn-ghost btn-sm"
                       onClick={() => setExpandedIds(new Set())}
-                      title="仅显示一级部门"
+                      data-tooltip="仅显示一级部门"
                     >
                       收起
                     </button>

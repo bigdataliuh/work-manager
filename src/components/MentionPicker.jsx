@@ -185,7 +185,7 @@ export function MentionPicker({
         const label = getMentionLabel(user);
         const tooltip = [label, user.departmentName, user.jobTitle].filter(Boolean).join(" · ");
         return (
-          <span key={user.id ?? label} className="mention-selected-chip" title={tooltip}>
+          <span key={user.id ?? label} className="mention-selected-chip" data-tooltip={tooltip}>
             <Avatar name={label} seed={user.username || label} size={18} />
             <span className="mention-selected-name">@{label}</span>
             {onRemove ? (

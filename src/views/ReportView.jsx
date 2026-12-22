@@ -1243,7 +1243,7 @@ export function ReportView({
                     <div className="segmented" role="tablist" aria-label="月报表格样式">
                       <button
                         type="button"
-                        title="按周拆列（月报考核表）"
+                        data-tooltip="按周拆列（月报考核表）"
                         className={`segmented-item ${excelLayout === "assessment" ? "active" : ""}`}
                         onClick={() => setExcelLayout("assessment")}
                       >

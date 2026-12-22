@@ -216,7 +216,7 @@ export function AnalyticsPanel({
                             <div className="leader-highlight-head">
                               <div className="leader-highlight-name-wrap">
                                 <span className="leader-dot" />
-                                <span className="leader-highlight-name" title={h.name}>{h.name}</span>
+                                <span className="leader-highlight-name" data-tooltip={h.name}>{h.name}</span>
                                 {h.projectName ? <span className="badge badge-neutral">{h.projectName}</span> : null}
                               </div>
                               <span className="leader-highlight-owner tabular">

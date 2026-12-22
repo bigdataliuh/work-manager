@@ -483,13 +483,37 @@ function isTooltipIgnorableElement(el) {
   return tag === "IFRAME" || tag === "HEAD" || tag === "TITLE" || tag === "HTML" || tag === "BODY";
 }
 
+function migrateNativeTitleAttr(el) {
+  if (!el || el.nodeType !== 1 || isTooltipIgnorableElement(el)) return;
+  if (!el.hasAttribute("title")) return;
+  const val = String(el.getAttribute("title") || "").trim();
+  el.removeAttribute("title");
+  if (val) {
+    el.setAttribute("data-tooltip", val);
+    if ((el.tagName === "BUTTON" || el.tagName === "A") && !el.hasAttribute("aria-label") && !(el.textContent || "").trim()) {
+      el.setAttribute("aria-label", val);
+    }
+  }
+}
+
+function sweepNativeTitles(root) {
+  if (!root || root.nodeType !== 1) return;
+  migrateNativeTitleAttr(root);
+  if (typeof root.querySelectorAll === "function") {
+    const nodes = root.querySelectorAll("[title]");
+    for (let i = 0; i < nodes.length; i += 1) {
+      migrateNativeTitleAttr(nodes[i]);
+    }
+  }
+}
+
 function findTooltipHost(startNode) {
   let cursor = startNode && startNode.nodeType === 1 ? startNode : startNode?.parentElement;
   while (cursor && cursor.nodeType === 1) {
     if (!isTooltipIgnorableElement(cursor)) {
-      const rawTitle = cursor.getAttribute("title");
+      if (cursor.hasAttribute("title")) migrateNativeTitleAttr(cursor);
       const rawData = cursor.getAttribute("data-tooltip");
-      if ((rawTitle && rawTitle.trim()) || (rawData && rawData.trim())) {
+      if (rawData && rawData.trim()) {
         return cursor;
       }
     }
@@ -505,22 +529,47 @@ function isElementTruncated(el) {
 
 /**
  * Global Linear/Feishu-style tooltip layer replacing all OS-native browser `title` boxes.
- * Renders via portal on document.body (never clipped by overflow:hidden sidebars/tables),
- * supports smart top/bottom flip, viewport clamping, warm-up hover glide, and ellipsis detection.
+ * Reads `data-tooltip` (+ optional `data-tooltip-kbd` / `data-tooltip-pos`), and proactively
+ * migrates any stray native `title` attributes before pointer hover so Chromium never renders
+ * OS-native white tooltip rectangles.
  */
 export function PlatformTooltip() {
-  const [tip, setTip] = useState(null); // { host, text }
-  const [layout, setLayout] = useState(null); // { top, left, placement, arrowX }
+  const [tip, setTip] = useState(null); // { host, text, kbd, preferredPos }
+  const [layout, setLayout] = useState(null); // { top, left, placement, arrowOffset }
   const tipRef = useRef(null);
   const activeHostRef = useRef(null);
-  const suppressedRef = useRef([]); // [{ el, originalTitle }]
   const showTimerRef = useRef(null);
   const lastHiddenAtRef = useRef(0);
   const lastTouchAtRef = useRef(0);
-  const observerRef = useRef(null);
+  const hostObserverRef = useRef(null);
 
   useEffect(() => {
-    if (typeof document === "undefined") return undefined;
+    if (typeof document === "undefined" || !document.body) return undefined;
+
+    // Proactively strip any stray native `title` attributes at mount and on DOM mutations
+    // so Chromium's hit-tester NEVER caches a native tooltip before mouseover fires.
+    sweepNativeTitles(document.body);
+    let globalObserver = null;
+    if (typeof MutationObserver === "function") {
+      globalObserver = new MutationObserver((mutations) => {
+        for (const m of mutations) {
+          if (m.type === "attributes" && m.attributeName === "title") {
+            migrateNativeTitleAttr(m.target);
+          } else if (m.type === "childList" && m.addedNodes.length) {
+            for (let i = 0; i < m.addedNodes.length; i += 1) {
+              const node = m.addedNodes[i];
+              if (node && node.nodeType === 1) sweepNativeTitles(node);
+            }
+          }
+        }
+      });
+      globalObserver.observe(document.body, {
+        subtree: true,
+        childList: true,
+        attributes: true,
+        attributeFilter: ["title"]
+      });
+    }
 
     function clearShowTimer() {
       if (showTimerRef.current !== null) {
@@ -529,31 +578,17 @@ export function PlatformTooltip() {
       }
     }
 
-    function disconnectObserver() {
-      if (observerRef.current) {
-        observerRef.current.disconnect();
-        observerRef.current = null;
+    function disconnectHostObserver() {
+      if (hostObserverRef.current) {
+        hostObserverRef.current.disconnect();
+        hostObserverRef.current = null;
       }
     }
 
-    function restoreSuppressedTitles() {
-      const list = suppressedRef.current;
-      if (!list.length) return;
-      suppressedRef.current = [];
-      for (const entry of list) {
-        if (entry.el && entry.el.isConnected && !entry.el.hasAttribute("title")) {
-          entry.el.setAttribute("title", entry.originalTitle);
-        }
-      }
-    }
-
-    function hideTooltip({ restoreTitles = true, markWarm = true } = {}) {
+    function hideTooltip({ markWarm = true, clearHost = true } = {}) {
       clearShowTimer();
-      disconnectObserver();
-      if (restoreTitles) {
-        activeHostRef.current = null;
-        restoreSuppressedTitles();
-      }
+      disconnectHostObserver();
+      if (clearHost) activeHostRef.current = null;
       setTip((prev) => {
         if (prev && markWarm) lastHiddenAtRef.current = Date.now();
         return null;
@@ -561,93 +596,70 @@ export function PlatformTooltip() {
       setLayout(null);
     }
 
-    function suppressNativeTitlesChain(host) {
-      const suppressed = [];
-      let cursor = host;
-      while (cursor && cursor.nodeType === 1 && cursor !== document.body) {
-        if (!isTooltipIgnorableElement(cursor) && cursor.hasAttribute("title")) {
-          const val = cursor.getAttribute("title");
-          if (val && val.trim()) {
-            suppressed.push({ el: cursor, originalTitle: val });
-            cursor.removeAttribute("title");
-          }
-        }
-        cursor = cursor.parentElement;
-      }
-      suppressedRef.current = suppressed;
-    }
-
-    function shouldDisplayForHost(host, text) {
+    function shouldDisplayForHost(host, text, kbd) {
       if (!text) return false;
       const ownText = (host.textContent || "").trim();
-      // For pure ellipsis text labels where tooltip repeats the exact text, only show when truncated
-      if (ownText && ownText === text && !text.includes("\n") && !host.hasAttribute("data-tooltip-always")) {
+      // For pure ellipsis text labels where tooltip repeats the exact visible text without shortcut, only show when truncated
+      if (!kbd && ownText && ownText === text && !text.includes("\n") && !host.hasAttribute("data-tooltip-always")) {
         return isElementTruncated(host);
       }
       return true;
     }
 
+    function readHostPayload(host) {
+      if (host.hasAttribute("title")) migrateNativeTitleAttr(host);
+      const text = String(host.getAttribute("data-tooltip") || "").trim();
+      const kbd = String(host.getAttribute("data-tooltip-kbd") || "").trim();
+      const preferredPos = String(host.getAttribute("data-tooltip-pos") || "").trim();
+      return { text, kbd, preferredPos };
+    }
+
     function activateHost(host, { viaKeyboard = false } = {}) {
       if (activeHostRef.current === host) return;
-      hideTooltip({ restoreTitles: true, markWarm: false });
+      hideTooltip({ markWarm: false, clearHost: true });
 
-      const rawTitle = host.getAttribute("title");
-      const rawData = host.getAttribute("data-tooltip");
-      const text = String((rawTitle && rawTitle.trim()) || (rawData && rawData.trim()) || "").trim();
+      const { text, kbd } = readHostPayload(host);
       if (!text) return;
 
       activeHostRef.current = host;
-      suppressNativeTitlesChain(host);
 
       if (typeof MutationObserver === "function") {
         const obs = new MutationObserver(() => {
           if (activeHostRef.current !== host || !host.isConnected) return;
-          const nextTitle = host.getAttribute("title");
-          if (nextTitle && nextTitle.trim()) {
-            const entry = suppressedRef.current.find((item) => item.el === host);
-            if (entry) entry.originalTitle = nextTitle;
-            else suppressedRef.current.push({ el: host, originalTitle: nextTitle });
-            host.removeAttribute("title");
-            const clean = nextTitle.trim();
-            if (shouldDisplayForHost(host, clean)) {
-              setTip((prev) => (prev && prev.host === host ? { host, text: clean } : prev));
-            } else {
-              setTip(null);
-            }
-          } else if (host.hasAttribute("data-tooltip")) {
-            const clean = String(host.getAttribute("data-tooltip") || "").trim();
-            if (clean && shouldDisplayForHost(host, clean)) {
-              setTip((prev) => (prev && prev.host === host ? { host, text: clean } : prev));
-            } else {
-              setTip(null);
-            }
+          const next = readHostPayload(host);
+          if (next.text && shouldDisplayForHost(host, next.text, next.kbd)) {
+            setTip((prev) => (prev && prev.host === host ? { host, ...next } : prev));
+          } else {
+            setTip(null);
           }
         });
-        obs.observe(host, { attributes: true, attributeFilter: ["title", "data-tooltip"] });
-        observerRef.current = obs;
+        obs.observe(host, { attributes: true, attributeFilter: ["data-tooltip", "data-tooltip-kbd", "data-tooltip-pos", "title"] });
+        hostObserverRef.current = obs;
       }
 
-      if (!shouldDisplayForHost(host, text)) return;
+      if (!shouldDisplayForHost(host, text, kbd)) return;
 
       const isWarm = Date.now() - lastHiddenAtRef.current < 360;
-      const delay = viaKeyboard ? 110 : (isWarm ? 55 : 210);
+      const delay = viaKeyboard ? 100 : (isWarm ? 50 : 200);
       showTimerRef.current = window.setTimeout(() => {
         showTimerRef.current = null;
         if (activeHostRef.current !== host || !host.isConnected) return;
-        setTip({ host, text });
+        const fresh = readHostPayload(host);
+        if (!fresh.text || !shouldDisplayForHost(host, fresh.text, fresh.kbd)) return;
+        setTip({ host, ...fresh });
       }, delay);
     }
 
     function onTouchStart() {
       lastTouchAtRef.current = Date.now();
-      hideTooltip({ restoreTitles: true, markWarm: false });
+      hideTooltip({ markWarm: false, clearHost: true });
     }
 
     function onMouseOver(event) {
       if (Date.now() - lastTouchAtRef.current < 800) return;
       const host = findTooltipHost(event.target);
       if (!host) {
-        if (activeHostRef.current) hideTooltip({ restoreTitles: true, markWarm: true });
+        if (activeHostRef.current) hideTooltip({ markWarm: true, clearHost: true });
         return;
       }
       activateHost(host, { viaKeyboard: false });
@@ -658,7 +670,7 @@ export function PlatformTooltip() {
       if (!host) return;
       const related = event.relatedTarget;
       if (related && related instanceof Node && host.contains(related)) return;
-      hideTooltip({ restoreTitles: true, markWarm: true });
+      hideTooltip({ markWarm: true, clearHost: true });
     }
 
     function onFocusIn(event) {
@@ -677,21 +689,20 @@ export function PlatformTooltip() {
     }
 
     function onFocusOut() {
-      if (activeHostRef.current) hideTooltip({ restoreTitles: true, markWarm: false });
+      if (activeHostRef.current) hideTooltip({ markWarm: false, clearHost: true });
     }
 
     function onPointerDown() {
-      // Dismiss visual tooltip immediately on click, keeping native title suppressed until pointer leaves
-      hideTooltip({ restoreTitles: false, markWarm: false });
+      hideTooltip({ markWarm: false, clearHost: false });
     }
 
     function onScrollOrResize() {
-      if (activeHostRef.current) hideTooltip({ restoreTitles: true, markWarm: false });
+      if (activeHostRef.current) hideTooltip({ markWarm: false, clearHost: true });
     }
 
     function onKeyDown(event) {
       if (event.key === "Escape" && activeHostRef.current) {
-        hideTooltip({ restoreTitles: true, markWarm: false });
+        hideTooltip({ markWarm: false, clearHost: true });
       }
     }
 
@@ -707,7 +718,8 @@ export function PlatformTooltip() {
     window.addEventListener("keydown", onKeyDown, true);
 
     return () => {
-      hideTooltip({ restoreTitles: true, markWarm: false });
+      globalObserver?.disconnect();
+      hideTooltip({ markWarm: false, clearHost: true });
       document.removeEventListener("touchstart", onTouchStart, true);
       document.removeEventListener("mouseover", onMouseOver, true);
       document.removeEventListener("mouseout", onMouseOut, true);
@@ -739,6 +751,15 @@ export function PlatformTooltip() {
     const vh = window.innerHeight;
     const gap = 8;
 
+    if (tip.preferredPos === "right" && hostRect.right + tipRect.width + gap <= vw - 8) {
+      const left = hostRect.right + gap;
+      const anchorCenterY = hostRect.top + hostRect.height / 2;
+      const top = Math.min(Math.max(8, anchorCenterY - tipRect.height / 2), Math.max(8, vh - tipRect.height - 8));
+      const arrowY = Math.min(Math.max(10, anchorCenterY - top), Math.max(10, tipRect.height - 10));
+      setLayout({ top, left, placement: "right", arrowOffset: arrowY });
+      return;
+    }
+
     let placement = "top";
     let top = hostRect.top - tipRect.height - gap;
     if (top < 8 && hostRect.bottom + tipRect.height + gap <= vh - 8) {
@@ -754,13 +775,14 @@ export function PlatformTooltip() {
     left = Math.min(Math.max(10, left), maxLeft);
     const arrowX = Math.min(Math.max(12, anchorCenterX - left), Math.max(12, tipRect.width - 12));
 
-    setLayout({ top, left, placement, arrowX });
+    setLayout({ top, left, placement, arrowOffset: arrowX });
   }, [tip]);
 
   if (!tip || typeof document === "undefined") return null;
 
   const parsed = parseTooltipContent(tip.text);
   if (!parsed.lines.length) return null;
+  const shortcut = tip.kbd || parsed.shortcut;
 
   return createPortal(
     <div
@@ -770,7 +792,9 @@ export function PlatformTooltip() {
       style={layout ? {
         top: `${layout.top}px`,
         left: `${layout.left}px`,
-        "--ptip-arrow-x": `${layout.arrowX}px`
+        ...(layout.placement === "right"
+          ? { "--ptip-arrow-y": `${layout.arrowOffset}px` }
+          : { "--ptip-arrow-x": `${layout.arrowOffset}px` })
       } : {
         top: "-9999px",
         left: "-9999px"
@@ -780,7 +804,7 @@ export function PlatformTooltip() {
         {parsed.lines.length === 1 ? (
           <span className="ptip-line-main">
             <span>{parsed.lines[0]}</span>
-            {parsed.shortcut ? <span className="ptip-kbd">{parsed.shortcut}</span> : null}
+            {shortcut ? <span className="ptip-kbd">{shortcut}</span> : null}
           </span>
         ) : (
           parsed.lines.map((line, idx) => (

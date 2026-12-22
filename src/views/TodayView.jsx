@@ -428,7 +428,7 @@ export function TodayView({
                             <button
                               type="button"
                               className="btn btn-ghost btn-sm"
-                              title="直接标为已完成"
+                              data-tooltip="直接标为已完成"
                               onClick={() => onUpdateDeferralStatus?.(task.id, day, rawIndex, "done")}
                             >
                               <Icon.Check size={12} /> 完成
@@ -443,7 +443,7 @@ export function TodayView({
                             <button
                               type="button"
                               className="btn btn-ghost btn-icon btn-sm"
-                              title="取消该计划"
+                              data-tooltip="取消该计划"
                               aria-label="取消该计划"
                               onClick={() => onUpdateDeferralStatus?.(task.id, day, rawIndex, "canceled")}
                             >
@@ -491,7 +491,7 @@ export function TodayView({
                         <button
                           type="button"
                           className={`quick-add-tool-btn ${listening ? "mic-recording" : ""}`}
-                          title={listening ? "停止语音输入" : "语音输入"}
+                          data-tooltip={listening ? "停止语音输入" : "语音输入"}
                           aria-label={listening ? "停止语音输入" : "语音输入"}
                           onClick={toggleVoiceCapture}
                         >
@@ -592,7 +592,7 @@ export function TodayView({
                             <div className="inbox-row-title-line">
                               <div
                                 className={`plan-row-title ${item.done ? "done" : ""} ${!readOnly ? "clickable-text" : ""}`}
-                                title={!readOnly ? "点击直接修改文字" : undefined}
+                                data-tooltip={!readOnly ? "点击直接修改文字" : undefined}
                                 onClick={() => !readOnly && startEditInbox(item)}
                               >
                                 {item.text}
@@ -600,7 +600,7 @@ export function TodayView({
                               {dayBadge ? (
                                 <span
                                   className={`inbox-day-tag tabular ${dayBadge.overdue && !item.done ? "overdue" : ""}`}
-                                  title={`计划日期：${item.day}`}
+                                  data-tooltip={`计划日期：${item.day}`}
                                 >
                                   {dayBadge.label}
                                 </span>
@@ -613,7 +613,7 @@ export function TodayView({
                             <button
                               type="button"
                               className="btn btn-ghost btn-icon btn-sm"
-                              title="修改文字"
+                              data-tooltip="修改文字"
                               aria-label="修改今日小事"
                               onClick={() => startEditInbox(item)}
                             >
@@ -623,7 +623,7 @@ export function TodayView({
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-sm"
-                                title="升级为可跨天排期的正式任务"
+                                data-tooltip="升级为可跨天排期的正式任务"
                                 onClick={() => onConvertInboxToTask?.(item)}
                               >
                                 转正式任务
@@ -726,7 +726,7 @@ export function TodayView({
                                   <button
                                     type="button"
                                     className="btn btn-success btn-sm"
-                                    title="今日已完成，一键完结归档该任务"
+                                    data-tooltip="今日已完成，一键完结归档该任务"
                                     onClick={() => onArchiveTask?.(task.id)}
                                   >
                                     <Icon.Archive size={12} /> 完结归档
@@ -735,7 +735,7 @@ export function TodayView({
                                   <button
                                     type="button"
                                     className="btn btn-ghost btn-sm"
-                                    title="顺延到明天"
+                                    data-tooltip="顺延到明天"
                                     onClick={() => onDeferItemToDay(task.id, todayKey, 0, shiftDayKey(todayKey, 1), "deferred_tomorrow", { visibleIndex: true })}
                                   >
                                     <Icon.ArrowRight size={13} /> 明天
@@ -744,7 +744,7 @@ export function TodayView({
                                 <button
                                   type="button"
                                   className="btn btn-ghost btn-sm"
-                                  title="拆分今日步骤或编辑备注"
+                                  data-tooltip="拆分今日步骤或编辑备注"
                                   onClick={() => onOpenPlanDrawer(task.id, todayKey)}
                                 >
                                   <Icon.Edit size={13} />
@@ -779,7 +779,7 @@ export function TodayView({
                                 <button
                                   type="button"
                                   className="btn btn-success btn-sm"
-                                  title="今日计划已全部完成，一键完结归档该任务"
+                                  data-tooltip="今日计划已全部完成，一键完结归档该任务"
                                   onClick={() => onArchiveTask?.(task.id)}
                                 >
                                   <Icon.Archive size={12} /> 完结归档
@@ -810,7 +810,7 @@ export function TodayView({
                             </button>
                             <div
                               className={`plan-row-copy ${!readOnly ? "clickable-text" : ""}`}
-                              title={!readOnly ? "点击编辑今日计划与备注" : undefined}
+                              data-tooltip={!readOnly ? "点击编辑今日计划与备注" : undefined}
                               onClick={() => !readOnly && onOpenPlanDrawer(task.id, todayKey)}
                             >
                               <div className={`plan-row-title ${item.done ? "done" : ""}`}>
@@ -828,7 +828,7 @@ export function TodayView({
                                 <button
                                   type="button"
                                   className="btn btn-ghost btn-sm"
-                                  title="顺延到明天"
+                                  data-tooltip="顺延到明天"
                                   onClick={() => onDeferItemToDay(task.id, todayKey, index, shiftDayKey(todayKey, 1), "deferred_tomorrow", { visibleIndex: true })}
                                 >
                                   <Icon.ArrowRight size={13} /> 明天

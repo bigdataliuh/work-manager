@@ -9609,9 +9609,13 @@ textarea:focus-visible,
   transform: translateY(-3px) scale(0.98);
 }
 
+.ptip.ptip-right {
+  transform: translateX(-3px) scale(0.98);
+}
+
 .ptip.is-ready {
   opacity: 1;
-  transform: translateY(0) scale(1);
+  transform: translate(0, 0) scale(1);
 }
 
 :root[data-theme="dark"] .ptip {
@@ -9688,6 +9692,15 @@ textarea:focus-visible,
   border-top: 1px solid rgba(255, 255, 255, 0.08);
 }
 
+.ptip-right .ptip-arrow {
+  left: -4px;
+  top: var(--ptip-arrow-y, 50%);
+  margin-left: 0;
+  margin-top: -4px;
+  border-left: 1px solid rgba(255, 255, 255, 0.08);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
 :root[data-theme="dark"] .ptip-top .ptip-arrow {
   border-right-color: rgba(255, 255, 255, 0.14);
   border-bottom-color: rgba(255, 255, 255, 0.14);
@@ -9696,6 +9709,11 @@ textarea:focus-visible,
 :root[data-theme="dark"] .ptip-bottom .ptip-arrow {
   border-left-color: rgba(255, 255, 255, 0.14);
   border-top-color: rgba(255, 255, 255, 0.14);
+}
+
+:root[data-theme="dark"] .ptip-right .ptip-arrow {
+  border-left-color: rgba(255, 255, 255, 0.14);
+  border-bottom-color: rgba(255, 255, 255, 0.14);
 }
 
 @media (prefers-reduced-motion: reduce) {

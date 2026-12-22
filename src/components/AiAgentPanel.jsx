@@ -80,7 +80,7 @@ function renderInlineSegments(text, taskLookup, onOpenTask, keyPrefix) {
             key={key}
             type="button"
             className="agent-task-link"
-            title="点击查看任务详情"
+            data-tooltip="点击查看任务详情"
             onClick={() => onOpenTask(matchedTask)}
           >
             {part}
@@ -1255,7 +1255,7 @@ export function AiAgentPanel({
               if (!historyOpen) refreshConversations();
             }}
             aria-expanded={historyOpen}
-            title="切换历史会话"
+            data-tooltip="切换历史会话"
           >
             <span className="agent-title-text">{conversationTitle || "新会话"}</span>
             <Icon.ChevronDown size={14} className={`agent-title-chevron ${historyOpen ? "open" : ""}`} />
@@ -1296,7 +1296,7 @@ export function AiAgentPanel({
                       <button
                         type="button"
                         className="agent-history-del"
-                        title="删除此会话"
+                        data-tooltip="删除此会话"
                         aria-label="删除此会话"
                         onClick={(e) => handleDeleteConversation(e, conv.id)}
                       >
@@ -1314,7 +1314,7 @@ export function AiAgentPanel({
           <button
             type="button"
             className="btn btn-ghost btn-icon btn-sm"
-            title="开启新会话"
+            data-tooltip="开启新会话"
             aria-label="开启新会话"
             disabled={!conversationId && messages.length === 0 && !streaming}
             onClick={handleNewConversation}
@@ -1324,7 +1324,7 @@ export function AiAgentPanel({
           <button
             type="button"
             className="btn btn-ghost btn-icon btn-sm"
-            title="收起智能体 (Esc)"
+            data-tooltip="收起智能体 (Esc)"
             aria-label="收起智能体"
             onClick={onClose}
           >
@@ -1482,7 +1482,7 @@ export function AiAgentPanel({
         <button
           type="button"
           className="agent-scroll-down"
-          title="回到底部"
+          data-tooltip="回到底部"
           aria-label="回到底部"
           onClick={() => scrollToBottom("smooth")}
         >
@@ -1508,7 +1508,7 @@ export function AiAgentPanel({
               <button
                 type="button"
                 className={`agent-icon-btn ${listening ? "mic-recording" : ""}`}
-                title={listening ? "停止语音输入" : "语音输入"}
+                data-tooltip={listening ? "停止语音输入" : "语音输入"}
                 aria-label={listening ? "停止语音输入" : "语音输入"}
                 disabled={aiUnavailable || streaming}
                 onClick={toggleVoice}
@@ -1520,7 +1520,7 @@ export function AiAgentPanel({
               <button
                 type="button"
                 className="agent-send-btn stop"
-                title="停止生成"
+                data-tooltip="停止生成"
                 aria-label="停止生成"
                 onClick={abortActiveStream}
               >
@@ -1530,7 +1530,7 @@ export function AiAgentPanel({
               <button
                 type="button"
                 className="agent-send-btn"
-                title="发送 (Enter)"
+                data-tooltip="发送 (Enter)"
                 aria-label="发送"
                 disabled={aiUnavailable || loadingConv || !inputText.trim()}
                 onClick={() => sendMessage()}

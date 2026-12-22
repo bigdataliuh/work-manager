@@ -1240,6 +1240,18 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
       assert.equal(/<select\b/.test(codeNoComments), false, `${rel} should use CustomSelect instead of native <select>`);
       assert.equal(/type="checkbox"|type="radio"|type="date"|type="time"/.test(codeNoComments), false, `${rel} should use FormControls instead of native OS inputs`);
       assert.equal(code.includes("大部门"), false, `${rel} should not contain awkward 大部门 copy`);
+      if (file.endsWith(".jsx")) {
+        const lines = codeNoComments.split("\n");
+        for (let i = 0; i < lines.length; i += 1) {
+          const idx = lines[i].search(/\btitle=/);
+          if (idx < 0) continue;
+          const before = `${lines.slice(Math.max(0, i - 14), i).join("\n")}\n${lines[i].slice(0, idx)}`;
+          const ltMatches = [...before.matchAll(/<([A-Za-z][A-Za-z0-9.]*)\b/g)];
+          const tag = ltMatches.length ? ltMatches[ltMatches.length - 1][1] : "";
+          const isNativeHtmlTooltip = Boolean(tag && tag[0] === tag[0].toLowerCase() && tag !== "iframe");
+          assert.equal(isNativeHtmlTooltip, false, `${rel}:${i + 1} <${tag}> should use data-tooltip instead of native HTML title=`);
+        }
+      }
     }
     for (const file of walkFiles(path.resolve("server"))) {
       const code = fs.readFileSync(file, "utf8");

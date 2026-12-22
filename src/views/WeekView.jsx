@@ -131,7 +131,7 @@ const WeekTaskRow = React.memo(function WeekTaskRow({
                   key={`${task.id}-${day}-${index}`}
                   className={`week-plan-pill ${item.done ? "done" : ""} ${item.status === "waiting" ? "waiting" : ""}`}
                   draggable={!readOnly}
-                  title={`${label}${item.content && item.title ? `\n${item.content}` : ""}${readOnly ? "" : "\n拖拽可改期 · 点击打开详情"}`}
+                  data-tooltip={`${label}${item.content && item.title ? `\n${item.content}` : ""}${readOnly ? "" : "\n拖拽可改期 · 点击打开详情"}`}
                   onDragStart={(event) => {
                     if (readOnly) return;
                     event.stopPropagation();
@@ -353,7 +353,7 @@ const WeekCollabRow = React.memo(function WeekCollabRow({
           <div
             key={day}
             className={`week-day-cell ${isTodayCell ? "today" : ""}`}
-            title={items?.length ? "点击打开协同共编抽屉" : "点击查看或补充协同排期"}
+            data-tooltip={items?.length ? "点击打开协同共编抽屉" : "点击查看或补充协同排期"}
             onClick={() => openTarget(day)}
           >
             {isDeadlineCell ? (
@@ -368,7 +368,7 @@ const WeekCollabRow = React.memo(function WeekCollabRow({
                 <div
                   key={`${task.workspaceUser?.id || ""}-${task.id}-${day}-${index}`}
                   className={`week-plan-pill ${item.done ? "done" : ""} ${item.status === "waiting" ? "waiting" : ""}`}
-                  title={`${label}${item.content && item.title ? `\n${item.content}` : ""}\n来自 ${ownerLabel} · 点击打开协同详情`}
+                  data-tooltip={`${label}${item.content && item.title ? `\n${item.content}` : ""}\n来自 ${ownerLabel} · 点击打开协同详情`}
                   onClick={(event) => {
                     event.stopPropagation();
                     openTarget(day);
@@ -675,7 +675,7 @@ export function WeekView({
               type="button"
               className={`segmented-item ${workdaysOnly ? "active" : ""}`}
               aria-pressed={workdaysOnly}
-              title="仅展示周一至周五"
+              data-tooltip="仅展示周一至周五"
               onClick={() => updateWorkdaysOnly(true)}
             >
               工作日
@@ -684,7 +684,7 @@ export function WeekView({
               type="button"
               className={`segmented-item ${!workdaysOnly ? "active" : ""}`}
               aria-pressed={!workdaysOnly}
-              title="展示周一至周日完整七天"
+              data-tooltip="展示周一至周日完整七天"
               onClick={() => updateWorkdaysOnly(false)}
             >
               七天
@@ -771,7 +771,7 @@ export function WeekView({
                       type="button"
                       className="btn btn-ghost btn-sm"
                       style={{ height: 22, padding: "0 6px", fontSize: 11 }}
-                      title="收起今日小事"
+                      data-tooltip="收起今日小事"
                       onClick={toggleInboxCollapsed}
                     >
                       收起
@@ -822,7 +822,7 @@ export function WeekView({
                           key={item.id}
                           className={`week-inbox-pill ${item.done ? "done" : ""}`}
                           draggable={!readOnly && !isEditing}
-                          title={readOnly ? item.text : `${item.text}\n拖拽可改期 · 点击文字修改`}
+                          data-tooltip={readOnly ? item.text : `${item.text}\n拖拽可改期 · 点击文字修改`}
                           onDragStart={(event) => {
                             if (readOnly || isEditing) return;
                             event.stopPropagation();
@@ -884,7 +884,7 @@ export function WeekView({
                                     <button
                                       type="button"
                                       className="week-inbox-action-btn"
-                                      title="转为正式任务（支持跨天排期与协作）"
+                                      data-tooltip="转为正式任务（支持跨天排期与协作）"
                                       aria-label="转为正式任务"
                                       onClick={() => onConvertInboxToTask(item)}
                                     >
@@ -895,7 +895,7 @@ export function WeekView({
                                     <button
                                       type="button"
                                       className="week-inbox-action-btn danger"
-                                      title="删除小事"
+                                      data-tooltip="删除小事"
                                       aria-label="删除小事"
                                       onClick={() => onDeleteInboxItem(item.id)}
                                     >
