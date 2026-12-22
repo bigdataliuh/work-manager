@@ -2503,11 +2503,16 @@ textarea:focus-visible,
   display: flex;
   flex-direction: column;
   gap: 10px;
-  max-height: calc(100dvh - 230px);
+  max-height: calc(100dvh - 200px);
   overflow-y: auto;
 }
 
+.report-picker-body > * {
+  flex-shrink: 0;
+}
+
 .report-picker-proj-box {
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--surface-subtle);
@@ -10284,6 +10289,7 @@ textarea:focus-visible,
   padding-right: 2px;
 }
 .kb-batch-item {
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   gap: 8px;
