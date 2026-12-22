@@ -16,10 +16,12 @@ import {
   buildReportPolishSystemPrompt,
   compactTableRowsForAi,
   extractJsonFromText,
+  resolveModelForTier,
   validateSafeAiBaseUrl
 } from "../server/ai-service.js";
 import {
   applyProposalOperationsToState,
+  applyProposalOverrides,
   buildAgentSystemPrompt,
   buildAgentToolDefinitions,
   createStreamRoundAccumulator
@@ -33,6 +35,7 @@ import {
 } from "../server/bailian-kb-client.js";
 import { parseMultipartKbUpload } from "../server/kb-multipart.js";
 import {
+  extractKbPlainTextForAi,
   getKbPreviewKind,
   parseCsvBuffer,
   parseDocxBuffer,
@@ -1478,6 +1481,114 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     ]) {
       const uiSrc = fs.readFileSync(path.resolve(uiFile), "utf8");
       assert.equal(/百炼|阿里云|DashScope|通义/.test(uiSrc), false, `${uiFile} should not expose vendor names`);
+    }
+  });
+
+  test("dual-model tiered routing, wide-mode prompt, proposal inline overrides, and temporary attachment text extraction work cleanly", async () => {
+    // 1. Dual-model tiered routing & symmetrical fallback
+    assert.deepEqual(
+      resolveModelForTier({ model: "qwen4-max", fastModel: "qwen3.8-flash" }, "primary"),
+      { model: "qwen4-max", fallbackModel: "qwen3.8-flash", tier: "primary" }
+    );
+    assert.deepEqual(
+      resolveModelForTier({ model: "qwen4-max", fastModel: "qwen3.8-flash" }, "fast"),
+      { model: "qwen3.8-flash", fallbackModel: "qwen4-max", tier: "fast" }
+    );
+    assert.deepEqual(
+      resolveModelForTier({ model: "qwen4-max", fastModel: "" }, "fast"),
+      { model: "qwen4-max", fallbackModel: "", tier: "primary" }
+    );
+    assert.deepEqual(
+      resolveModelForTier({ model: "qwen4-max", fastModel: "qwen4-max" }, "fast"),
+      { model: "qwen4-max", fallbackModel: "", tier: "primary" }
+    );
+
+    // 2. Wide mode & attachment guidance in agent system prompt
+    const basePromptOpts = {
+      actor: { id: 10, displayName: "刘昊", username: "liuhao", departmentName: "数智拓展部", role: "member" },
+      todayKey: "2026-12-22",
+      weekdayName: "二",
+      hhmm: "11:00",
+      weekStart: "2026-12-21",
+      weekEnd: "2026-12-27",
+      currentView: "today"
+    };
+    const narrowPrompt = buildAgentSystemPrompt({ ...basePromptOpts, isWideMode: false, hasAttachments: false });
+    const widePrompt = buildAgentSystemPrompt({ ...basePromptOpts, isWideMode: true, hasAttachments: true });
+    assert.match(narrowPrompt, /禁止使用 Markdown 表格/);
+    assert.match(widePrompt, /宽屏阅读模式/);
+    assert.match(widePrompt, /可使用简洁的 Markdown 表格/);
+    assert.match(widePrompt, /临时参考文件正文/);
+
+    // 3. Proposal inline overrides sanitize Markdown, normalize @mentions, and validate dates/priorities
+    const mentionUsers = [{ username: "zhangsan", displayName: "张三" }];
+    const dtProposal = {
+      id: "p1",
+      type: "push_dingtalk",
+      payload: { webhookId: 1, title: "日报", text: "原文" }
+    };
+    const dtEdited = applyProposalOverrides(dtProposal, {
+      title: "## 今日进展",
+      text: "**完成项**\n- 接口联调"
+    });
+    assert.equal(dtEdited.payload.title, "今日进展");
+    assert.equal(dtEdited.payload.text, "完成项\n· 接口联调");
+    assert.equal(dtProposal.payload.title, "日报"); // immutable
+
+    const createProposal = {
+      id: "p2",
+      type: "create_items",
+      payload: {
+        mode: "task",
+        items: [{ name: "初版任务", priority: "中", deadlineDate: "2026-12-25" }]
+      }
+    };
+    const createEdited = applyProposalOverrides(createProposal, {
+      items: {
+        0: { name: "请 @zhangsan 复核方案", priority: "高", deadlineDate: "2026-12-30" }
+      }
+    }, mentionUsers);
+    assert.equal(createEdited.payload.items[0].name, "请 @张三 复核方案");
+    assert.equal(createEdited.payload.items[0].priority, "高");
+    assert.equal(createEdited.payload.items[0].deadlineDate, "2026-12-30");
+
+    // Invalid priority/date should be ignored rather than corrupting state
+    const createBad = applyProposalOverrides(createProposal, {
+      items: { 0: { priority: "超高", deadlineDate: "not-a-date" } }
+    });
+    assert.equal(createBad.payload.items[0].priority, "中");
+    assert.equal(createBad.payload.items[0].deadlineDate, "2026-12-25");
+
+    // Workspace update overrides (reschedule_plan + add_daily_plan + add_comment)
+    const wsProposal = {
+      id: "p3",
+      type: "update_workspace",
+      payload: {
+        operations: [
+          { op: "reschedule_plan", taskId: "t1", fromDay: "2026-12-22", toDay: "2026-12-23" },
+          { op: "add_comment", taskId: "t1", content: "原评论" }
+        ]
+      }
+    };
+    const wsEdited = applyProposalOverrides(wsProposal, {
+      operations: {
+        0: { toDay: "2026-12-26" },
+        1: { content: "请 @zhangsan 确认排期" }
+      }
+    }, mentionUsers);
+    assert.equal(wsEdited.payload.operations[0].toDay, "2026-12-26");
+    assert.equal(wsEdited.payload.operations[1].content, "请 @张三 确认排期");
+
+    // 4. Temporary attachment plain-text extraction works cleanly on UTF-8 markdown & cleans up
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wm-att-"));
+    try {
+      const mdPath = path.join(tmpDir, "meeting.md");
+      fs.writeFileSync(mdPath, "# 周例会纪要\n\n1. 本周五完成接口压测\n2. 下周一正式上线\n", "utf8");
+      const extracted = await extractKbPlainTextForAi(mdPath, { fileExt: ".md", mimeType: "text/markdown", maxChars: 2000 });
+      assert.match(extracted, /周例会纪要/);
+      assert.match(extracted, /接口压测/);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

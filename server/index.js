@@ -1,5 +1,6 @@
 import "dotenv/config";
 import fsPromises from "node:fs/promises";
+import path from "node:path";
 import cors from "cors";
 import express from "express";
 
@@ -41,6 +42,7 @@ import {
   getAdminAiConfigView,
   getUserAiStatus,
   listProviderModels,
+  recordAiUsage,
   saveAiConfig,
   testAiConnection
 } from "./ai-service.js";
@@ -50,6 +52,7 @@ import {
   getAgentConversation,
   listAgentConversations,
   rejectAgentProposal,
+  renameAgentConversation,
   runAgentChatStream
 } from "./ai-agent.js";
 import { ensureActivitySchema, listTaskActivities } from "./activity-repository.js";
@@ -122,6 +125,7 @@ import {
   testKbConnection
 } from "./bailian-kb-client.js";
 import { parseMultipartKbUpload } from "./kb-multipart.js";
+import { extractKbPlainTextForAi, getKbPreviewKind, isStructuredPreviewKind } from "./kb-office-preview.js";
 import {
   KB_MAX_FILE_BYTES,
   archiveKbDocument,
@@ -1691,6 +1695,92 @@ app.delete("/api/ai/agent/conversations/:id", requireAuth, async (request, respo
   }
 });
 
+app.patch("/api/ai/agent/conversations/:id", requireAuth, async (request, response, next) => {
+  try {
+    const updated = await renameAgentConversation(request.user, request.params.id, request.body?.title);
+    response.json(updated);
+  } catch (error) {
+    if (error?.code === "NOT_FOUND") { response.status(404).json({ message: error.message }); return; }
+    handleAiError(error, response, next);
+  }
+});
+
+app.post("/api/ai/agent/parse-attachment", requireAuth, async (request, response, next) => {
+  const startedAt = Date.now();
+  let uploadedFile = null;
+  try {
+    const parsed = await parseMultipartKbUpload(request, request.headers["content-type"], {
+      maxFileBytes: 20 * 1024 * 1024,
+      tempDir: resolveKbTempDir()
+    });
+    uploadedFile = parsed.file;
+    if (!uploadedFile?.tempFilePath) {
+      response.status(400).json({ message: "请选择要解析的文件" });
+      return;
+    }
+
+    const fileName = String(uploadedFile.fileName || "未命名文件").replace(/[\r\n]+/g, " ").trim().slice(0, 160);
+    const fileExt = path.extname(fileName).toLowerCase();
+    const kind = getKbPreviewKind(uploadedFile.mimeType || "", fileExt);
+
+    if (!kind || !isStructuredPreviewKind(kind)) {
+      let msg = "暂不支持直接解析该文件格式，目前支持 .docx / .xlsx / .pptx / .csv / .txt / .md / .json";
+      if (kind === "pdf" || kind === "image") {
+        msg = "临时对话附件暂不支持直接提取 PDF 或图片文字；建议先上传至「知识库」，即可全文智能解析与问答";
+      } else if ([".doc", ".xls", ".ppt"].includes(fileExt)) {
+        msg = "旧版 Office 格式（.doc/.xls/.ppt）暂不支持直接解析，建议另存为 .docx/.xlsx/.pptx 后拖入，或上传至「知识库」";
+      }
+      response.status(400).json({ message: msg, code: "UNSUPPORTED_ATTACHMENT" });
+      return;
+    }
+
+    const text = await extractKbPlainTextForAi(uploadedFile.tempFilePath, {
+      fileExt,
+      mimeType: uploadedFile.mimeType || "",
+      maxChars: 14000
+    });
+    if (!text) {
+      response.status(400).json({
+        message: "未能从该文件中提取到可读文本内容（可能为空文档或纯图片内容），建议上传至「知识库」解析",
+        code: "EMPTY_ATTACHMENT_TEXT"
+      });
+      return;
+    }
+
+    await recordAiUsage({
+      userId: request.user.id,
+      feature: "agent_file_parse",
+      model: kind,
+      durationMs: Date.now() - startedAt,
+      status: "ok"
+    });
+
+    response.json({
+      fileName,
+      fileExt,
+      kind,
+      fileSize: uploadedFile.size || 0,
+      charCount: text.length,
+      truncated: text.endsWith("…（后续内容已截断）"),
+      text
+    });
+  } catch (error) {
+    if (error?.code === "FILE_TOO_LARGE") {
+      response.status(413).json({ message: "临时附件单个文件不能超过 20 MB", code: "FILE_TOO_LARGE" });
+      return;
+    }
+    if (error?.code === "INVALID_INPUT" || error?.code === "INVALID_MULTIPART" || error?.code === "INVALID_META") {
+      response.status(400).json({ message: error.message, code: error.code });
+      return;
+    }
+    next(error);
+  } finally {
+    if (uploadedFile?.tempFilePath) {
+      await fsPromises.unlink(uploadedFile.tempFilePath).catch(() => {});
+    }
+  }
+});
+
 app.post("/api/ai/agent/chat", requireAuth, async (request, response, next) => {
   const controller = new AbortController();
   let responseFinished = false;
@@ -1723,6 +1813,7 @@ app.post("/api/ai/agent/chat", requireAuth, async (request, response, next) => {
       conversationId: request.body?.conversationId,
       message: request.body?.message,
       context: request.body?.context || {},
+      regenerate: Boolean(request.body?.regenerate),
       signal: controller.signal,
       emit
     });
@@ -1749,6 +1840,7 @@ app.post("/api/ai/agent/proposals/:messageId/:proposalId/execute", requireAuth, 
       messageId: request.params.messageId,
       proposalId: request.params.proposalId,
       selectedIndices: Array.isArray(request.body?.selectedIndices) ? request.body.selectedIndices : null,
+      overrides: request.body?.overrides && typeof request.body.overrides === "object" ? request.body.overrides : null,
       todayKey: request.body?.todayKey
     });
     response.json(result);

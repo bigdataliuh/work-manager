@@ -20,9 +20,12 @@ const BAILIAN_PRESET_IDS = {
 
 const FEATURE_LABELS = {
   agent_chat: "工作台智能体",
-  parse_input: "智能建任务",
-  breakdown: "任务拆解",
   polish_report: "汇报润色",
+  polish_report_table: "表格汇报提炼",
+  breakdown: "任务拆解",
+  agent_file_parse: "临时附件解析",
+  test: "连通性测试",
+  parse_input: "智能建任务",
   extract_meeting: "会议纪要",
   plan_today: "今日排期"
 };
@@ -45,6 +48,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
     provider: "dashscope",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     model: "qwen3.7-plus",
+    fastModel: "",
     apiKey: "",
     clearApiKey: false,
     enabled: true
@@ -73,6 +77,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         provider: res.provider || "dashscope",
         baseUrl: res.baseUrl || "https://dashscope.aliyuncs.com/compatible-mode/v1",
         model: res.model || "qwen3.7-plus",
+        fastModel: res.fastModel || "",
         apiKey: "",
         clearApiKey: false,
         enabled: res.enabled !== false
@@ -108,7 +113,8 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
       ...prev,
       provider,
       baseUrl: provider === "custom" ? (config?.provider === "custom" ? (config.baseUrl || "") : "") : (preset?.baseUrl || ""),
-      model: preset?.defaultModel || (provider === "custom" ? "" : prev.model)
+      model: preset?.defaultModel || (provider === "custom" ? "" : prev.model),
+      fastModel: provider === config?.provider ? (config?.fastModel || "") : (preset?.defaultFastModel || "")
     }));
   }
 
@@ -117,6 +123,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
       form.provider !== (config.provider || "dashscope") ||
       (form.provider === "custom" && form.baseUrl.trim() !== (config.baseUrl || "")) ||
       form.model.trim() !== (config.model || "") ||
+      form.fastModel.trim() !== (config.fastModel || "") ||
       form.enabled !== (config.enabled !== false) ||
       Boolean(form.apiKey.trim()) ||
       form.clearApiKey
@@ -132,6 +139,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         provider: form.provider,
         baseUrl: form.baseUrl.trim(),
         model: form.model.trim(),
+        fastModel: form.fastModel.trim(),
         apiKey: form.clearApiKey ? undefined : (form.apiKey.trim() || undefined),
         clearApiKey: form.clearApiKey || undefined,
         enabled: form.enabled
@@ -141,6 +149,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         provider: updated.provider || form.provider,
         baseUrl: updated.baseUrl || form.baseUrl,
         model: updated.model || form.model,
+        fastModel: updated.fastModel || "",
         apiKey: "",
         clearApiKey: false,
         enabled: updated.enabled !== false
@@ -250,8 +259,17 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
     setTestResult(null);
     try {
       const res = await testAdminAiConfig();
-      setTestResult({ ok: true, message: `模型 ${res.model} 连通成功（响应耗时 ${res.durationMs} ms）` });
-      onToast?.("AI 大模型接口连通测试通过！");
+      const parts = [`主力模型 ${res.model} 连通成功（${res.durationMs} ms）`];
+      if (res.fastModel) {
+        if (res.fastOk) {
+          parts.push(`轻量模型 ${res.fastModel} 连通成功（${res.fastDurationMs} ms）`);
+        } else {
+          parts.push(`轻量模型 ${res.fastModel} 异常：${res.fastError || "不可用"}`);
+        }
+      }
+      const allOk = !res.fastModel || res.fastOk !== false;
+      setTestResult({ ok: allOk, message: parts.join("；") });
+      onToast?.(allOk ? "AI 大模型接口连通测试通过！" : "主力模型连通正常，但轻量模型测试异常", allOk ? "success" : "warning");
     } catch (err) {
       setTestResult({ ok: false, message: err?.message || "连通测试失败" });
       onToast?.(err?.message || "连通测试失败", "error");
@@ -265,6 +283,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
   }
 
   const presetModels = config?.presets?.[form.provider]?.models || [];
+  const presetFastModels = config?.presets?.[form.provider]?.fastModels || [];
   const presetHints = config?.presets?.[form.provider]?.modelHints || {};
   const isCustomProvider = form.provider === "custom";
   const keySourceLabel = config?.keySource === "db"
@@ -284,7 +303,9 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
         <div className="card-header">
           <div className="card-title"><Icon.Sparkles size={15} /> 平台级 AI 大模型配置（全公司共用一个 Key）</div>
           {config?.configured && config?.enabled ? (
-            <span className="badge badge-done">已启用 · {config.model}</span>
+            <span className="badge badge-done">
+              已启用 · {config.model}{config.fastModel && config.fastModel !== config.model ? ` + ${config.fastModel}` : ""}
+            </span>
           ) : (
             <span className="badge badge-hold">未配置 / 已停用</span>
           )}
@@ -364,6 +385,50 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
                   </div>
                 </div>
               ) : null}
+            </div>
+          </div>
+
+          <div className="field">
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, marginBottom: 6 }}>
+              <label className="field-label" htmlFor="ai-fast-model" style={{ marginBottom: 0 }}>
+                极速轻量模型（可选 · 双模型分级提速与自动降级兜底）
+              </label>
+              {form.fastModel ? (
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  style={{ height: 22, padding: "0 6px", fontSize: 11.5 }}
+                  onClick={() => setForm((f) => ({ ...f, fastModel: "" }))}
+                >
+                  关闭双模型
+                </button>
+              ) : null}
+            </div>
+            <input
+              id="ai-fast-model"
+              className="field-input"
+              value={form.fastModel}
+              onChange={(e) => setForm((f) => ({ ...f, fastModel: e.target.value }))}
+              placeholder="留空则全场景走主力模型；推荐如 qwen3.8-flash / qwen4-35b-a3b"
+            />
+            {presetFastModels.length > 0 ? (
+              <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 6 }}>
+                {presetFastModels.map((m) => (
+                  <button
+                    key={m}
+                    type="button"
+                    data-tooltip={presetHints[m] || `设为极速轻量模型：${m}`}
+                    className={`mention-chip ${form.fastModel === m ? "active" : ""}`}
+                    style={form.fastModel === m ? { borderColor: "var(--accent)", color: "var(--accent)" } : undefined}
+                    onClick={() => setForm((f) => ({ ...f, fastModel: m }))}
+                  >
+                    <Icon.Zap size={11} /> {m}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+            <div className="field-help" style={{ marginTop: 6 }}>
+              启用后：表格汇报批量提炼、任务拆解优先走轻量模型显著提速；智能体对话与长汇报润色仍走主力旗舰模型，遇超时、429 限流或服务抖动时自动双向无感降级兜底。
             </div>
           </div>
 
@@ -610,14 +675,31 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
             <div className="card-title"><Icon.Sliders size={15} /> 近 7 天全员 AI 使用统计</div>
           </div>
           <div className="card-body">
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 10 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(140px, 1fr))", gap: 10 }}>
               <div className="stat-pill">
                 <span className="stat-pill-val tabular accent">{config.usage7d.totalCalls ?? 0}</span>
-                <span className="stat-pill-label">总调用次数</span>
+                <span className="stat-pill-label">成功调用次数</span>
               </div>
               <div className="stat-pill">
                 <span className="stat-pill-val tabular">{config.usage7d.activeUsers ?? 0}</span>
                 <span className="stat-pill-label">活跃使用人数</span>
+              </div>
+              <div className="stat-pill">
+                <span className="stat-pill-val tabular">
+                  {config.usage7d.avgDurationMs > 0 ? `${(config.usage7d.avgDurationMs / 1000).toFixed(2)}s` : "—"}
+                </span>
+                <span className="stat-pill-label">平均响应耗时</span>
+              </div>
+              <div
+                className="stat-pill"
+                data-tooltip={`近7天共 ${config.usage7d.attemptCalls ?? config.usage7d.totalCalls ?? 0} 次请求，失败 ${config.usage7d.errorCalls ?? 0} 次，自动降级兜底成功 ${config.usage7d.fallbackCalls ?? 0} 次`}
+              >
+                <span className="stat-pill-val tabular" style={{ color: (config.usage7d.successRate ?? 100) >= 95 ? "var(--success-text)" : "var(--warn-text)" }}>
+                  {config.usage7d.successRate ?? 100}%
+                </span>
+                <span className="stat-pill-label">
+                  调用成功率{config.usage7d.fallbackCalls > 0 ? `（含降级 ${config.usage7d.fallbackCalls}）` : ""}
+                </span>
               </div>
               <div className="stat-pill">
                 <span className="stat-pill-val tabular">{Number(config.usage7d.totalTokens || 0).toLocaleString("zh-CN")}</span>
@@ -628,7 +710,7 @@ export function SettingsAiPanel({ onRefreshAiStatus, onToast }) {
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginTop: 12 }}>
                 {config.usage7d.byFeature.map((row) => (
                   <span key={row.feature} className="badge badge-neutral tabular">
-                    {FEATURE_LABELS[row.feature] || row.feature}：{row.calls} 次
+                    {FEATURE_LABELS[row.feature] || row.feature}：{row.calls} 次{row.avgDurationMs > 0 ? ` · ${(row.avgDurationMs / 1000).toFixed(1)}s` : ""}
                   </span>
                 ))}
               </div>

@@ -10,37 +10,47 @@ export const AI_PROVIDER_PRESETS = {
     label: "阿里云百炼（通义千问）",
     baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1",
     defaultModel: "qwen4-max",
+    defaultFastModel: "qwen3.8-flash",
+    fastModels: ["qwen3.8-flash", "qwen4-35b-a3b", "qwen3.7-plus"],
     models: ["qwen4-max", "qwen3.8-max", "qwen3.7-plus", "qwen4-35b-a3b", "qwen3.8-flash", "qwen3.5-plus", "qwen-plus", "qwen-max", "deepseek-v4-pro"],
     modelHints: {
       "qwen4-max": "首推 · 智能体实测 100% 稳定旗舰",
       "qwen3.8-max": "旗舰 · 响应更快的多轮主力",
       "qwen3.7-plus": "均衡 · 经典主力版",
       "qwen4-35b-a3b": "极速轻量 · 适合简单单轮",
-      "qwen3.8-flash": "低成本极速 · 适合简单单轮"
+      "qwen3.8-flash": "低成本极速 · 适合表格提炼/任务拆解/降级兜底"
     }
   },
   deepseek: {
     label: "DeepSeek 官方",
     baseUrl: "https://api.deepseek.com/v1",
     defaultModel: "deepseek-chat",
+    defaultFastModel: "deepseek-chat",
+    fastModels: ["deepseek-chat"],
     models: ["deepseek-chat", "deepseek-reasoner"]
   },
   kimi: {
     label: "月之暗面 Kimi",
     baseUrl: "https://api.moonshot.cn/v1",
     defaultModel: "kimi-k2-0905-preview",
+    defaultFastModel: "moonshot-v1-8k",
+    fastModels: ["moonshot-v1-8k", "moonshot-v1-32k"],
     models: ["kimi-k2-0905-preview", "moonshot-v1-32k", "moonshot-v1-8k"]
   },
   zhipu: {
     label: "智谱 GLM",
     baseUrl: "https://open.bigmodel.cn/api/paas/v4",
     defaultModel: "glm-4.5",
+    defaultFastModel: "glm-4-flash",
+    fastModels: ["glm-4-flash"],
     models: ["glm-4.5", "glm-4-plus", "glm-4-flash"]
   },
   custom: {
     label: "自定义 OpenAI 兼容接口",
     baseUrl: "",
     defaultModel: "qwen4-max",
+    defaultFastModel: "",
+    fastModels: [],
     models: []
   }
 };
@@ -209,8 +219,26 @@ async function upsertSetting(key, value, userId) {
   );
 }
 
+export function resolveModelForTier(cfg, tier = "primary") {
+  const primaryModel = String(cfg?.model || "").trim();
+  const fastModel = String(cfg?.fastModel || "").trim();
+  const hasDistinctFast = Boolean(fastModel && fastModel !== primaryModel);
+  if (tier === "fast" && hasDistinctFast) {
+    return {
+      model: fastModel,
+      fallbackModel: primaryModel,
+      tier: "fast"
+    };
+  }
+  return {
+    model: primaryModel,
+    fallbackModel: hasDistinctFast ? fastModel : "",
+    tier: "primary"
+  };
+}
+
 export async function loadAiRuntimeConfig() {
-  const keys = ["ai_provider", "ai_base_url", "ai_model", "ai_api_key_enc", "ai_enabled", "ai_hourly_limit"];
+  const keys = ["ai_provider", "ai_base_url", "ai_model", "ai_fast_model", "ai_api_key_enc", "ai_enabled", "ai_hourly_limit"];
   const map = await readSettingsMap(keys);
 
   const envApiKey = String(process.env.AI_API_KEY || process.env.DASHSCOPE_API_KEY || "").trim();
@@ -241,6 +269,10 @@ export async function loadAiRuntimeConfig() {
   const apiKey = dbApiKey || (canUseEnvKey ? envApiKey : "");
   const keySource = dbApiKey ? "db" : (canUseEnvKey ? "env" : "none");
   const model = map.get("ai_model") || process.env.AI_MODEL || preset.defaultModel || "qwen3.7-plus";
+  const fastModelRaw = map.has("ai_fast_model")
+    ? map.get("ai_fast_model")
+    : (process.env.AI_FAST_MODEL || "");
+  const fastModel = String(fastModelRaw || "").replace(/[\r\n]+/g, " ").trim().slice(0, 80);
   const enabledSetting = map.get("ai_enabled");
   const enabled = enabledSetting === undefined ? Boolean(apiKey) : enabledSetting === "true";
 
@@ -248,6 +280,7 @@ export async function loadAiRuntimeConfig() {
     provider,
     baseUrl,
     model,
+    fastModel,
     apiKey,
     keySource,
     enabled,
@@ -285,11 +318,16 @@ export async function saveAiConfig(actorUserId, payload = {}) {
     );
   }
 
+  const fastModel = typeof payload.fastModel === "string"
+    ? payload.fastModel.replace(/[\r\n]+/g, " ").trim().slice(0, 80)
+    : (hostChanged ? "" : current.fastModel);
+
   const enabled = payload.enabled === false ? "false" : "true";
 
   await upsertSetting("ai_provider", provider, actorUserId);
   await upsertSetting("ai_base_url", baseUrl, actorUserId);
   await upsertSetting("ai_model", model, actorUserId);
+  await upsertSetting("ai_fast_model", fastModel, actorUserId);
   await upsertSetting("ai_enabled", enabled, actorUserId);
 
   if (payload.clearApiKey) {
@@ -337,26 +375,38 @@ export async function getAdminAiConfigView() {
   const cfg = await loadAiRuntimeConfig();
   const pool = getDbPool();
   const [summaryRows] = await pool.query(`
-    SELECT COUNT(*) AS total_calls,
-           COUNT(DISTINCT user_id) AS active_users,
-           COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS total_tokens
+    SELECT COUNT(*) AS attempt_calls,
+           SUM(CASE WHEN status IN ('ok', 'fallback_ok') THEN 1 ELSE 0 END) AS ok_calls,
+           SUM(CASE WHEN status = 'fallback_ok' THEN 1 ELSE 0 END) AS fallback_calls,
+           SUM(CASE WHEN status NOT IN ('ok', 'fallback_ok') THEN 1 ELSE 0 END) AS error_calls,
+           COUNT(DISTINCT CASE WHEN status IN ('ok', 'fallback_ok') THEN user_id END) AS active_users,
+           COALESCE(SUM(CASE WHEN status IN ('ok', 'fallback_ok') THEN prompt_tokens + completion_tokens ELSE 0 END), 0) AS total_tokens,
+           COALESCE(ROUND(AVG(CASE WHEN status IN ('ok', 'fallback_ok') AND duration_ms > 0 THEN duration_ms END)), 0) AS avg_duration_ms
       FROM ai_usage_logs
      WHERE created_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 7 DAY)
-       AND status = 'ok'
   `);
   const [byFeatureRows] = await pool.query(`
-    SELECT feature, COUNT(*) AS calls
+    SELECT feature,
+           COUNT(*) AS calls,
+           COALESCE(ROUND(AVG(CASE WHEN duration_ms > 0 THEN duration_ms END)), 0) AS avg_duration_ms
       FROM ai_usage_logs
      WHERE created_at >= DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 7 DAY)
-       AND status = 'ok'
+       AND status IN ('ok', 'fallback_ok')
      GROUP BY feature
      ORDER BY calls DESC
   `);
+
+  const attemptCalls = Number(summaryRows[0]?.attempt_calls || 0);
+  const okCalls = Number(summaryRows[0]?.ok_calls || 0);
+  const fallbackCalls = Number(summaryRows[0]?.fallback_calls || 0);
+  const errorCalls = Number(summaryRows[0]?.error_calls || 0);
+  const successRate = attemptCalls > 0 ? Math.round((okCalls / attemptCalls) * 1000) / 10 : 100;
 
   return {
     provider: cfg.provider,
     baseUrl: cfg.baseUrl,
     model: cfg.model,
+    fastModel: cfg.fastModel,
     enabled: cfg.enabled,
     configured: cfg.configured,
     keySource: cfg.keySource,
@@ -364,10 +414,19 @@ export async function getAdminAiConfigView() {
     unlimited: true,
     presets: AI_PROVIDER_PRESETS,
     usage7d: {
-      totalCalls: Number(summaryRows[0]?.total_calls || 0),
+      totalCalls: okCalls,
+      attemptCalls,
+      fallbackCalls,
+      errorCalls,
+      successRate,
+      avgDurationMs: Number(summaryRows[0]?.avg_duration_ms || 0),
       activeUsers: Number(summaryRows[0]?.active_users || 0),
       totalTokens: Number(summaryRows[0]?.total_tokens || 0),
-      byFeature: byFeatureRows.map((r) => ({ feature: r.feature, calls: Number(r.calls) }))
+      byFeature: byFeatureRows.map((r) => ({
+        feature: r.feature,
+        calls: Number(r.calls),
+        avgDurationMs: Number(r.avg_duration_ms || 0)
+      }))
     }
   };
 }
@@ -381,6 +440,7 @@ export async function getUserAiStatus() {
     provider: cfg.provider,
     providerLabel: AI_PROVIDER_PRESETS[cfg.provider]?.label || cfg.provider,
     model: cfg.model,
+    fastModel: cfg.fastModel,
     unlimited: true
   };
 }
@@ -531,6 +591,9 @@ async function callChatCompletion({
   maxTokens = 2000,
   bypassLimit = false,
   timeoutMs = AI_TIMEOUT_MS,
+  modelTier = "primary",
+  overrideModel = "",
+  disableFallback = false,
   signal = null
 }) {
   if (signal?.aborted) {
@@ -554,114 +617,188 @@ async function callChatCompletion({
   const effectiveTimeout = Math.max(10000, Number(timeoutMs) || AI_TIMEOUT_MS);
   const deadlineAt = started + effectiveTimeout;
 
+  const routed = overrideModel
+    ? { model: String(overrideModel).trim(), fallbackModel: "", tier: "override" }
+    : resolveModelForTier(cfg, modelTier);
+  const initialModel = routed.model;
+  const fallbackModel = disableFallback ? "" : routed.fallbackModel;
+
   try {
     const isDashScope = /dashscope\.aliyuncs\.com/i.test(safeBaseUrl);
-    const buildBody = ({ withDisableThinking, withResponseFormat }) => {
-      const payload = {
-        model: cfg.model,
-        temperature,
-        max_tokens: maxTokens,
-        messages: [
-          { role: "system", content: systemPrompt },
-          { role: "user", content: userPrompt }
-        ]
+
+    const runSingleModelAttempt = async (targetModel, attemptDeadlineAt) => {
+      const buildBody = ({ withDisableThinking, withResponseFormat }) => {
+        const payload = {
+          model: targetModel,
+          temperature,
+          max_tokens: maxTokens,
+          messages: [
+            { role: "system", content: systemPrompt },
+            { role: "user", content: userPrompt }
+          ]
+        };
+        if (withResponseFormat) payload.response_format = { type: "json_object" };
+        if (withDisableThinking) payload.enable_thinking = false;
+        return payload;
       };
-      if (withResponseFormat) payload.response_format = { type: "json_object" };
-      if (withDisableThinking) payload.enable_thinking = false;
-      return payload;
-    };
 
-    const doRequest = (opts) => {
-      const remaining = Math.max(8000, deadlineAt - Date.now());
-      return fetch(`${safeBaseUrl}/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${cfg.apiKey}`
-        },
-        body: JSON.stringify(buildBody(opts)),
-        redirect: "error",
-        signal: buildCombinedSignal(remaining, signal)
-      });
-    };
+      const doRequest = (opts) => {
+        const remaining = Math.max(8000, attemptDeadlineAt - Date.now());
+        return fetch(`${safeBaseUrl}/chat/completions`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${cfg.apiKey}`
+          },
+          body: JSON.stringify(buildBody(opts)),
+          redirect: "error",
+          signal: buildCombinedSignal(remaining, signal)
+        });
+      };
 
-    let response;
-    let usedDisableThinking = isDashScope;
-    let usedResponseFormat = Boolean(expectJson);
-    try {
-      response = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: usedResponseFormat });
-      if (response.status === 400 && (usedDisableThinking || usedResponseFormat)) {
-        const probeData = await response.clone().text().catch(() => "");
-        const dropThinking = usedDisableThinking && /enable_thinking|thinking|unknown|unsupported/i.test(probeData);
-        const dropFormat = usedResponseFormat && /response_format|json_object|json mode|unsupported|invalid/i.test(probeData);
-        if (dropThinking || dropFormat) {
-          usedDisableThinking = dropThinking ? false : usedDisableThinking;
-          usedResponseFormat = dropFormat ? false : usedResponseFormat;
-          response = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: usedResponseFormat });
-        }
-      }
-    } catch (error) {
-      if (signal?.aborted) {
-        throw Object.assign(new Error("请求已取消"), { code: "CLIENT_ABORTED" });
-      }
-      const isTimeout = error?.name === "TimeoutError" || /timed out|timeout|aborted/i.test(String(error?.message || ""));
-      console.warn(`[ai] upstream ${isTimeout ? "timeout" : "network error"} feature=${feature} ms=${Date.now() - started}:`, error?.message || error);
-      await recordAiUsage({ userId, feature, model: cfg.model, durationMs: Date.now() - started, status: isTimeout ? "timeout" : "network_error" });
-      throw Object.assign(
-        new Error(isTimeout ? "AI 响应超时，请稍后重试" : "AI 服务连接异常，请稍后重试"),
-        { code: "AI_UPSTREAM_ERROR", isTimeout }
-      );
-    }
-
-    const data = await response.json().catch(() => ({}));
-
-    if (!response.ok) {
-      const durationMs = Date.now() - started;
-      const rawMsg = data?.error?.message || data?.message || `HTTP ${response.status}`;
-      console.warn(`[ai] upstream HTTP ${response.status} feature=${feature}:`, rawMsg);
-      await recordAiUsage({ userId, feature, model: cfg.model, durationMs, status: `http_${response.status}` });
-      const clientHint = response.status === 401 || response.status === 403
-        ? "模型 API Key 无效或权限不足，请在设置中心核对"
-        : response.status === 429
-          ? "上游模型调用频率受限，请稍后重试"
-          : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
-      throw Object.assign(new Error(clientHint), { code: "AI_UPSTREAM_ERROR" });
-    }
-
-    let message = data?.choices?.[0]?.message || {};
-    let content = extractCompletionMessageText(message);
-    let finishReason = String(data?.choices?.[0]?.finish_reason || "");
-    let promptTokens = Number(data?.usage?.prompt_tokens || 0);
-    let completionTokens = Number(data?.usage?.completion_tokens || 0);
-
-    // Guard against upstream models returning empty content under response_format=json_object
-    if (usedResponseFormat && !content.trim() && (deadlineAt - Date.now()) > 12000 && !signal?.aborted) {
-      console.warn(
-        `[ai] empty content under json_object mode feature=${feature} model=${cfg.model} finish=${finishReason || "unknown"} hasReasoning=${Boolean(message?.reasoning_content)}; retrying without response_format`
-      );
+      let response;
+      let usedDisableThinking = isDashScope;
+      let usedResponseFormat = Boolean(expectJson);
       try {
-        const retryResp = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: false });
-        const retryData = await retryResp.json().catch(() => ({}));
-        if (retryResp.ok) {
-          const retryMsg = retryData?.choices?.[0]?.message || {};
-          const retryContent = extractCompletionMessageText(retryMsg);
-          if (retryContent.trim()) {
-            message = retryMsg;
-            content = retryContent;
-            finishReason = String(retryData?.choices?.[0]?.finish_reason || "");
+        response = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: usedResponseFormat });
+        if (response.status === 400 && (usedDisableThinking || usedResponseFormat)) {
+          const probeData = await response.clone().text().catch(() => "");
+          const dropThinking = usedDisableThinking && /enable_thinking|thinking|unknown|unsupported/i.test(probeData);
+          const dropFormat = usedResponseFormat && /response_format|json_object|json mode|unsupported|invalid/i.test(probeData);
+          if (dropThinking || dropFormat) {
+            usedDisableThinking = dropThinking ? false : usedDisableThinking;
+            usedResponseFormat = dropFormat ? false : usedResponseFormat;
+            response = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: usedResponseFormat });
           }
-          promptTokens += Number(retryData?.usage?.prompt_tokens || 0);
-          completionTokens += Number(retryData?.usage?.completion_tokens || 0);
         }
-      } catch (retryErr) {
-        console.warn(`[ai] json_object empty-content retry error feature=${feature}:`, retryErr?.message || retryErr);
+      } catch (error) {
+        if (signal?.aborted) {
+          throw Object.assign(new Error("请求已取消"), { code: "CLIENT_ABORTED" });
+        }
+        const isTimeout = error?.name === "TimeoutError" || /timed out|timeout|aborted/i.test(String(error?.message || ""));
+        console.warn(`[ai] upstream ${isTimeout ? "timeout" : "network error"} feature=${feature} model=${targetModel} ms=${Date.now() - started}:`, error?.message || error);
+        return {
+          ok: false,
+          retryable: true,
+          isTimeout,
+          statusTag: isTimeout ? "timeout" : "network_error",
+          clientHint: isTimeout ? "AI 响应超时，请稍后重试" : "AI 服务连接异常，请稍后重试"
+        };
+      }
+
+      const data = await response.json().catch(() => ({}));
+
+      if (!response.ok) {
+        const rawMsg = data?.error?.message || data?.message || `HTTP ${response.status}`;
+        console.warn(`[ai] upstream HTTP ${response.status} feature=${feature} model=${targetModel}:`, rawMsg);
+        const clientHint = response.status === 401 || response.status === 403
+          ? "模型 API Key 无效或权限不足，请在设置中心核对"
+          : response.status === 429
+            ? "上游模型调用频率受限，请稍后重试"
+            : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
+        const isFastModelMissing = response.status === 404 && targetModel !== cfg.model;
+        return {
+          ok: false,
+          retryable: response.status === 429 || response.status >= 500 || isFastModelMissing,
+          isTimeout: false,
+          statusTag: `http_${response.status}`,
+          clientHint
+        };
+      }
+
+      let message = data?.choices?.[0]?.message || {};
+      let content = extractCompletionMessageText(message);
+      let finishReason = String(data?.choices?.[0]?.finish_reason || "");
+      let promptTokens = Number(data?.usage?.prompt_tokens || 0);
+      let completionTokens = Number(data?.usage?.completion_tokens || 0);
+
+      // Guard against upstream models returning empty content under response_format=json_object
+      if (usedResponseFormat && !content.trim() && (attemptDeadlineAt - Date.now()) > 12000 && !signal?.aborted) {
+        console.warn(
+          `[ai] empty content under json_object mode feature=${feature} model=${targetModel} finish=${finishReason || "unknown"} hasReasoning=${Boolean(message?.reasoning_content)}; retrying without response_format`
+        );
+        try {
+          const retryResp = await doRequest({ withDisableThinking: usedDisableThinking, withResponseFormat: false });
+          const retryData = await retryResp.json().catch(() => ({}));
+          if (retryResp.ok) {
+            const retryMsg = retryData?.choices?.[0]?.message || {};
+            const retryContent = extractCompletionMessageText(retryMsg);
+            if (retryContent.trim()) {
+              message = retryMsg;
+              content = retryContent;
+              finishReason = String(retryData?.choices?.[0]?.finish_reason || "");
+            }
+            promptTokens += Number(retryData?.usage?.prompt_tokens || 0);
+            completionTokens += Number(retryData?.usage?.completion_tokens || 0);
+          }
+        } catch (retryErr) {
+          console.warn(`[ai] json_object empty-content retry error feature=${feature}:`, retryErr?.message || retryErr);
+        }
+      }
+
+      return {
+        ok: true,
+        content,
+        model: targetModel,
+        promptTokens,
+        completionTokens,
+        finishReason
+      };
+    };
+
+    // Reserve ~35% budget for automatic fallback when a secondary model is configured
+    const firstDeadlineAt = fallbackModel
+      ? started + Math.min(effectiveTimeout, Math.max(18000, Math.floor(effectiveTimeout * 0.65)))
+      : deadlineAt;
+
+    let attempt = await runSingleModelAttempt(initialModel, firstDeadlineAt);
+    let usedFallback = false;
+
+    if (!attempt.ok && attempt.retryable && fallbackModel && !signal?.aborted && (deadlineAt - Date.now()) > 10000) {
+      console.warn(`[ai] fallback feature=${feature} from=${initialModel} to=${fallbackModel} reason=${attempt.statusTag}`);
+      const second = await runSingleModelAttempt(fallbackModel, deadlineAt);
+      if (second.ok) {
+        attempt = second;
+        usedFallback = true;
+      } else {
+        attempt = second;
       }
     }
 
     const durationMs = Date.now() - started;
-    await recordAiUsage({ userId, feature, model: cfg.model, promptTokens, completionTokens, durationMs, status: "ok" });
+    if (!attempt.ok) {
+      await recordAiUsage({
+        userId,
+        feature,
+        model: usedFallback ? fallbackModel : initialModel,
+        durationMs,
+        status: attempt.statusTag || "error"
+      });
+      throw Object.assign(
+        new Error(attempt.clientHint || "AI 服务暂时不可用，请稍后重试"),
+        { code: "AI_UPSTREAM_ERROR", isTimeout: Boolean(attempt.isTimeout) }
+      );
+    }
 
-    return { content, model: cfg.model, durationMs, promptTokens, completionTokens, finishReason };
+    await recordAiUsage({
+      userId,
+      feature,
+      model: attempt.model,
+      promptTokens: attempt.promptTokens,
+      completionTokens: attempt.completionTokens,
+      durationMs,
+      status: usedFallback ? "fallback_ok" : "ok"
+    });
+
+    return {
+      content: attempt.content,
+      model: attempt.model,
+      usedFallback,
+      durationMs,
+      promptTokens: attempt.promptTokens,
+      completionTokens: attempt.completionTokens,
+      finishReason: attempt.finishReason
+    };
   } finally {
     const cur = activeAiCallsByUser.get(userId) || 1;
     if (cur <= 1) activeAiCallsByUser.delete(userId);
@@ -670,6 +807,7 @@ async function callChatCompletion({
 }
 
 export async function testAiConnection(actorUserId) {
+  const cfg = await loadAiRuntimeConfig();
   const result = await callChatCompletion({
     userId: actorUserId,
     feature: "test",
@@ -677,13 +815,40 @@ export async function testAiConnection(actorUserId) {
     userPrompt: "ping",
     expectJson: true,
     temperature: 0,
-    bypassLimit: true
+    bypassLimit: true,
+    disableFallback: true
   });
-  return {
+
+  const out = {
     ok: true,
     model: result.model,
     durationMs: result.durationMs
   };
+
+  if (cfg.fastModel && cfg.fastModel !== cfg.model) {
+    out.fastModel = cfg.fastModel;
+    try {
+      const fastRes = await callChatCompletion({
+        userId: actorUserId,
+        feature: "test",
+        systemPrompt: "You are a connectivity test. Reply with valid JSON: {\"ok\":true,\"reply\":\"连通正常\"}",
+        userPrompt: "ping",
+        expectJson: true,
+        temperature: 0,
+        bypassLimit: true,
+        overrideModel: cfg.fastModel,
+        disableFallback: true,
+        timeoutMs: 25000
+      });
+      out.fastOk = true;
+      out.fastDurationMs = fastRes.durationMs;
+    } catch (err) {
+      out.fastOk = false;
+      out.fastError = err?.message || "轻量模型测试失败";
+    }
+  }
+
+  return out;
 }
 
 
@@ -766,6 +931,7 @@ export async function aiBreakdownTask(user, { name, description = "", category =
     expectJson: true,
     maxTokens: 1600,
     timeoutMs: AI_TIMEOUT_MS,
+    modelTier: "fast",
     signal
   });
 
@@ -780,6 +946,7 @@ export async function aiBreakdownTask(user, { name, description = "", category =
       temperature: 0.1,
       maxTokens: 1600,
       timeoutMs: Math.max(20000, 95000 - (Date.now() - started)),
+      modelTier: "primary",
       signal
     });
     parsed = extractJsonFromText(result.content);
@@ -1079,6 +1246,7 @@ export async function aiPolishReportTable(user, {
           maxTokens: 2200,
           bypassLimit: true,
           timeoutMs: Math.min(AI_TABLE_BATCH_TIMEOUT_MS, remaining),
+          modelTier: "fast",
           signal
         });
       };

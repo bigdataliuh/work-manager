@@ -710,13 +710,55 @@ export async function deleteAgentConversation(conversationId) {
   return request(`/ai/agent/conversations/${encodeURIComponent(conversationId)}`, { method: "DELETE" });
 }
 
-export async function executeAgentProposal(messageId, proposalId, { selectedIndices = null, todayKey = "" } = {}) {
+export async function renameAgentConversation(conversationId, title) {
+  return request(`/ai/agent/conversations/${encodeURIComponent(conversationId)}`, {
+    method: "PATCH",
+    body: JSON.stringify({ title })
+  });
+}
+
+export async function parseAgentAttachment(file, { signal } = {}) {
+  const formData = new FormData();
+  formData.append("file", file);
+  let response;
+  try {
+    response = await fetch(`${getApiBase()}/ai/agent/parse-attachment`, {
+      method: "POST",
+      credentials: "include",
+      signal,
+      headers: {
+        "X-Requested-With": "fetch"
+      },
+      body: formData
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" || signal?.aborted) {
+      const abortErr = new Error("解析已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      throw abortErr;
+    }
+    throw err;
+  }
+  const payload = await response.json().catch(() => null);
+  if (!response.ok) {
+    const error = new Error(payload?.message || `附件解析失败 (${response.status})`);
+    error.status = response.status;
+    error.payload = payload;
+    if (response.status === 401) unauthorizedHandler?.(error);
+    throw error;
+  }
+  return payload;
+}
+
+export async function executeAgentProposal(messageId, proposalId, { selectedIndices = null, overrides = null, todayKey = "" } = {}) {
   return request(
     `/ai/agent/proposals/${encodeURIComponent(messageId)}/${encodeURIComponent(proposalId)}/execute`,
     {
       method: "POST",
       body: JSON.stringify({
         ...(Array.isArray(selectedIndices) ? { selectedIndices } : {}),
+        ...(overrides && typeof overrides === "object" ? { overrides } : {}),
         ...(todayKey ? { todayKey } : {})
       })
     }
@@ -730,7 +772,7 @@ export async function rejectAgentProposal(messageId, proposalId) {
   );
 }
 
-export async function streamAgentChat({ conversationId = "", message, context = {} }, { signal, onEvent } = {}) {
+export async function streamAgentChat({ conversationId = "", message, context = {}, regenerate = false }, { signal, onEvent } = {}) {
   let response;
   try {
     response = await fetch(`${getApiBase()}/ai/agent/chat`, {
@@ -745,7 +787,8 @@ export async function streamAgentChat({ conversationId = "", message, context = 
       body: JSON.stringify({
         ...(conversationId ? { conversationId } : {}),
         message,
-        context
+        context,
+        ...(regenerate ? { regenerate: true } : {})
       })
     });
   } catch (err) {

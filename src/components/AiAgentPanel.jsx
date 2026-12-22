@@ -6,12 +6,19 @@ import {
   getAgentConversation,
   getKbDocumentUrl,
   listAgentConversations,
+  parseAgentAttachment,
   rejectAgentProposal,
+  renameAgentConversation,
   streamAgentChat
 } from "../sync.js";
-import { Checkbox } from "./FormControls.jsx";
+import { Checkbox, CustomDatePicker, CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
 import { PriorityBadge, hasOpenOverlay } from "./UI.jsx";
+
+const WIDE_MODE_STORAGE_KEY = "wm_ai_panel_wide_v1";
+const MAX_TEMP_ATTACHMENTS = 3;
+const MAX_TEMP_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+const ACCEPTED_ATTACHMENT_EXTS = ".docx,.xlsx,.pptx,.csv,.txt,.md,.markdown,.json,.log";
 
 const OP_TYPE_META = {
   add_daily_plan: { label: "排入计划", tone: "accent" },
@@ -24,6 +31,41 @@ const OP_TYPE_META = {
   add_comment: { label: "发表评论", tone: "accent" },
   complete_notification: { label: "处理提醒", tone: "success" }
 };
+
+function stripAttachmentPrefix(text) {
+  return String(text || "").replace(/^【临时附件：[^】\n]+】\n?/, "");
+}
+
+function buildFollowupSuggestions(msg, { canAccessTeam = false, pinnedKbDoc = null } = {}) {
+  if (!msg || msg.streaming || msg.errorText) return [];
+  const proposals = Array.isArray(msg.proposals) ? msg.proposals : [];
+  if (proposals.some((p) => p?.status === "pending")) return [];
+
+  const tools = new Set((msg.toolSteps || []).map((s) => s?.tool).filter(Boolean));
+  if (tools.has("search_knowledge_base")) {
+    return pinnedKbDoc
+      ? ["提炼成 3~5 条核心执行要点", "列出里面的关键条款与注意事项", "把需要落实的事项拆解成任务并排期"]
+      : ["把检索结论整理成简短要点", "列出对应的操作流程与注意事项", "把需要跟进的事项建成任务"];
+  }
+  if (tools.has("draft_work_report")) {
+    return ["精简压缩成钉钉群快报风格", "突出核心交付成果与风险卡点", "生成推送到钉钉群的确认卡片"];
+  }
+  if (tools.has("query_org_and_projects")) {
+    return canAccessTeam
+      ? ["筛出当前逾期或阻塞的高风险项", "对比一下团队下周的排期负荷", "把以上进展整理成部门简报"]
+      : ["筛出当前需要我优先推进的任务", "帮我把相关任务排进本周日程"];
+  }
+  if (tools.has("get_my_notifications")) {
+    return ["帮我逐条起草回复并标记已处理", "把涉及的协作事项排入今日计划"];
+  }
+  if (tools.has("query_workspace") || tools.has("get_task_detail")) {
+    return ["帮我规划今天的优先执行顺序", "把未完成顺延项改期到今天或明天", "汇总今天进展起草一份日报"];
+  }
+  if (msg.content && msg.content.length >= 40) {
+    return ["提炼成 3~5 条核心结论", "拆解成可执行任务并排期", "整理成适合发群同步的简短版本"];
+  }
+  return [];
+}
 
 function getTimeGreeting() {
   const hour = new Date().getHours();
@@ -316,17 +358,22 @@ function RichAgentText({ text, taskLookup, onOpenTask, kbSources = [], onOpenKbD
   );
 }
 
-function ToolTraceBlock({ toolSteps = [], activeTool = null }) {
+function ToolTraceBlock({ toolSteps = [], activeTools = [] }) {
   const [expanded, setExpanded] = useState(false);
   const count = toolSteps.length;
-  if (!count && !activeTool) return null;
+  const runningList = Array.isArray(activeTools) ? activeTools : [];
+  if (!count && !runningList.length) return null;
 
   return (
     <div className="agent-tools-box">
-      {activeTool ? (
+      {runningList.length > 0 ? (
         <div className="agent-tool-live">
           <span className="agent-pulse-dot" />
-          <span>正在{activeTool.label}…</span>
+          <span>
+            {runningList.length > 1
+              ? `正在并行：${runningList.map((t) => t.label).join("、")}…`
+              : `正在${runningList[0].label}…`}
+          </span>
         </div>
       ) : null}
 
@@ -383,15 +430,26 @@ function ProposalCard({
   }, [proposal]);
 
   const [selectedSet, setSelectedSet] = useState(() => new Set(Array.from({ length: listLength }, (_, i) => i)));
+  const [editingIdx, setEditingIdx] = useState(null);
+  const [editingDingTalk, setEditingDingTalk] = useState(false);
+  const [itemOverrides, setItemOverrides] = useState({});
+  const [opOverrides, setOpOverrides] = useState({});
+  const [dingTalkDraft, setDingTalkDraft] = useState(null);
 
   useEffect(() => {
     setSelectedSet(new Set(Array.from({ length: listLength }, (_, i) => i)));
+    setEditingIdx(null);
+    setEditingDingTalk(false);
+    setItemOverrides({});
+    setOpOverrides({});
+    setDingTalkDraft(null);
   }, [proposal.id, listLength]);
 
   const isPending = proposal.status === "pending";
   const isApplied = proposal.status === "applied";
   const isRejected = proposal.status === "rejected";
   const selectable = isPending && (proposal.type === "create_items" || proposal.type === "update_workspace");
+  const canInlineEdit = isPending && readyToAct && !busy;
   const selectedCount = selectedSet.size;
 
   function toggleIdx(idx) {
@@ -403,6 +461,38 @@ function ProposalCard({
     });
   }
 
+  function updateItemOverride(idx, patch) {
+    setItemOverrides((prev) => ({
+      ...prev,
+      [idx]: { ...(prev[idx] || {}), ...patch }
+    }));
+  }
+
+  function updateOpOverride(idx, patch) {
+    setOpOverrides((prev) => ({
+      ...prev,
+      [idx]: { ...(prev[idx] || {}), ...patch }
+    }));
+  }
+
+  function buildOverridesPayload() {
+    if (proposal.type === "push_dingtalk" && dingTalkDraft) {
+      const origTitle = proposal.payload?.title || "";
+      const origText = proposal.payload?.text || "";
+      if (dingTalkDraft.title !== origTitle || dingTalkDraft.text !== origText) {
+        return { title: dingTalkDraft.title, text: dingTalkDraft.text };
+      }
+      return null;
+    }
+    if (proposal.type === "create_items" && Object.keys(itemOverrides).length > 0) {
+      return { items: itemOverrides };
+    }
+    if (proposal.type === "update_workspace" && Object.keys(opOverrides).length > 0) {
+      return { operations: opOverrides };
+    }
+    return null;
+  }
+
   const headerIcon =
     proposal.type === "push_dingtalk"
       ? <Icon.Send size={14} />
@@ -411,6 +501,12 @@ function ProposalCard({
         : proposal.type === "create_items"
           ? <Icon.Plus size={14} />
           : <Icon.CheckSquare size={14} />;
+
+  const effectiveDingTalkTitle = dingTalkDraft ? dingTalkDraft.title : (proposal.payload?.title || "工作汇报");
+  const effectiveDingTalkText = dingTalkDraft ? dingTalkDraft.text : (proposal.payload?.text || "");
+  const dingTalkModified = Boolean(
+    dingTalkDraft && (dingTalkDraft.title !== (proposal.payload?.title || "工作汇报") || dingTalkDraft.text !== (proposal.payload?.text || ""))
+  );
 
   return (
     <div className={`agent-proposal-card status-${proposal.status || "pending"}`}>
@@ -428,14 +524,17 @@ function ProposalCard({
 
       {proposal.type === "create_items" ? (
         <div className="agent-proposal-items">
-          {(proposal.payload?.items || []).map((item, idx) => {
+          {(proposal.payload?.items || []).map((rawItem, idx) => {
+            const ov = itemOverrides[idx] || null;
+            const item = ov ? { ...rawItem, ...ov } : rawItem;
             const checked = selectedSet.has(idx);
             const isInbox = proposal.payload?.mode === "inbox";
+            const isRowEditing = canInlineEdit && editingIdx === idx;
             return (
               <div
                 key={idx}
                 className={`agent-proposal-row ${selectable ? "selectable" : ""} ${selectable && !checked ? "unchecked" : ""}`}
-                onClick={selectable ? () => toggleIdx(idx) : undefined}
+                onClick={selectable && !isRowEditing ? () => toggleIdx(idx) : undefined}
               >
                 {selectable ? (
                   <Checkbox
@@ -445,36 +544,105 @@ function ProposalCard({
                   />
                 ) : null}
                 <div className="agent-proposal-row-body">
-                  <div className="agent-proposal-row-main">
-                    <span className="agent-proposal-row-name">{item.name}</span>
-                    {!isInbox && item.priority ? <PriorityBadge priority={item.priority} /> : null}
-                  </div>
-                  <div className="agent-proposal-meta">
-                    {isInbox ? (
-                      <span>今日小事 · {item.day || "今天"}</span>
-                    ) : (
-                      <>
-                        {item.category ? <span>{item.category}</span> : null}
-                        {item.projectName ? <span>项目：{item.projectName}</span> : null}
-                        {item.deadlineDate ? <span>截止 {item.deadlineDate}</span> : null}
-                        {item.participants ? <span>{item.participants}</span> : null}
-                        {item.recurrence ? <span>↻ {formatRecurrenceLabel(item.recurrence)}</span> : null}
-                        {Array.isArray(item.checklist) && item.checklist.length > 0 ? <span>清单 {item.checklist.length} 项</span> : null}
-                      </>
-                    )}
-                  </div>
-                  {!isInbox && Array.isArray(item.dailyPlans) && item.dailyPlans.length > 0 ? (
-                    <div className="agent-proposal-plans">
-                      {item.dailyPlans.slice(0, 4).map((p, pIdx) => (
-                        <span key={pIdx} className="agent-plan-chip">
-                          {p.day?.slice(5)} · {p.title}
-                        </span>
-                      ))}
-                      {item.dailyPlans.length > 4 ? (
-                        <span className="agent-plan-chip">+{item.dailyPlans.length - 4} 项</span>
-                      ) : null}
+                  {isRowEditing ? (
+                    <div className="agent-prop-editor" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        className="agent-prop-input"
+                        value={item.name || ""}
+                        maxLength={isInbox ? 200 : 100}
+                        placeholder={isInbox ? "输入待办内容" : "输入任务名称"}
+                        onChange={(e) => updateItemOverride(idx, { name: e.target.value })}
+                      />
+                      <div className="agent-prop-editor-row">
+                        {isInbox ? (
+                          <CustomDatePicker
+                            variant="sm"
+                            value={item.day || ""}
+                            onChange={(val) => updateItemOverride(idx, { day: val })}
+                            placeholder="选择日期"
+                            ariaLabel="选择待办日期"
+                          />
+                        ) : (
+                          <>
+                            <CustomSelect
+                              variant="sm"
+                              value={item.priority || "中"}
+                              onChange={(val) => updateItemOverride(idx, { priority: val })}
+                              options={[
+                                { value: "高", label: "高优先级" },
+                                { value: "中", label: "中优先级" },
+                                { value: "低", label: "低优先级" }
+                              ]}
+                              ariaLabel="选择优先级"
+                            />
+                            <CustomDatePicker
+                              variant="sm"
+                              clearable
+                              value={item.deadlineDate || ""}
+                              onChange={(val) => updateItemOverride(idx, { deadlineDate: val })}
+                              placeholder="截止日期"
+                              ariaLabel="选择截止日期"
+                            />
+                          </>
+                        )}
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-xs"
+                          onClick={() => setEditingIdx(null)}
+                        >
+                          完成
+                        </button>
+                      </div>
                     </div>
-                  ) : null}
+                  ) : (
+                    <>
+                      <div className="agent-proposal-row-main">
+                        <span className="agent-proposal-row-name">{item.name}</span>
+                        {!isInbox && item.priority ? <PriorityBadge priority={item.priority} /> : null}
+                        {ov ? <span className="agent-prop-edited-tag">已微调</span> : null}
+                        {canInlineEdit ? (
+                          <button
+                            type="button"
+                            className="agent-prop-edit-btn"
+                            data-tooltip="微调名称、优先级或日期"
+                            aria-label="微调该项"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingIdx(idx);
+                            }}
+                          >
+                            <Icon.Edit size={12} />
+                          </button>
+                        ) : null}
+                      </div>
+                      <div className="agent-proposal-meta">
+                        {isInbox ? (
+                          <span>今日小事 · {item.day || "今天"}</span>
+                        ) : (
+                          <>
+                            {item.category ? <span>{item.category}</span> : null}
+                            {item.projectName ? <span>项目：{item.projectName}</span> : null}
+                            {item.deadlineDate ? <span>截止 {item.deadlineDate}</span> : null}
+                            {item.participants ? <span>{item.participants}</span> : null}
+                            {item.recurrence ? <span>↻ {formatRecurrenceLabel(item.recurrence)}</span> : null}
+                            {Array.isArray(item.checklist) && item.checklist.length > 0 ? <span>清单 {item.checklist.length} 项</span> : null}
+                          </>
+                        )}
+                      </div>
+                      {!isInbox && Array.isArray(item.dailyPlans) && item.dailyPlans.length > 0 ? (
+                        <div className="agent-proposal-plans">
+                          {item.dailyPlans.slice(0, 4).map((p, pIdx) => (
+                            <span key={pIdx} className="agent-plan-chip">
+                              {p.day?.slice(5)} · {p.title}
+                            </span>
+                          ))}
+                          {item.dailyPlans.length > 4 ? (
+                            <span className="agent-plan-chip">+{item.dailyPlans.length - 4} 项</span>
+                          ) : null}
+                        </div>
+                      ) : null}
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -484,28 +652,123 @@ function ProposalCard({
 
       {proposal.type === "update_workspace" ? (
         <div className="agent-proposal-items">
-          {(proposal.payload?.operations || []).map((op, idx) => {
+          {(proposal.payload?.operations || []).map((rawOp, idx) => {
+            const ov = opOverrides[idx] || null;
+            const op = ov ? { ...rawOp, ...ov } : rawOp;
             const checked = selectedSet.has(idx);
             const meta = OP_TYPE_META[op.op] || { label: "更新", tone: "accent" };
+            const isEditableOp = op.op === "add_daily_plan" || op.op === "add_comment" || op.op === "reschedule_plan";
+            const isRowEditing = canInlineEdit && isEditableOp && editingIdx === idx;
+            const displayLabel = ov
+              ? (op.op === "add_daily_plan"
+                  ? `${op.day ? `${op.day} ` : ""}${op.title || op.taskName || ""}${op.content ? `：${op.content}` : ""}`
+                  : op.op === "add_comment"
+                    ? `${op.taskName ? `「${op.taskName}」` : ""}${op.content || ""}`
+                    : op.op === "reschedule_plan"
+                      ? `${op.taskName || op.label || ""} → ${op.toDay || ""}`
+                      : (op.label || op.taskName || op.title))
+              : (op.label || op.taskName || op.title);
             return (
               <div
                 key={idx}
                 className={`agent-proposal-row ${selectable ? "selectable" : ""} ${selectable && !checked ? "unchecked" : ""}`}
-                onClick={selectable ? () => toggleIdx(idx) : undefined}
+                onClick={selectable && !isRowEditing ? () => toggleIdx(idx) : undefined}
               >
                 {selectable ? (
                   <Checkbox
                     checked={checked}
                     onChange={() => toggleIdx(idx)}
-                    ariaLabel={`选择 ${op.label || op.op}`}
+                    ariaLabel={`选择 ${displayLabel || op.op}`}
                   />
                 ) : null}
                 <div className="agent-proposal-row-body">
-                  <div className="agent-proposal-row-main">
-                    <span className={`agent-op-tag tone-${meta.tone}`}>{meta.label}</span>
-                    <span className="agent-proposal-row-name">{op.label || op.taskName || op.title}</span>
-                  </div>
-                  {op.reason ? <div className="agent-proposal-meta">理由：{op.reason}</div> : null}
+                  {isRowEditing ? (
+                    <div className="agent-prop-editor" onClick={(e) => e.stopPropagation()}>
+                      {op.op === "add_daily_plan" ? (
+                        <>
+                          <input
+                            className="agent-prop-input"
+                            value={op.title || ""}
+                            maxLength={100}
+                            placeholder="排期事项标题"
+                            onChange={(e) => updateOpOverride(idx, { title: e.target.value })}
+                          />
+                          <input
+                            className="agent-prop-input"
+                            value={op.content || ""}
+                            maxLength={300}
+                            placeholder="补充说明或交付物（可选）"
+                            onChange={(e) => updateOpOverride(idx, { content: e.target.value })}
+                          />
+                          <div className="agent-prop-editor-row">
+                            <CustomDatePicker
+                              variant="sm"
+                              value={op.day || ""}
+                              onChange={(val) => updateOpOverride(idx, { day: val })}
+                              placeholder="排期日期"
+                              ariaLabel="选择排期日期"
+                            />
+                            <button type="button" className="btn btn-secondary btn-xs" onClick={() => setEditingIdx(null)}>
+                              完成
+                            </button>
+                          </div>
+                        </>
+                      ) : op.op === "add_comment" ? (
+                        <>
+                          <textarea
+                            className="agent-prop-textarea"
+                            rows={3}
+                            maxLength={1000}
+                            value={op.content || ""}
+                            placeholder="输入评论内容（支持 @姓名）"
+                            onChange={(e) => updateOpOverride(idx, { content: e.target.value })}
+                          />
+                          <div className="agent-prop-editor-row">
+                            <button type="button" className="btn btn-secondary btn-xs" onClick={() => setEditingIdx(null)}>
+                              完成
+                            </button>
+                          </div>
+                        </>
+                      ) : (
+                        <div className="agent-prop-editor-row">
+                          <span style={{ fontSize: 12, color: "var(--ink-secondary)" }}>调整至：</span>
+                          <CustomDatePicker
+                            variant="sm"
+                            value={op.toDay || ""}
+                            onChange={(val) => updateOpOverride(idx, { toDay: val })}
+                            placeholder="目标日期"
+                            ariaLabel="选择目标日期"
+                          />
+                          <button type="button" className="btn btn-secondary btn-xs" onClick={() => setEditingIdx(null)}>
+                            完成
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <>
+                      <div className="agent-proposal-row-main">
+                        <span className={`agent-op-tag tone-${meta.tone}`}>{meta.label}</span>
+                        <span className="agent-proposal-row-name">{displayLabel}</span>
+                        {ov ? <span className="agent-prop-edited-tag">已微调</span> : null}
+                        {canInlineEdit && isEditableOp ? (
+                          <button
+                            type="button"
+                            className="agent-prop-edit-btn"
+                            data-tooltip="微调该项内容或日期"
+                            aria-label="微调该项"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setEditingIdx(idx);
+                            }}
+                          >
+                            <Icon.Edit size={12} />
+                          </button>
+                        ) : null}
+                      </div>
+                      {op.reason ? <div className="agent-proposal-meta">理由：{op.reason}</div> : null}
+                    </>
+                  )}
                 </div>
               </div>
             );
@@ -515,10 +778,56 @@ function ProposalCard({
 
       {proposal.type === "push_dingtalk" ? (
         <div className="agent-dingtalk-preview">
-          <div className="agent-dingtalk-title">
-            标题：{proposal.payload?.title || "工作汇报"}
+          <div className="agent-dingtalk-head">
+            <div className="agent-dingtalk-title">
+              标题：{effectiveDingTalkTitle}
+              {dingTalkModified ? <span className="agent-prop-edited-tag" style={{ marginLeft: 6 }}>已微调</span> : null}
+            </div>
+            {canInlineEdit ? (
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={() => {
+                  if (!editingDingTalk && !dingTalkDraft) {
+                    setDingTalkDraft({
+                      title: proposal.payload?.title || "工作汇报",
+                      text: proposal.payload?.text || ""
+                    });
+                  }
+                  setEditingDingTalk((prev) => !prev);
+                }}
+              >
+                <Icon.Edit size={11} /> {editingDingTalk ? "预览" : "编辑正文"}
+              </button>
+            ) : null}
           </div>
-          <pre className="agent-dingtalk-body">{proposal.payload?.text || ""}</pre>
+          {editingDingTalk && canInlineEdit ? (
+            <div className="agent-prop-editor" style={{ marginTop: 6 }}>
+              <input
+                className="agent-prop-input"
+                maxLength={80}
+                value={effectiveDingTalkTitle}
+                placeholder="推送标题"
+                onChange={(e) => setDingTalkDraft((prev) => ({
+                  title: e.target.value,
+                  text: prev ? prev.text : (proposal.payload?.text || "")
+                }))}
+              />
+              <textarea
+                className="agent-prop-textarea"
+                rows={6}
+                maxLength={4000}
+                value={effectiveDingTalkText}
+                placeholder="输入推送到钉钉群的正文内容…"
+                onChange={(e) => setDingTalkDraft((prev) => ({
+                  title: prev ? prev.title : (proposal.payload?.title || "工作汇报"),
+                  text: e.target.value
+                }))}
+              />
+            </div>
+          ) : (
+            <pre className="agent-dingtalk-body">{effectiveDingTalkText}</pre>
+          )}
         </div>
       ) : null}
 
@@ -532,7 +841,12 @@ function ProposalCard({
                 type="button"
                 className="btn btn-primary btn-sm"
                 disabled={busy || (selectable && selectedCount === 0)}
-                onClick={() => onExecute(messageId, proposal, selectable ? [...selectedSet].sort((a, b) => a - b) : null)}
+                onClick={() => onExecute(
+                  messageId,
+                  proposal,
+                  selectable ? [...selectedSet].sort((a, b) => a - b) : null,
+                  buildOverridesPayload()
+                )}
               >
                 {busy
                   ? "执行中…"
@@ -608,6 +922,10 @@ export function AiAgentPanel({
 }) {
   const [conversations, setConversations] = useState([]);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [historySearch, setHistorySearch] = useState("");
+  const [renamingConvId, setRenamingConvId] = useState(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [renamingBusy, setRenamingBusy] = useState(false);
   const [loadingList, setLoadingList] = useState(false);
   const [loadingConv, setLoadingConv] = useState(false);
   const [conversationId, setConversationId] = useState("");
@@ -615,6 +933,16 @@ export function AiAgentPanel({
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState("");
   const [pinnedKbDoc, setPinnedKbDoc] = useState(null);
+  const [attachments, setAttachments] = useState([]);
+  const [parsingCount, setParsingCount] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [wideMode, setWideMode] = useState(() => {
+    try {
+      return window.localStorage.getItem(WIDE_MODE_STORAGE_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
   const [streaming, setStreaming] = useState(false);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [busyProposalKey, setBusyProposalKey] = useState(null);
@@ -624,6 +952,7 @@ export function AiAgentPanel({
   const panelRef = useRef(null);
   const scrollRef = useRef(null);
   const textareaRef = useRef(null);
+  const fileInputRef = useRef(null);
   const historyWrapRef = useRef(null);
   const streamAbortRef = useRef(null);
   const isNearBottomRef = useRef(true);
@@ -632,6 +961,7 @@ export function AiAgentPanel({
   const sendingRef = useRef(false);
   const recognitionRef = useRef(null);
   const intentionalStopRef = useRef(false);
+  const dragDepthRef = useRef(0);
 
   const supportsSpeech =
     typeof window !== "undefined" && Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -752,7 +1082,12 @@ export function AiAgentPanel({
     setMessages([]);
     setInputText("");
     setPinnedKbDoc(null);
+    setAttachments([]);
+    setParsingCount(0);
+    setDragOver(false);
     setHistoryOpen(false);
+    setHistorySearch("");
+    setRenamingConvId(null);
     setBusyProposalKey(null);
   }, [currentUser?.id, abortActiveStream, stopSpeech]);
 
@@ -848,6 +1183,24 @@ export function AiAgentPanel({
     setShowScrollDown(!near && el.scrollHeight > el.clientHeight + 120);
   }
 
+  const toggleWideMode = useCallback(() => {
+    setWideMode((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem(WIDE_MODE_STORAGE_KEY, next ? "1" : "0");
+      } catch {
+        // ignore storage quota errors
+      }
+      return next;
+    });
+  }, []);
+
+  const filteredConversations = useMemo(() => {
+    const q = historySearch.trim().toLowerCase();
+    if (!q) return conversations;
+    return conversations.filter((c) => String(c.title || "新会话").toLowerCase().includes(q));
+  }, [conversations, historySearch]);
+
   const handleNewConversation = useCallback(() => {
     abortActiveStream();
     convSwitchSeqRef.current += 1;
@@ -856,7 +1209,10 @@ export function AiAgentPanel({
     setConversationTitle("新会话");
     setMessages([]);
     setPinnedKbDoc(null);
+    setAttachments([]);
     setHistoryOpen(false);
+    setHistorySearch("");
+    setRenamingConvId(null);
     setShowScrollDown(false);
     isNearBottomRef.current = true;
     window.setTimeout(() => textareaRef.current?.focus(), 40);
@@ -865,6 +1221,7 @@ export function AiAgentPanel({
   async function handleSelectConversation(conv) {
     if (!conv?.id) return;
     setHistoryOpen(false);
+    setRenamingConvId(null);
     if (conv.id === conversationId && messages.length > 0) return;
     abortActiveStream();
     const seq = ++convSwitchSeqRef.current;
@@ -887,7 +1244,7 @@ export function AiAgentPanel({
           content: m.content || "",
           toolSteps: Array.isArray(m.toolSteps) ? m.toolSteps : [],
           proposals: Array.isArray(m.proposals) ? m.proposals : [],
-          activeTool: null,
+          activeTools: [],
           streaming: false,
           errorText: ""
         }))
@@ -900,6 +1257,26 @@ export function AiAgentPanel({
       if (convSwitchSeqRef.current === seq) {
         setLoadingConv(false);
       }
+    }
+  }
+
+  async function handleRenameConversation(event, convId) {
+    event?.stopPropagation?.();
+    const clean = renameDraft.trim();
+    if (!clean || renamingBusy) return;
+    setRenamingBusy(true);
+    try {
+      const updated = await renameAgentConversation(convId, clean);
+      setConversations((prev) => prev.map((c) => (c.id === convId ? { ...c, title: updated.title } : c)));
+      if (convId === conversationId) {
+        setConversationTitle(updated.title);
+      }
+      setRenamingConvId(null);
+      setRenameDraft("");
+    } catch (err) {
+      onToast?.(err?.message || "重命名会话失败", "error");
+    } finally {
+      setRenamingBusy(false);
     }
   }
 
@@ -916,8 +1293,97 @@ export function AiAgentPanel({
     }
   }
 
-  const sendMessage = useCallback(async (overrideText = null, { forceNewChat = false, pinnedDocOverride = undefined } = {}) => {
-    const text = String(overrideText !== null ? overrideText : inputText).trim();
+  const handleAttachFiles = useCallback(async (fileList) => {
+    const incoming = Array.from(fileList || []).filter(Boolean);
+    if (!incoming.length) return;
+    if (aiUnavailable) {
+      onToast?.("请先配置大模型后再上传临时文件分析", "warning");
+      return;
+    }
+    const remainingSlots = MAX_TEMP_ATTACHMENTS - attachments.length;
+    if (remainingSlots <= 0) {
+      onToast?.(`单轮最多附带 ${MAX_TEMP_ATTACHMENTS} 个临时文件`, "warning");
+      return;
+    }
+    const queue = incoming.slice(0, remainingSlots);
+    if (incoming.length > remainingSlots) {
+      onToast?.(`单轮最多附带 ${MAX_TEMP_ATTACHMENTS} 个临时文件，已选取前 ${remainingSlots} 个`, "warning");
+    }
+
+    setParsingCount((c) => c + queue.length);
+    for (const file of queue) {
+      try {
+        if (file.size > MAX_TEMP_ATTACHMENT_BYTES) {
+          onToast?.(`「${file.name}」超过 20 MB 上限，无法作为临时附件解析`, "warning");
+          continue;
+        }
+        const parsed = await parseAgentAttachment(file);
+        setAttachments((prev) => {
+          if (prev.length >= MAX_TEMP_ATTACHMENTS) return prev;
+          return [
+            ...prev,
+            {
+              id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+              fileName: parsed.fileName || file.name,
+              fileExt: parsed.fileExt || "",
+              kind: parsed.kind || "",
+              fileSize: parsed.fileSize || file.size,
+              charCount: parsed.charCount || parsed.text?.length || 0,
+              truncated: Boolean(parsed.truncated),
+              text: parsed.text || ""
+            }
+          ];
+        });
+      } catch (err) {
+        onToast?.(err?.message || `解析「${file.name}」失败`, "error");
+      } finally {
+        setParsingCount((c) => Math.max(0, c - 1));
+      }
+    }
+    window.setTimeout(() => textareaRef.current?.focus(), 30);
+  }, [aiUnavailable, attachments.length, onToast]);
+
+  function handlePanelDragEnter(event) {
+    if (aiUnavailable) return;
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  }
+
+  function handlePanelDragOver(event) {
+    if (aiUnavailable) return;
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = "copy";
+  }
+
+  function handlePanelDragLeave(event) {
+    if (!dragOver) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOver(false);
+  }
+
+  function handlePanelDrop(event) {
+    if (!event.dataTransfer?.types?.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    if (event.dataTransfer.files?.length) {
+      handleAttachFiles(event.dataTransfer.files);
+    }
+  }
+
+  const sendMessage = useCallback(async (
+    overrideText = null,
+    { forceNewChat = false, pinnedDocOverride = undefined, regenerate = false, attachmentsOverride = null } = {}
+  ) => {
+    const activeAttachments = Array.isArray(attachmentsOverride)
+      ? attachmentsOverride
+      : (regenerate ? [] : attachments);
+    const rawText = String(overrideText !== null ? overrideText : inputText).trim();
+    const text = rawText || (activeAttachments.length ? "请先帮我总结附件的核心要点，并列出需要重点跟进的事项。" : "");
     if (!text || sendingRef.current || loadingConv) return;
     const effectivePinnedDoc = pinnedDocOverride !== undefined ? pinnedDocOverride : pinnedKbDoc;
 
@@ -926,6 +1392,9 @@ export function AiAgentPanel({
     setStreaming(true);
     setHistoryOpen(false);
     if (overrideText === null) setInputText("");
+    if (!regenerate && !attachmentsOverride && attachments.length) {
+      setAttachments([]);
+    }
 
     const activeConvId = forceNewChat ? "" : conversationId;
     if (forceNewChat) {
@@ -935,34 +1404,56 @@ export function AiAgentPanel({
 
     const userClientKey = `u_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
     const assistantClientKey = `a_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const attachmentsPayload = activeAttachments.map((a) => ({
+      fileName: a.fileName,
+      fileExt: a.fileExt || "",
+      charCount: a.charCount || 0,
+      text: a.text
+    }));
+    const attachmentNames = activeAttachments.map((a) => a.fileName);
 
-    const baseMessages = forceNewChat ? [] : messages;
-    setMessages([
-      ...baseMessages,
-      {
-        id: 0,
-        clientKey: userClientKey,
-        role: "user",
-        content: text,
-        toolSteps: [],
-        proposals: [],
-        activeTool: null,
-        streaming: false,
-        errorText: ""
-      },
-      {
-        id: 0,
-        clientKey: assistantClientKey,
-        role: "assistant",
-        content: "",
-        toolSteps: [],
-        proposals: [],
-        activeTool: null,
-        streaming: true,
-        errorText: "",
-        retryPrompt: text
-      }
-    ]);
+    const pendingAssistant = {
+      id: 0,
+      clientKey: assistantClientKey,
+      role: "assistant",
+      content: "",
+      toolSteps: [],
+      proposals: [],
+      activeTools: [],
+      streaming: true,
+      errorText: "",
+      retryPrompt: text,
+      retryAttachments: attachmentsPayload
+    };
+
+    if (regenerate) {
+      setMessages((prev) => {
+        const trimmed = [...prev];
+        if (trimmed.length && trimmed[trimmed.length - 1].role === "assistant") {
+          trimmed.pop();
+        }
+        return [...trimmed, pendingAssistant];
+      });
+    } else {
+      const baseMessages = forceNewChat ? [] : messages;
+      setMessages([
+        ...baseMessages,
+        {
+          id: 0,
+          clientKey: userClientKey,
+          role: "user",
+          content: text,
+          attachmentNames,
+          attachmentsPayload,
+          toolSteps: [],
+          proposals: [],
+          activeTools: [],
+          streaming: false,
+          errorText: ""
+        },
+        pendingAssistant
+      ]);
+    }
     isNearBottomRef.current = true;
 
     const controller = new AbortController();
@@ -988,6 +1479,7 @@ export function AiAgentPanel({
         {
           conversationId: activeConvId,
           message: text,
+          regenerate: Boolean(regenerate && activeConvId),
           context: {
             todayKey,
             currentView,
@@ -995,7 +1487,9 @@ export function AiAgentPanel({
             selectedProjectName,
             activeTaskId,
             activeTaskName,
+            isWideMode: wideMode,
             ...(effectivePinnedDoc?.id ? { pinnedKbDoc: effectivePinnedDoc } : {}),
+            ...(attachmentsPayload.length ? { attachments: attachmentsPayload } : {}),
             isImpersonating,
             workspaceUserName: workspaceUser?.displayName || workspaceUser?.username || ""
           }
@@ -1008,18 +1502,19 @@ export function AiAgentPanel({
               if (payload?.conversationId) setConversationId(payload.conversationId);
               if (payload?.title) setConversationTitle(payload.title);
             } else if (eventName === "tool_start") {
+              const nextTool = {
+                id: payload?.id || `${payload?.tool || "t"}_${Date.now()}`,
+                tool: payload?.tool || "",
+                label: payload?.label || payload?.tool || "查询数据"
+              };
               updateAssistant((m) => ({
                 ...m,
-                activeTool: {
-                  id: payload?.id || "",
-                  tool: payload?.tool || "",
-                  label: payload?.label || payload?.tool || "查询数据"
-                }
+                activeTools: [...(m.activeTools || []).filter((t) => t.id !== nextTool.id), nextTool]
               }));
             } else if (eventName === "tool_end") {
               updateAssistant((m) => ({
                 ...m,
-                activeTool: null,
+                activeTools: (m.activeTools || []).filter((t) => t.id !== payload?.id),
                 toolSteps: [...(m.toolSteps || []), payload]
               }));
             } else if (eventName === "proposal" && payload?.proposal) {
@@ -1042,13 +1537,13 @@ export function AiAgentPanel({
                 content: typeof payload?.content === "string" ? payload.content : m.content,
                 toolSteps: Array.isArray(payload?.toolSteps) ? payload.toolSteps : m.toolSteps,
                 proposals: Array.isArray(payload?.proposals) ? payload.proposals : m.proposals,
-                activeTool: null,
+                activeTools: [],
                 streaming: false
               }));
             } else if (eventName === "error") {
               updateAssistant((m) => ({
                 ...m,
-                activeTool: null,
+                activeTools: [],
                 streaming: false,
                 errorText: payload?.message || "智能体处理失败，请重试"
               }));
@@ -1061,7 +1556,7 @@ export function AiAgentPanel({
         if (!receivedDone) {
           updateAssistant((m) => ({
             ...m,
-            activeTool: null,
+            activeTools: [],
             streaming: false,
             errorText: m.errorText || (!m.content && !m.proposals?.length ? "连接提前结束，请重试" : "")
           }));
@@ -1074,14 +1569,14 @@ export function AiAgentPanel({
       if (err?.code === "ABORTED" || err?.name === "AbortError") {
         updateAssistant((m) => ({
           ...m,
-          activeTool: null,
+          activeTools: [],
           streaming: false,
           content: m.content ? `${m.content}\n\n（已停止生成）` : "（已停止生成）"
         }));
       } else {
         updateAssistant((m) => ({
           ...m,
-          activeTool: null,
+          activeTools: [],
           streaming: false,
           errorText: err?.message || "请求失败，请稍后重试"
         }));
@@ -1094,6 +1589,7 @@ export function AiAgentPanel({
       }
     }
   }, [
+    attachments,
     inputText,
     loadingConv,
     stopSpeech,
@@ -1106,12 +1602,34 @@ export function AiAgentPanel({
     selectedProjectName,
     activeTaskId,
     activeTaskName,
+    wideMode,
     pinnedKbDoc,
     isImpersonating,
     workspaceUser,
     refreshConversations,
     onRefreshAiStatus
   ]);
+
+  const handleRegenerateLast = useCallback(() => {
+    if (streaming || loadingConv || !messages.length) return;
+    let lastUserMsg = null;
+    for (let i = messages.length - 1; i >= 0; i -= 1) {
+      if (messages[i]?.role === "user") {
+        lastUserMsg = messages[i];
+        break;
+      }
+    }
+    const lastAssistant = messages[messages.length - 1]?.role === "assistant" ? messages[messages.length - 1] : null;
+    const promptText = stripAttachmentPrefix(lastAssistant?.retryPrompt || lastUserMsg?.content || "").trim();
+    const retryAtts = lastAssistant?.retryAttachments?.length
+      ? lastAssistant.retryAttachments
+      : (lastUserMsg?.attachmentsPayload || []);
+    if (!promptText && !retryAtts.length) return;
+    sendMessage(promptText, {
+      regenerate: Boolean(conversationId),
+      attachmentsOverride: retryAtts
+    });
+  }, [streaming, loadingConv, messages, conversationId, sendMessage]);
 
   // Handle external command palette & KB "问AI" launches
   useEffect(() => {
@@ -1222,7 +1740,7 @@ export function AiAgentPanel({
     );
   }
 
-  async function handleExecuteProposal(messageId, proposal, selectedIndices) {
+  async function handleExecuteProposal(messageId, proposal, selectedIndices, overrides = null) {
     const key = `${messageId}:${proposal.id}`;
     if (busyProposalKey) return;
     setBusyProposalKey(key);
@@ -1234,6 +1752,7 @@ export function AiAgentPanel({
       }
       const res = await executeAgentProposal(messageId, proposal.id, {
         selectedIndices,
+        overrides,
         todayKey
       });
       if (res?.proposal) {
@@ -1305,7 +1824,7 @@ export function AiAgentPanel({
     if (event.key === "Enter" && !event.shiftKey) {
       if (event.nativeEvent?.isComposing || event.keyCode === 229) return;
       event.preventDefault();
-      if (!streaming && inputText.trim()) {
+      if (!streaming && parsingCount === 0 && (inputText.trim() || attachments.length > 0)) {
         sendMessage();
       }
     }
@@ -1316,10 +1835,24 @@ export function AiAgentPanel({
   return (
     <aside
       ref={panelRef}
-      className="ai-agent-panel"
+      className={`ai-agent-panel ${wideMode ? "wide" : ""} ${dragOver ? "drag-over" : ""}`}
       role="complementary"
       aria-label="工作台智能体"
+      onDragEnter={handlePanelDragEnter}
+      onDragOver={handlePanelDragOver}
+      onDragLeave={handlePanelDragLeave}
+      onDrop={handlePanelDrop}
     >
+      {dragOver ? (
+        <div className="agent-drop-overlay" aria-hidden="true">
+          <div className="agent-drop-box">
+            <Icon.Paperclip size={24} />
+            <div className="agent-drop-title">松开即可解析临时文件</div>
+            <div className="agent-drop-sub">支持 .docx / .xlsx / .pptx / .csv / .md / .txt / .json（不入知识库）</div>
+          </div>
+        </div>
+      ) : null}
+
       {/* Header */}
       <div className="agent-header">
         <div className="agent-history-wrap" ref={historyWrapRef}>
@@ -1327,8 +1860,14 @@ export function AiAgentPanel({
             type="button"
             className="agent-title-btn"
             onClick={() => {
-              setHistoryOpen((prev) => !prev);
-              if (!historyOpen) refreshConversations();
+              const nextOpen = !historyOpen;
+              setHistoryOpen(nextOpen);
+              if (nextOpen) {
+                refreshConversations();
+              } else {
+                setHistorySearch("");
+                setRenamingConvId(null);
+              }
             }}
             aria-expanded={historyOpen}
             data-tooltip="切换历史会话"
@@ -1345,41 +1884,129 @@ export function AiAgentPanel({
                   <Icon.Plus size={12} /> 新会话
                 </button>
               </div>
+              {conversations.length > 0 ? (
+                <div className="agent-history-search">
+                  <Icon.Search size={12} className="agent-history-search-icon" />
+                  <input
+                    className="agent-history-search-input"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="搜索历史会话…"
+                    aria-label="搜索历史会话"
+                  />
+                  {historySearch ? (
+                    <button
+                      type="button"
+                      className="agent-history-search-clear"
+                      aria-label="清空搜索"
+                      onClick={() => setHistorySearch("")}
+                    >
+                      <Icon.X size={11} />
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
               {loadingList && conversations.length === 0 ? (
                 <div className="agent-history-empty">加载中…</div>
-              ) : conversations.length === 0 ? (
-                <div className="agent-history-empty">暂无历史会话</div>
+              ) : filteredConversations.length === 0 ? (
+                <div className="agent-history-empty">{historySearch ? "未找到匹配的会话" : "暂无历史会话"}</div>
               ) : (
                 <div className="agent-history-list">
-                  {conversations.map((conv) => (
-                    <div
-                      key={conv.id}
-                      role="menuitem"
-                      tabIndex={0}
-                      className={`agent-history-item ${conv.id === conversationId ? "active" : ""}`}
-                      onClick={() => handleSelectConversation(conv)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          handleSelectConversation(conv);
-                        }
-                      }}
-                    >
-                      <div className="agent-history-item-main">
-                        <span className="agent-history-item-title">{conv.title || "新会话"}</span>
-                        <span className="agent-history-item-time">{formatConvTime(conv.updatedAt)}</span>
-                      </div>
-                      <button
-                        type="button"
-                        className="agent-history-del"
-                        data-tooltip="删除此会话"
-                        aria-label="删除此会话"
-                        onClick={(e) => handleDeleteConversation(e, conv.id)}
+                  {filteredConversations.map((conv) => {
+                    const isRenaming = renamingConvId === conv.id;
+                    return (
+                      <div
+                        key={conv.id}
+                        role="menuitem"
+                        tabIndex={0}
+                        className={`agent-history-item ${conv.id === conversationId ? "active" : ""}`}
+                        onClick={() => {
+                          if (!isRenaming) handleSelectConversation(conv);
+                        }}
+                        onKeyDown={(e) => {
+                          if (isRenaming) return;
+                          if (e.key === "Enter" || e.key === " ") {
+                            e.preventDefault();
+                            handleSelectConversation(conv);
+                          }
+                        }}
                       >
-                        <Icon.Trash size={13} />
-                      </button>
-                    </div>
-                  ))}
+                        {isRenaming ? (
+                          <div className="agent-history-rename-row" onClick={(e) => e.stopPropagation()}>
+                            <input
+                              className="agent-history-rename-input"
+                              value={renameDraft}
+                              maxLength={100}
+                              autoFocus
+                              onChange={(e) => setRenameDraft(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  handleRenameConversation(e, conv.id);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setRenamingConvId(null);
+                                }
+                              }}
+                            />
+                            <button
+                              type="button"
+                              className="agent-history-act"
+                              disabled={renamingBusy || !renameDraft.trim()}
+                              data-tooltip="保存名称"
+                              aria-label="保存名称"
+                              onClick={(e) => handleRenameConversation(e, conv.id)}
+                            >
+                              <Icon.Check size={13} />
+                            </button>
+                            <button
+                              type="button"
+                              className="agent-history-act"
+                              data-tooltip="取消"
+                              aria-label="取消重命名"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setRenamingConvId(null);
+                              }}
+                            >
+                              <Icon.X size={13} />
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <div className="agent-history-item-main">
+                              <span className="agent-history-item-title">{conv.title || "新会话"}</span>
+                              <span className="agent-history-item-time">{formatConvTime(conv.updatedAt)}</span>
+                            </div>
+                            <div className="agent-history-item-actions">
+                              <button
+                                type="button"
+                                className="agent-history-act"
+                                data-tooltip="重命名会话"
+                                aria-label="重命名会话"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRenamingConvId(conv.id);
+                                  setRenameDraft(conv.title || "");
+                                }}
+                              >
+                                <Icon.Edit size={12} />
+                              </button>
+                              <button
+                                type="button"
+                                className="agent-history-del"
+                                data-tooltip="删除此会话"
+                                aria-label="删除此会话"
+                                onClick={(e) => handleDeleteConversation(e, conv.id)}
+                              >
+                                <Icon.Trash size={13} />
+                              </button>
+                            </div>
+                          </>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -1387,6 +2014,15 @@ export function AiAgentPanel({
         </div>
 
         <div className="agent-header-actions">
+          <button
+            type="button"
+            className="btn btn-ghost btn-icon btn-sm agent-wide-toggle"
+            data-tooltip={wideMode ? "切回标准宽度" : "展开宽屏模式"}
+            aria-label={wideMode ? "切回标准宽度" : "展开宽屏模式"}
+            onClick={toggleWideMode}
+          >
+            {wideMode ? <Icon.Minimize2 size={15} /> : <Icon.Maximize2 size={15} />}
+          </button>
           <button
             type="button"
             className="btn btn-ghost btn-icon btn-sm"
@@ -1474,19 +2110,60 @@ export function AiAgentPanel({
           </div>
         ) : (
           <div className="agent-messages">
-            {messages.map((msg) => {
+            {messages.map((msg, msgIndex) => {
+              const isLastMessage = msgIndex === messages.length - 1;
               if (msg.role === "user") {
+                const cleanBubblePrompt = stripAttachmentPrefix(msg.content);
+                const inlineAttHeader = String(msg.content || "").match(/^【临时附件：([^】\n]+)】/);
+                const shownAttNames = msg.attachmentNames?.length
+                  ? msg.attachmentNames
+                  : (inlineAttHeader ? inlineAttHeader[1].split("、").filter(Boolean) : []);
                 return (
                   <div key={msg.clientKey} className="agent-msg-row user">
-                    <div className="agent-user-bubble">{msg.content}</div>
+                    {!streaming && cleanBubblePrompt ? (
+                      <button
+                        type="button"
+                        className="agent-user-reuse-btn"
+                        data-tooltip="填入输入框重新编辑"
+                        aria-label="填入输入框重新编辑"
+                        onClick={() => {
+                          setInputText(cleanBubblePrompt);
+                          window.setTimeout(() => {
+                            const el = textareaRef.current;
+                            if (el) {
+                              el.focus();
+                              el.setSelectionRange(el.value.length, el.value.length);
+                            }
+                          }, 20);
+                        }}
+                      >
+                        <Icon.Edit size={12} />
+                      </button>
+                    ) : null}
+                    <div className="agent-user-bubble">
+                      {shownAttNames.length > 0 ? (
+                        <div className="agent-user-att-tags">
+                          {shownAttNames.map((fn, i) => (
+                            <span key={`${fn}-${i}`} className="agent-user-att-tag">
+                              <Icon.Paperclip size={11} /> {fn}
+                            </span>
+                          ))}
+                        </div>
+                      ) : null}
+                      <div>{cleanBubblePrompt || msg.content}</div>
+                    </div>
                   </div>
                 );
               }
-              const showCopy = !msg.streaming && msg.content && msg.content.length >= 24 && !msg.errorText;
+              const showCopy = !msg.streaming && msg.content && msg.content.length >= 20 && !msg.errorText;
+              const showRegenerate = isLastMessage && !msg.streaming && !streaming && !msg.errorText;
               const msgKbSources = collectKbSourcesFromSteps(msg.toolSteps);
+              const followups = isLastMessage && !streaming
+                ? buildFollowupSuggestions(msg, { canAccessTeam, pinnedKbDoc })
+                : [];
               return (
                 <div key={msg.clientKey} className="agent-msg-row assistant">
-                  <ToolTraceBlock toolSteps={msg.toolSteps} activeTool={msg.activeTool} />
+                  <ToolTraceBlock toolSteps={msg.toolSteps} activeTools={msg.activeTools} />
 
                   {msg.content ? (
                     <RichAgentText
@@ -1496,7 +2173,7 @@ export function AiAgentPanel({
                       kbSources={msgKbSources}
                       onOpenKbDoc={onOpenKbDoc}
                     />
-                  ) : msg.streaming && !msg.activeTool && !(msg.proposals?.length) ? (
+                  ) : msg.streaming && !(msg.activeTools?.length) && !(msg.proposals?.length) ? (
                     <div className="agent-thinking-line">
                       <span className="agent-pulse-dot" />
                       <span>正在思考…</span>
@@ -1552,7 +2229,10 @@ export function AiAgentPanel({
                         <button
                           type="button"
                           className="btn btn-ghost btn-xs agent-retry-btn"
-                          onClick={() => sendMessage(msg.retryPrompt)}
+                          onClick={() => sendMessage(msg.retryPrompt, {
+                            regenerate: Boolean(conversationId),
+                            attachmentsOverride: msg.retryAttachments || []
+                          })}
                         >
                           <Icon.Refresh size={12} /> 重试
                         </button>
@@ -1576,19 +2256,48 @@ export function AiAgentPanel({
                     );
                   })}
 
-                  {showCopy ? (
+                  {showCopy || showRegenerate ? (
                     <div className="agent-msg-actions">
-                      <button
-                        type="button"
-                        className="agent-copy-btn"
-                        onClick={() => handleCopyText(msg.clientKey, msg.content)}
-                      >
-                        {copiedMsgKey === msg.clientKey ? (
-                          <><Icon.Check size={12} /> 已复制</>
-                        ) : (
-                          <><Icon.Copy size={12} /> 复制内容</>
-                        )}
-                      </button>
+                      {showCopy ? (
+                        <button
+                          type="button"
+                          className="agent-copy-btn"
+                          onClick={() => handleCopyText(msg.clientKey, msg.content)}
+                        >
+                          {copiedMsgKey === msg.clientKey ? (
+                            <><Icon.Check size={12} /> 已复制</>
+                          ) : (
+                            <><Icon.Copy size={12} /> 复制内容</>
+                          )}
+                        </button>
+                      ) : null}
+                      {showRegenerate ? (
+                        <button
+                          type="button"
+                          className="agent-copy-btn"
+                          data-tooltip="基于本轮问题重新生成回答"
+                          onClick={handleRegenerateLast}
+                        >
+                          <Icon.Refresh size={12} /> 重新生成
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {followups.length > 0 ? (
+                    <div className="agent-followup-row">
+                      {followups.map((prompt) => (
+                        <button
+                          key={prompt}
+                          type="button"
+                          className="agent-followup-chip"
+                          disabled={aiUnavailable || streaming}
+                          onClick={() => sendMessage(prompt)}
+                        >
+                          <Icon.Sparkles size={11} />
+                          <span>{prompt}</span>
+                        </button>
+                      ))}
                     </div>
                   ) : null}
                 </div>
@@ -1650,6 +2359,69 @@ export function AiAgentPanel({
             ) : null}
           </div>
         ) : null}
+        {attachments.length > 0 || parsingCount > 0 ? (
+          <div className="agent-attachments-bar">
+            <div className="agent-attachments-list">
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="agent-attachment-chip"
+                  data-tooltip={`${att.fileName}（已提取 ${att.charCount} 字${att.truncated ? "，超长已截断" : ""}）`}
+                >
+                  <Icon.FileText size={12} />
+                  <span className="agent-attachment-name">{att.fileName}</span>
+                  <span className="agent-attachment-meta">{att.charCount}字</span>
+                  <button
+                    type="button"
+                    className="agent-attachment-remove"
+                    aria-label={`移除 ${att.fileName}`}
+                    onClick={() => setAttachments((prev) => prev.filter((a) => a.id !== att.id))}
+                  >
+                    <Icon.X size={11} />
+                  </button>
+                </span>
+              ))}
+              {parsingCount > 0 ? (
+                <span className="agent-attachment-chip parsing">
+                  <span className="agent-pulse-dot" />
+                  <span>正在解析文件 ({parsingCount})…</span>
+                </span>
+              ) : null}
+            </div>
+            {!streaming && parsingCount === 0 && attachments.length > 0 && !inputText.trim() ? (
+              <div className="agent-pinned-quick-row">
+                {[
+                  "总结附件的核心要点",
+                  "拆解成正式任务并排期",
+                  "提取关键时间节点与风险"
+                ].map((q) => (
+                  <button
+                    key={q}
+                    type="button"
+                    className="agent-pinned-quick-chip"
+                    disabled={aiUnavailable}
+                    onClick={() => sendMessage(q)}
+                  >
+                    {q}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          hidden
+          multiple
+          accept={ACCEPTED_ATTACHMENT_EXTS}
+          onChange={(e) => {
+            if (e.target.files?.length) handleAttachFiles(e.target.files);
+            e.target.value = "";
+          }}
+        />
+
         <div className={`agent-composer-pill ${streaming ? "busy" : ""}`}>
           <textarea
             ref={textareaRef}
@@ -1662,12 +2434,24 @@ export function AiAgentPanel({
             placeholder={
               aiUnavailable
                 ? "请先在设置中心配置大模型…"
-                : pinnedKbDoc
-                  ? `针对《${pinnedKbDoc.title}》提问…`
-                  : "问任务、改排期、写日报，或粘贴会议纪要…"
+                : attachments.length > 0
+                  ? "告诉 AI 想如何分析/拆解上方附件，或直接回车总结…"
+                  : pinnedKbDoc
+                    ? `针对《${pinnedKbDoc.title}》提问…`
+                    : "问任务、改排期、写日报，或直接拖入文档分析…"
             }
           />
           <div className="agent-composer-actions">
+            <button
+              type="button"
+              className="agent-icon-btn"
+              data-tooltip={attachments.length >= MAX_TEMP_ATTACHMENTS ? `最多附带 ${MAX_TEMP_ATTACHMENTS} 个文件` : "附带临时文件分析（Word / Excel / PPT / TXT）"}
+              aria-label="附带临时文件分析"
+              disabled={aiUnavailable || streaming || attachments.length >= MAX_TEMP_ATTACHMENTS}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Icon.Paperclip size={15} />
+            </button>
             {supportsSpeech ? (
               <button
                 type="button"
@@ -1696,7 +2480,7 @@ export function AiAgentPanel({
                 className="agent-send-btn"
                 data-tooltip="发送 (Enter)"
                 aria-label="发送"
-                disabled={aiUnavailable || loadingConv || !inputText.trim()}
+                disabled={aiUnavailable || loadingConv || parsingCount > 0 || (!inputText.trim() && attachments.length === 0)}
                 onClick={() => sendMessage()}
               >
                 <Icon.ArrowUp size={16} />
@@ -1704,7 +2488,7 @@ export function AiAgentPanel({
             )}
           </div>
         </div>
-        <div className="agent-footnote">内容由 AI 生成，写操作均需你确认后执行</div>
+        <div className="agent-footnote">支持直接拖入 Word/Excel/PPT 分析 · 写操作均需你确认后执行</div>
       </div>
     </aside>
   );

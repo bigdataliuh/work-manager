@@ -5,6 +5,7 @@ import {
   normalizeAiText,
   normalizeMentionTextToChinese,
   recordAiUsage,
+  resolveModelForTier,
   validateSafeAiBaseUrl
 } from "./ai-service.js";
 import {
@@ -85,6 +86,15 @@ const TOOL_LABELS = {
   propose_update_workspace: "生成变更确认卡片",
   propose_push_dingtalk: "生成钉钉推送确认卡片"
 };
+
+const READ_ONLY_AGENT_TOOLS = new Set([
+  "query_workspace",
+  "get_task_detail",
+  "query_org_and_projects",
+  "get_my_notifications",
+  "draft_work_report",
+  "search_knowledge_base"
+]);
 
 function genAgentId(prefix = "ag") {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
@@ -704,6 +714,8 @@ export function buildAgentSystemPrompt({
   activeTaskId = "",
   activeTaskName = "",
   pinnedKbDoc = null,
+  isWideMode = false,
+  hasAttachments = false,
   isImpersonating = false,
   workspaceUserName = "",
   categories = [],
@@ -748,6 +760,9 @@ export function buildAgentSystemPrompt({
   if (pinnedKbDoc?.id && pinnedKbDoc?.title) {
     screenHints.push(`当前已锁定知识库文档：《${pinnedKbDoc.title}》(documentId=${pinnedKbDoc.id}${pinnedKbDoc.scopeLabel ? `，${pinnedKbDoc.scopeLabel}` : ""})——回答相关问题时必须优先调用 search_knowledge_base 并传入 documentId=${pinnedKbDoc.id} 精准读取该文档`);
   }
+  if (hasAttachments) {
+    screenHints.push("本轮消息附带了用户刚上传的临时参考文件正文（已附在用户消息下方），请直接基于文件内容完成总结、提炼或拆解任务，无需重复检索知识库来寻找该临时文件");
+  }
 
   const orgContextLine = canAccessTeam
     ? `可查看部门列表：${JSON.stringify((visibleDepartments || []).slice(0, 30).map((d) => ({ id: d.id, name: d.name })))}。\n`
@@ -778,7 +793,9 @@ ${orgContextLine}${webhookLine}
    - 当用户说“这个项目 / 这个任务 / 她下周忙不忙”时，优先结合上方“当前界面”上下文直接定位，无需反问。
 3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的只读确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、勾选完成、改字段/清单、发评论 @同事、处理 @提醒、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
 4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，一次调 \`query_workspace({ startDay: "${todayKey}", endDay: "${todayKey}" })\` 拿到已有排期、全部活跃任务、逾期、阻塞和顺延项，挑出最值得聚焦的 3~5 件事，调用 \`propose_update_workspace\`（\`add_daily_plan\`）生成确认卡片。
-5. 排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现；提到用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；引用知识库文档时尽量用完整书名号《文档标题》括起来（前端会自动渲染为可点击预览/下载来源）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。`;
+5. ${isWideMode
+    ? "排版适配宽屏阅读模式：当前对话窗处于宽屏展开状态，在呈现多任务对比、团队排期/负荷汇总或附件要点清单时可使用简洁的 Markdown 表格（控制在 3~5 列、单元格简短），也可使用清晰的分组标题和要点列表；"
+    : "排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现；"}提到用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；引用知识库文档时尽量用完整书名号《文档标题》括起来（前端会自动渲染为可点击预览/下载来源）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。`;
 }
 
 // ---- Pure State Mutation Engine for Confirmed Proposals (also unit-tested) ----
@@ -2117,7 +2134,13 @@ async function streamOneLlmRoundOnce({ baseUrl, apiKey, model, messages, tools, 
         : response.status === 429
           ? "上游模型调用频率受限，请稍后重试"
           : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
-      throw Object.assign(new Error(clientHint), { code: "AI_UPSTREAM_ERROR" });
+      const isTransientHttp = response.status === 429 || response.status >= 500;
+      throw Object.assign(new Error(clientHint), {
+        code: "AI_UPSTREAM_ERROR",
+        httpStatus: response.status,
+        reason: `http_${response.status}`,
+        retryable: isTransientHttp && !emittedAnyDelta
+      });
     }
 
     const contentType = String(response.headers.get("content-type") || "").toLowerCase();
@@ -2182,7 +2205,7 @@ async function streamOneLlmRoundOnce({ baseUrl, apiKey, model, messages, tools, 
     if (parentSignal?.aborted) throw err;
     if (timedOutReason) {
       throw Object.assign(
-        new Error("AI 模型响应超时，请稍后点击重试（如持续超时可在设置中心切换 qwen3.8-max 或 qwen4-max）"),
+        new Error("AI 模型响应超时，请稍后点击重试"),
         { code: "AI_UPSTREAM_TIMEOUT", retryable: !emittedAnyDelta, reason: timedOutReason }
       );
     }
@@ -2199,23 +2222,31 @@ async function streamOneLlmRoundOnce({ baseUrl, apiKey, model, messages, tools, 
   }
 }
 
-async function streamOneLlmRound({ baseUrl, apiKey, model, messages, tools, signal, onTextDelta }) {
+async function streamOneLlmRound({ baseUrl, apiKey, model, fallbackModel = "", messages, tools, signal, onTextDelta }) {
+  const hasFallback = Boolean(fallbackModel && fallbackModel !== model);
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    const targetModel = attempt === 1 && hasFallback ? fallbackModel : model;
     try {
-      return await streamOneLlmRoundOnce({
+      const res = await streamOneLlmRoundOnce({
         baseUrl,
         apiKey,
-        model,
+        model: targetModel,
         messages,
         tools,
         parentSignal: signal,
         onTextDelta
       });
+      return {
+        ...res,
+        usedModel: targetModel,
+        usedFallback: attempt === 1 && hasFallback
+      };
     } catch (err) {
       if (signal?.aborted || attempt >= 1 || !err?.retryable) {
         throw err;
       }
-      console.warn(`[agent] retrying stalled/transient LLM round (attempt=${attempt + 1}, model=${model}, reason=${err.reason || err.code})`);
+      const nextModel = hasFallback ? fallbackModel : model;
+      console.warn(`[agent] retrying stalled/transient LLM round (attempt=${attempt + 1}, from=${targetModel}, to=${nextModel}, reason=${err.reason || err.code})`);
     }
   }
   throw Object.assign(new Error("AI 模型响应超时，请稍后重试"), { code: "AI_UPSTREAM_ERROR" });
@@ -2286,6 +2317,44 @@ export async function deleteAgentConversation(actor, conversationId) {
   return result.affectedRows > 0;
 }
 
+export async function renameAgentConversation(actor, conversationId, title) {
+  const cleanId = String(conversationId || "").trim();
+  const cleanTitle = String(title || "").replace(/[\r\n]+/g, " ").trim().slice(0, 100);
+  if (!cleanId) {
+    throw Object.assign(new Error("会话 ID 无效"), { code: "INVALID_INPUT" });
+  }
+  if (!cleanTitle) {
+    throw Object.assign(new Error("请输入有效的会话标题"), { code: "INVALID_INPUT" });
+  }
+  const pool = getDbPool();
+  const [result] = await pool.query(
+    "UPDATE ai_conversations SET title = ? WHERE id = ? AND user_id = ?",
+    [cleanTitle, cleanId, actor.id]
+  );
+  if (result.affectedRows === 0) {
+    throw Object.assign(new Error("会话不存在"), { code: "NOT_FOUND" });
+  }
+  return { id: cleanId, title: cleanTitle };
+}
+
+function sanitizeAgentAttachments(rawAttachments) {
+  if (!Array.isArray(rawAttachments) || !rawAttachments.length) return [];
+  const items = rawAttachments
+    .filter((item) => item && typeof item === "object" && String(item.text || "").trim())
+    .slice(0, 3);
+  if (!items.length) return [];
+  const totalBudget = 16000;
+  const perFileBudget = Math.floor(totalBudget / items.length);
+  return items.map((item, idx) => {
+    const fileName = String(item.fileName || `附件${idx + 1}`).replace(/[\r\n]+/g, " ").trim().slice(0, 120) || `附件${idx + 1}`;
+    const rawText = String(item.text || "").trim();
+    const text = rawText.length > perFileBudget
+      ? `${rawText.slice(0, perFileBudget)}\n…（后续内容已截断）`
+      : rawText;
+    return { fileName, text, charCount: text.length };
+  });
+}
+
 // ---- Main Streaming Agent Entrypoint ----
 
 export async function runAgentChatStream({
@@ -2293,12 +2362,21 @@ export async function runAgentChatStream({
   conversationId = "",
   message = "",
   context = {},
+  regenerate = false,
   signal,
   emit
 }) {
-  const cleanMsg = String(message || "").trim();
-  if (!cleanMsg || cleanMsg.length > 8000) {
+  const attachments = sanitizeAgentAttachments(context?.attachments);
+  const rawInputMsg = String(message || "").trim();
+  let cleanMsg = rawInputMsg;
+  if (!cleanMsg && attachments.length) {
+    cleanMsg = "请先帮我总结附件的核心要点，并列出需要重点跟进的事项。";
+  }
+  if (!regenerate && (!cleanMsg || cleanMsg.length > 8000)) {
     throw Object.assign(new Error("请输入问题或需求（不超过 8000 字）"), { code: "INVALID_INPUT" });
+  }
+  if (cleanMsg.length > 8000) {
+    throw Object.assign(new Error("问题内容不能超过 8000 字"), { code: "INVALID_INPUT" });
   }
 
   const cfg = await loadAiRuntimeConfig();
@@ -2306,6 +2384,7 @@ export async function runAgentChatStream({
     throw Object.assign(new Error("AI 服务尚未配置或已关闭，请联系超级管理员在「设置 → AI 助手配置」填入 API Key"), { code: "AI_NOT_CONFIGURED" });
   }
   const safeBaseUrl = await validateSafeAiBaseUrl(cfg.baseUrl, { resolveDns: cfg.provider === "custom" });
+  const routed = resolveModelForTier(cfg, "primary");
 
   const inFlight = activeAgentStreamsByUser.get(actor.id) || 0;
   if (inFlight >= MAX_CONCURRENT_AGENT_STREAMS) {
@@ -2318,16 +2397,45 @@ export async function runAgentChatStream({
     let convId = String(conversationId || "").trim();
     let convTitle = "";
     let historyMessages = [];
+    let reusedExistingUserRow = false;
 
     if (convId) {
       const existing = await getAgentConversation(actor, convId);
       if (existing) {
         convTitle = existing.title;
-        historyMessages = existing.messages.slice(-MAX_HISTORY_MESSAGES);
+        const allExisting = [...existing.messages];
+        if (regenerate && allExisting.length) {
+          const lastMsg = allExisting[allExisting.length - 1];
+          if (lastMsg.role === "assistant") {
+            await pool.query(
+              "DELETE FROM ai_messages WHERE id = ? AND conversation_id = ? AND user_id = ?",
+              [lastMsg.id, convId, actor.id]
+            );
+            allExisting.pop();
+          }
+          const trailingUser = allExisting[allExisting.length - 1];
+          if (trailingUser && trailingUser.role === "user") {
+            reusedExistingUserRow = true;
+            if (!cleanMsg) cleanMsg = String(trailingUser.content || "").trim();
+            allExisting.pop();
+          }
+        }
+        historyMessages = allExisting.slice(-MAX_HISTORY_MESSAGES);
       } else {
         convId = "";
       }
     }
+
+    if (!cleanMsg) {
+      throw Object.assign(new Error("没有可重新生成的用户消息"), { code: "INVALID_INPUT" });
+    }
+
+    const attachmentHeader = attachments.length
+      ? `【临时附件：${attachments.map((a) => a.fileName).join("、")}】`
+      : "";
+    const storedUserContent = attachmentHeader && !cleanMsg.startsWith("【临时附件：")
+      ? `${attachmentHeader}\n${cleanMsg}`
+      : cleanMsg;
 
     if (!convId) {
       convId = genAgentId("conv");
@@ -2338,13 +2446,15 @@ export async function runAgentChatStream({
       );
     }
 
-    await pool.query(
-      "INSERT INTO ai_messages (conversation_id, user_id, role, content) VALUES (?, ?, 'user', ?)",
-      [convId, actor.id, cleanMsg]
-    );
+    if (!reusedExistingUserRow) {
+      await pool.query(
+        "INSERT INTO ai_messages (conversation_id, user_id, role, content) VALUES (?, ?, 'user', ?)",
+        [convId, actor.id, storedUserContent]
+      );
+    }
     await pool.query("UPDATE ai_conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [convId]);
 
-    emit("session", { conversationId: convId, title: convTitle, model: cfg.model });
+    emit("session", { conversationId: convId, title: convTitle, model: routed.model });
 
     const clock = getBeijingClock();
     const todayKey = isValidIsoDay(context?.todayKey) ? context.todayKey : clock.dateStr;
@@ -2394,6 +2504,8 @@ export async function runAgentChatStream({
       activeTaskId: String(context?.activeTaskId || "").slice(0, 64),
       activeTaskName: String(context?.activeTaskName || "").slice(0, 100),
       pinnedKbDoc: rawPinnedDoc,
+      isWideMode: Boolean(context?.isWideMode),
+      hasAttachments: attachments.length > 0,
       isImpersonating: Boolean(context?.isImpersonating),
       workspaceUserName: String(context?.workspaceUserName || "").slice(0, 40),
       categories: stateRec.state?.categories || [],
@@ -2402,6 +2514,12 @@ export async function runAgentChatStream({
       manageableWebhooks: enabledWebhooks,
       canAccessTeam
     });
+
+    const llmUserContent = attachments.length
+      ? `${cleanMsg}\n\n---\n以下是用户本轮附加的临时参考文件内容（仅用于本次分析，未存入知识库）：\n${attachments
+          .map((a, idx) => `【附件 ${idx + 1}：${a.fileName}】\n${a.text}`)
+          .join("\n\n")}`
+      : cleanMsg;
 
     const tools = buildAgentToolDefinitions({ canAccessTeam });
     const llmMessages = [
@@ -2414,7 +2532,7 @@ export async function runAgentChatStream({
         }
         return { role: m.role === "assistant" ? "assistant" : "user", content: m.content || "" };
       }),
-      { role: "user", content: cleanMsg }
+      { role: "user", content: llmUserContent }
     ];
 
     const toolSteps = [];
@@ -2423,6 +2541,56 @@ export async function runAgentChatStream({
     let finalAssistantText = "";
     let totalPromptTokens = 0;
     let totalCompletionTokens = 0;
+    let activeModel = routed.model;
+    let anyRoundUsedFallback = false;
+
+    const runOneToolCall = async (tc) => {
+      const toolName = tc.function?.name || "";
+      const label = TOOL_LABELS[toolName] || toolName;
+      const stepId = tc.id || genAgentId("step");
+      const stepStarted = Date.now();
+      emit("tool_start", { id: stepId, tool: toolName, label });
+
+      let parsedArgs = {};
+      try {
+        parsedArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+      } catch {
+        parsedArgs = {};
+      }
+
+      let toolOut;
+      let ok = true;
+      try {
+        toolOut = await executeAgentTool(toolName, parsedArgs, {
+          actor,
+          todayKey,
+          weekStart,
+          weekEnd,
+          canAccessTeam,
+          pinnedKbDoc: rawPinnedDoc,
+          proposals,
+          mentionUsers,
+          visibleProjects,
+          onProposal: (prop) => emit("proposal", { proposal: prop })
+        });
+        if (toolOut?.data?.error) ok = false;
+      } catch (err) {
+        ok = false;
+        toolOut = { summary: "工具调用异常", data: { error: err?.message || "工具执行失败" } };
+      }
+
+      const stepRecord = {
+        id: stepId,
+        tool: toolName,
+        label,
+        summary: toolOut?.summary || (ok ? "完成" : "失败"),
+        ok,
+        durationMs: Date.now() - stepStarted,
+        ...(Array.isArray(toolOut?.kbSources) && toolOut.kbSources.length ? { kbSources: toolOut.kbSources } : {})
+      };
+      emit("tool_end", stepRecord);
+      return { tc, stepRecord, toolOut };
+    };
 
     try {
       for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
@@ -2431,7 +2599,8 @@ export async function runAgentChatStream({
         const roundRes = await streamOneLlmRound({
           baseUrl: safeBaseUrl,
           apiKey: cfg.apiKey,
-          model: cfg.model,
+          model: routed.model,
+          fallbackModel: routed.fallbackModel,
           messages: llmMessages,
           tools: round === MAX_TOOL_ROUNDS - 1 ? [] : tools,
           signal,
@@ -2440,6 +2609,8 @@ export async function runAgentChatStream({
           }
         });
 
+        if (roundRes.usedModel) activeModel = roundRes.usedModel;
+        if (roundRes.usedFallback) anyRoundUsedFallback = true;
         totalPromptTokens += roundRes.usage?.promptTokens || 0;
         totalCompletionTokens += roundRes.usage?.completionTokens || 0;
 
@@ -2457,58 +2628,43 @@ export async function runAgentChatStream({
           tool_calls: roundRes.toolCalls
         });
 
-        for (const tc of roundRes.toolCalls) {
+        // Execute independent read-only tool calls concurrently, then any write-proposal calls sequentially,
+        // while keeping tool_call results strictly ordered to match roundRes.toolCalls.
+        const indexedCalls = roundRes.toolCalls.map((tc, index) => ({
+          tc,
+          index,
+          isReadOnly: READ_ONLY_AGENT_TOOLS.has(tc.function?.name || "")
+        }));
+        const resultsByIndex = new Array(indexedCalls.length);
+        const readOnlyCalls = indexedCalls.filter((item) => item.isReadOnly);
+        const sequentialCalls = indexedCalls.filter((item) => !item.isReadOnly);
+
+        if (readOnlyCalls.length > 1) {
+          const parallelResults = await Promise.all(
+            readOnlyCalls.map(async (item) => ({
+              index: item.index,
+              result: await runOneToolCall(item.tc)
+            }))
+          );
+          for (const entry of parallelResults) {
+            resultsByIndex[entry.index] = entry.result;
+          }
+        } else if (readOnlyCalls.length === 1 && !signal?.aborted) {
+          resultsByIndex[readOnlyCalls[0].index] = await runOneToolCall(readOnlyCalls[0].tc);
+        }
+
+        for (const item of sequentialCalls) {
           if (signal?.aborted) break;
-          const toolName = tc.function?.name || "";
-          const label = TOOL_LABELS[toolName] || toolName;
-          const stepId = tc.id || genAgentId("step");
-          const stepStarted = Date.now();
-          emit("tool_start", { id: stepId, tool: toolName, label });
+          resultsByIndex[item.index] = await runOneToolCall(item.tc);
+        }
 
-          let parsedArgs = {};
-          try {
-            parsedArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
-          } catch {
-            parsedArgs = {};
-          }
-
-          let toolOut;
-          let ok = true;
-          try {
-            toolOut = await executeAgentTool(toolName, parsedArgs, {
-              actor,
-              todayKey,
-              weekStart,
-              weekEnd,
-              canAccessTeam,
-              pinnedKbDoc: rawPinnedDoc,
-              proposals,
-              mentionUsers,
-              visibleProjects,
-              onProposal: (prop) => emit("proposal", { proposal: prop })
-            });
-            if (toolOut?.data?.error) ok = false;
-          } catch (err) {
-            ok = false;
-            toolOut = { summary: "工具调用异常", data: { error: err?.message || "工具执行失败" } };
-          }
-
-          const stepRecord = {
-            id: stepId,
-            tool: toolName,
-            label,
-            summary: toolOut?.summary || (ok ? "完成" : "失败"),
-            ok,
-            durationMs: Date.now() - stepStarted,
-            ...(Array.isArray(toolOut?.kbSources) && toolOut.kbSources.length ? { kbSources: toolOut.kbSources } : {})
-          };
-          toolSteps.push(stepRecord);
-          emit("tool_end", stepRecord);
-
+        for (const res of resultsByIndex) {
+          if (!res) continue;
+          toolSteps.push(res.stepRecord);
           llmMessages.push({
             role: "tool",
-            tool_call_id: tc.id,
-            content: JSON.stringify(toolOut?.data ?? {})
+            tool_call_id: res.tc.id,
+            content: JSON.stringify(res.toolOut?.data ?? {})
           });
         }
 
@@ -2537,7 +2693,7 @@ export async function runAgentChatStream({
           finalAssistantText.trim(),
           toolSteps.length ? JSON.stringify(toolSteps) : null,
           proposals.length ? JSON.stringify(proposals) : null,
-          cfg.model
+          activeModel
         ]
       );
       await pool.query("UPDATE ai_conversations SET updated_at = CURRENT_TIMESTAMP WHERE id = ?", [convId]);
@@ -2545,18 +2701,19 @@ export async function runAgentChatStream({
       await recordAiUsage({
         userId: actor.id,
         feature: "agent_chat",
-        model: cfg.model,
+        model: activeModel,
         promptTokens: totalPromptTokens,
         completionTokens: totalCompletionTokens,
         durationMs: Date.now() - startedAt,
-        status: "ok"
+        status: anyRoundUsedFallback ? "fallback_ok" : "ok"
       });
 
       emit("done", {
         conversationId: convId,
         title: convTitle,
         messageId: Number(insertRes.insertId),
-        model: cfg.model,
+        model: activeModel,
+        usedFallback: anyRoundUsedFallback,
         content: finalAssistantText.trim(),
         toolSteps,
         proposals
@@ -2566,7 +2723,7 @@ export async function runAgentChatStream({
         await recordAiUsage({
           userId: actor.id,
           feature: "agent_chat",
-          model: cfg.model,
+          model: activeModel,
           durationMs: Date.now() - startedAt,
           status: "error"
         });
@@ -2582,7 +2739,93 @@ export async function runAgentChatStream({
 
 // ---- Execute or Reject a Confirmed Proposal Card ----
 
-export async function executeAgentProposal(actor, { messageId, proposalId, selectedIndices = null, todayKey = "" }) {
+export function applyProposalOverrides(proposal, overrides, mentionUsers = []) {
+  const next = structuredClone(proposal);
+  if (!overrides || typeof overrides !== "object" || !next?.payload) return next;
+
+  if (next.type === "push_dingtalk") {
+    if (typeof overrides.title === "string" && overrides.title.trim()) {
+      next.payload.title = normalizeAiText(overrides.title, { stripMarkdown: true }).slice(0, 80);
+    }
+    if (typeof overrides.text === "string" && overrides.text.trim()) {
+      next.payload.text = normalizeAiText(overrides.text, { stripMarkdown: true }).slice(0, 4000);
+    }
+    return next;
+  }
+
+  if (next.type === "create_items" && Array.isArray(next.payload.items) && overrides.items && typeof overrides.items === "object") {
+    const isInbox = next.payload.mode === "inbox";
+    next.payload.items = next.payload.items.map((item, idx) => {
+      const ov = overrides.items[idx] ?? overrides.items[String(idx)];
+      if (!ov || typeof ov !== "object") return item;
+      const updated = { ...item };
+      if (typeof ov.name === "string" && ov.name.trim()) {
+        updated.name = normalizeMentionTextToChinese(ov.name.trim(), mentionUsers).slice(0, isInbox ? 200 : 100);
+      }
+      if (isInbox) {
+        if (typeof ov.day === "string" && isValidIsoDay(ov.day.trim())) {
+          updated.day = ov.day.trim();
+        }
+      } else {
+        if (typeof ov.priority === "string" && VALID_PRIORITIES.has(ov.priority)) {
+          updated.priority = ov.priority;
+        }
+        if (typeof ov.deadlineDate === "string") {
+          const cleanDay = ov.deadlineDate.trim();
+          if (!cleanDay) updated.deadlineDate = "";
+          else if (isValidIsoDay(cleanDay)) updated.deadlineDate = cleanDay;
+        }
+        if (typeof ov.description === "string") {
+          updated.description = normalizeMentionTextToChinese(ov.description.trim(), mentionUsers).slice(0, 1000);
+        }
+      }
+      return updated;
+    });
+    return next;
+  }
+
+  if (next.type === "update_workspace" && Array.isArray(next.payload.operations) && overrides.operations && typeof overrides.operations === "object") {
+    next.payload.operations = next.payload.operations.map((opItem, idx) => {
+      const ov = overrides.operations[idx] ?? overrides.operations[String(idx)];
+      if (!ov || typeof ov !== "object") return opItem;
+      const updated = { ...opItem };
+      if (updated.op === "add_daily_plan") {
+        if (typeof ov.day === "string" && isValidIsoDay(ov.day.trim())) updated.day = ov.day.trim();
+        if (typeof ov.title === "string" && ov.title.trim()) {
+          updated.title = normalizeMentionTextToChinese(ov.title.trim(), mentionUsers).slice(0, 100);
+        }
+        if (typeof ov.content === "string") {
+          updated.content = normalizeMentionTextToChinese(ov.content.trim(), mentionUsers).slice(0, 300);
+        }
+      } else if (updated.op === "add_comment") {
+        if (typeof ov.content === "string" && ov.content.trim()) {
+          updated.content = normalizeMentionTextToChinese(ov.content.trim(), mentionUsers).slice(0, 1000);
+        }
+      } else if (updated.op === "reschedule_plan") {
+        if (typeof ov.toDay === "string" && isValidIsoDay(ov.toDay.trim())) updated.toDay = ov.toDay.trim();
+      } else if (updated.op === "update_task" && ov.patch && typeof ov.patch === "object") {
+        const nextPatch = { ...(updated.patch || {}) };
+        if (typeof ov.patch.priority === "string" && VALID_PRIORITIES.has(ov.patch.priority)) {
+          nextPatch.priority = ov.patch.priority;
+        }
+        if (typeof ov.patch.status === "string" && VALID_STATUSES.has(ov.patch.status)) {
+          nextPatch.status = ov.patch.status;
+        }
+        if (typeof ov.patch.deadlineDate === "string") {
+          const cleanDay = ov.patch.deadlineDate.trim();
+          if (!cleanDay || isValidIsoDay(cleanDay)) nextPatch.deadlineDate = cleanDay;
+        }
+        updated.patch = nextPatch;
+      }
+      return updated;
+    });
+    return next;
+  }
+
+  return next;
+}
+
+export async function executeAgentProposal(actor, { messageId, proposalId, selectedIndices = null, overrides = null, todayKey = "" }) {
   const msgId = Number(messageId);
   const propId = String(proposalId || "").trim();
   if (!Number.isInteger(msgId) || msgId <= 0 || !propId) {
@@ -2612,7 +2855,13 @@ export async function executeAgentProposal(actor, { messageId, proposalId, selec
     throw Object.assign(new Error("该操作卡片已取消"), { code: "INVALID_INPUT" });
   }
 
-  const effectiveProposal = structuredClone(target);
+  const allUsersForMentions = overrides ? await listUsers() : [];
+  const mentionUsersForOverrides = allUsersForMentions
+    .filter((u) => u.isActive && !isRootAdmin(u))
+    .map((u) => presentUserForActor(actor, u));
+
+  const overriddenTarget = applyProposalOverrides(target, overrides, mentionUsersForOverrides);
+  const effectiveProposal = structuredClone(overriddenTarget);
   if (Array.isArray(selectedIndices)) {
     const keep = new Set(selectedIndices.map(Number));
     if (effectiveProposal.type === "create_items" && Array.isArray(effectiveProposal.payload?.items)) {
@@ -2626,7 +2875,7 @@ export async function executeAgentProposal(actor, { messageId, proposalId, selec
     const { webhookId, title, text } = effectiveProposal.payload || {};
     const pushed = await pushReportToWebhook(actor, webhookId, { title, text });
     const updatedTarget = {
-      ...target,
+      ...overriddenTarget,
       status: "applied",
       resultMessage: `已推送至「${pushed.webhookName || effectiveProposal.payload?.webhookName || "钉钉群"}」`
     };
@@ -2666,7 +2915,7 @@ export async function executeAgentProposal(actor, { messageId, proposalId, selec
   if (hasStateOps) {
     const [currentRec, allUsers] = await Promise.all([
       getStateRecord(targetWorkspaceId, actor),
-      listUsers()
+      allUsersForMentions.length ? Promise.resolve(allUsersForMentions) : listUsers()
     ]);
     const mentionUsers = allUsers.filter((u) => u.isActive && !isRootAdmin(u)).map((u) => presentUserForActor(actor, u));
 
@@ -2735,7 +2984,7 @@ export async function executeAgentProposal(actor, { messageId, proposalId, selec
   }
 
   const updatedTarget = {
-    ...target,
+    ...overriddenTarget,
     status: "applied",
     resultMessage: summaryParts.join("；"),
     ...(typeof previousRevision === "number" ? { previousRevision, targetWorkspaceId } : {})
