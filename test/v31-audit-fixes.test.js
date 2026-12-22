@@ -24,9 +24,15 @@ import {
   applyProposalOverrides,
   buildAgentSystemPrompt,
   buildAgentToolDefinitions,
+  compactToolPayloadForLlm,
   createStreamRoundAccumulator,
+  extractEntityRefsFromToolOutput,
+  formatEntityRefsNote,
+  mergeSessionAttachments,
+  normalizeAutoTitle,
   rollupDailyTrendToWeeks,
-  sanitizeSafeLinkUrl
+  sanitizeSafeLinkUrl,
+  selectMessagesToCompact
 } from "../server/ai-agent.js";
 import { getHierarchyRank, readSessionCookie } from "../server/auth-repository.js";
 import {
@@ -1685,5 +1691,88 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(rolled.length, 2);
     assert.deepEqual(rolled[0], { weekStart: "2026-12-14", weekEnd: "2026-12-20", total: 10, done: 8, completionRate: 80 });
     assert.deepEqual(rolled[1], { weekStart: "2026-12-21", weekEnd: "2026-12-27", total: 5, done: 2, completionRate: 40 });
+  });
+
+  test("silent agent engine upgrades: compaction selector, cross-turn attachments, entity ID anchors, prefix-cache prompt layout, payload guard, and title cleaner", () => {
+    // 1. Context compaction selector respects watermark, message count, and char thresholds
+    const msgs16 = Array.from({ length: 16 }, (_, i) => ({ id: i + 1, role: i % 2 === 0 ? "user" : "assistant", content: `消息${i + 1}` }));
+    const shortPlan = selectMessagesToCompact(msgs16.slice(0, 10), { summarizedUntilMsgId: 0 });
+    assert.equal(shortPlan.shouldCompact, false);
+    assert.equal(shortPlan.recentMessages.length, 10);
+
+    const longPlan = selectMessagesToCompact(msgs16, { summarizedUntilMsgId: 0 });
+    assert.equal(longPlan.shouldCompact, true);
+    assert.equal(longPlan.toCompact.length, 6);
+    assert.equal(longPlan.recentMessages.length, 10);
+    assert.equal(longPlan.newHighWaterId, 6);
+
+    const afterWatermark = selectMessagesToCompact(msgs16, { summarizedUntilMsgId: 6 });
+    assert.equal(afterWatermark.shouldCompact, false);
+    assert.equal(afterWatermark.recentMessages.length, 10);
+    assert.equal(afterWatermark.recentMessages[0].id, 7);
+
+    // Char-based compaction trigger (11 messages with large content > 12000 chars)
+    const heavyMsgs = Array.from({ length: 11 }, (_, i) => ({ id: 100 + i, role: "user", content: "字".repeat(1300) }));
+    const heavyPlan = selectMessagesToCompact(heavyMsgs, { summarizedUntilMsgId: 0 });
+    assert.equal(heavyPlan.shouldCompact, true);
+    assert.equal(heavyPlan.toCompact.length, 1);
+    assert.equal(heavyPlan.recentMessages.length, 10);
+
+    // 2. Cross-turn session attachments merge, deduplicate by filename, cap at 3 files & budget
+    const merged = mergeSessionAttachments(
+      [{ fileName: "报价单.xlsx", text: "旧版本" }, { fileName: "方案A.docx", text: "方案A正文" }],
+      [{ fileName: "报价单.xlsx", text: "新版本数据" }, { fileName: "纪要.md", text: "纪要正文" }, { fileName: "补充.txt", text: "补充正文" }],
+      { maxFiles: 3, maxTotalChars: 200 }
+    );
+    assert.equal(merged.length, 3);
+    assert.deepEqual(merged.map((a) => a.fileName), ["报价单.xlsx", "纪要.md", "补充.txt"]);
+    assert.equal(merged[0].text, "新版本数据");
+
+    // 3. Cross-turn entity ID anchors extraction & formatting
+    let refs = extractEntityRefsFromToolOutput("query_workspace", {
+      tasks: [{ id: "t_1", name: "接口联调" }],
+      collabTasks: [{ taskId: "t_2", workspaceUserId: 12, name: "预算审批" }],
+      inbox: [{ id: "ib_1", text: "联系物业" }]
+    });
+    refs = extractEntityRefsFromToolOutput("get_my_notifications", {
+      notifications: [{ notificationId: 88, sourceTitle: "请确认排期", taskId: "t_2", workspaceUserId: 12 }]
+    }, refs);
+    refs = extractEntityRefsFromToolOutput("search_knowledge_base", {
+      sources: [{ documentId: 15, title: "差旅报销制度" }]
+    }, refs);
+    const note = formatEntityRefsNote(refs);
+    assert.match(note, /任务「接口联调」=t_1/);
+    assert.match(note, /协作任务「预算审批」=t_2\(ws=12\)/);
+    assert.match(note, /提醒#88=请确认排期/);
+    assert.match(note, /文档《差旅报销制度》=15/);
+
+    // 4. Prefix-cache-friendly system prompt keeps long static prefix identical across hhmm ticks
+    const baseOpts = {
+      actor: { id: 10, displayName: "刘昊", username: "liuhao", departmentName: "数智拓展部", role: "member" },
+      todayKey: "2026-12-22",
+      weekdayName: "二",
+      weekStart: "2026-12-21",
+      weekEnd: "2026-12-27",
+      currentView: "today",
+      sessionAttachments: [{ fileName: "合同.docx", text: "违约金按合同总额 5% 计算" }],
+      conversationSummary: "【对话目标】核查合同风险"
+    };
+    const p1 = buildAgentSystemPrompt({ ...baseOpts, hhmm: "16:17" });
+    const p2 = buildAgentSystemPrompt({ ...baseOpts, hhmm: "16:18" });
+    let commonPrefixLen = 0;
+    while (commonPrefixLen < p1.length && p1[commonPrefixLen] === p2[commonPrefixLen]) commonPrefixLen += 1;
+    assert.ok(commonPrefixLen > 1200, `expected >1200-char stable prefix for prompt caching, got ${commonPrefixLen}`);
+    assert.match(p1, /本会话先前上传的临时参考文件/);
+    assert.match(p1, /早期对话压缩记忆/);
+
+    // 5. Tool payload guard keeps valid JSON under size ceiling
+    const bigPayload = { tasks: Array.from({ length: 120 }, (_, i) => ({ id: `t${i}`, desc: "长内容".repeat(200) })) };
+    const compactedJson = compactToolPayloadForLlm(bigPayload, 4000);
+    assert.ok(compactedJson.length <= 4000);
+    assert.doesNotThrow(() => JSON.parse(compactedJson));
+
+    // 6. Auto title cleaner strips think tags, prefixes, quotes, and punctuation
+    assert.equal(normalizeAutoTitle("<think>思考一下</think>\n标题：《大报恩寺12月排期复盘》。"), "大报恩寺12月排期复盘");
+    assert.equal(normalizeAutoTitle("啊"), "");
   });
 });

@@ -142,6 +142,21 @@ function resolveSafeTodayKey(todayKey) {
   return isValidIsoDay(clean) ? clean : beijingTodayKey();
 }
 
+async function ensureAiColumn(pool, tableName, columnName, ddl) {
+  const [rows] = await pool.query(
+    `SELECT 1 FROM information_schema.COLUMNS
+      WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?
+      LIMIT 1`,
+    [tableName, columnName]
+  );
+  if (rows.length) return;
+  try {
+    await pool.query(ddl);
+  } catch (err) {
+    if (err?.code !== "ER_DUP_FIELDNAME") throw err;
+  }
+}
+
 export async function ensureAiSchema() {
   const pool = getDbPool();
   await pool.query(`
@@ -198,6 +213,13 @@ export async function ensureAiSchema() {
       CONSTRAINT fk_ai_msg_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
     ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci
   `);
+
+  // Idempotent silent-engine column upgrades (backwards-compatible with existing databases)
+  await ensureAiColumn(pool, "ai_conversations", "summary_text", "ALTER TABLE ai_conversations ADD COLUMN summary_text MEDIUMTEXT NULL");
+  await ensureAiColumn(pool, "ai_conversations", "summarized_until_msg_id", "ALTER TABLE ai_conversations ADD COLUMN summarized_until_msg_id BIGINT UNSIGNED NOT NULL DEFAULT 0");
+  await ensureAiColumn(pool, "ai_conversations", "attachments_json", "ALTER TABLE ai_conversations ADD COLUMN attachments_json MEDIUMTEXT NULL");
+  await ensureAiColumn(pool, "ai_conversations", "title_auto_refined", "ALTER TABLE ai_conversations ADD COLUMN title_auto_refined TINYINT(1) NOT NULL DEFAULT 0");
+  await ensureAiColumn(pool, "ai_messages", "entity_refs_json", "ALTER TABLE ai_messages ADD COLUMN entity_refs_json TEXT NULL");
 }
 
 async function readSettingsMap(keys) {
@@ -804,6 +826,31 @@ async function callChatCompletion({
     if (cur <= 1) activeAiCallsByUser.delete(userId);
     else activeAiCallsByUser.set(userId, cur - 1);
   }
+}
+
+export async function callBackgroundLightLlm({
+  userId,
+  feature,
+  systemPrompt,
+  userPrompt,
+  temperature = 0.15,
+  maxTokens = 700,
+  timeoutMs = 18000,
+  signal = null
+}) {
+  return callChatCompletion({
+    userId,
+    feature,
+    systemPrompt,
+    userPrompt,
+    expectJson: false,
+    temperature,
+    maxTokens,
+    bypassLimit: true,
+    timeoutMs,
+    modelTier: "fast",
+    signal
+  });
 }
 
 export async function testAiConnection(actorUserId) {

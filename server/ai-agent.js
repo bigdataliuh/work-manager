@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 
 import {
+  callBackgroundLightLlm,
   loadAiRuntimeConfig,
   normalizeAiText,
   normalizeMentionTextToChinese,
@@ -70,10 +71,15 @@ import {
   normalizeTaskServer
 } from "./task-repository.js";
 
-const MAX_TOOL_ROUNDS = 5;
+const MAX_TOOL_ROUNDS = 8;
+const AGENT_MAX_OUTPUT_TOKENS = 4096;
 const AGENT_FIRST_BYTE_TIMEOUT_MS = 35000;
 const AGENT_ROUND_TIMEOUT_MS = 85000;
-const MAX_HISTORY_MESSAGES = 14;
+const RECENT_RAW_MESSAGES_KEEP = 10;
+const COMPACT_TRIGGER_MESSAGES = 12;
+const COMPACT_TRIGGER_CHARS = 12000;
+const MAX_FALLBACK_WINDOW_MESSAGES = 14;
+const MAX_TOOL_PAYLOAD_CHARS = 24000;
 const MAX_CONCURRENT_AGENT_STREAMS = 2;
 const activeAgentStreamsByUser = new Map();
 const VALID_PRIORITIES = new Set(["高", "中", "低"]);
@@ -140,6 +146,224 @@ export function rollupDailyTrendToWeeks(dailyTrend = []) {
       ...w,
       completionRate: w.total > 0 ? Math.round((w.done / w.total) * 100) : null
     }));
+}
+
+export function selectMessagesToCompact(
+  allMessages = [],
+  {
+    summarizedUntilMsgId = 0,
+    keepRecent = RECENT_RAW_MESSAGES_KEEP,
+    triggerCount = COMPACT_TRIGGER_MESSAGES,
+    triggerChars = COMPACT_TRIGGER_CHARS
+  } = {}
+) {
+  const watermark = Number(summarizedUntilMsgId || 0);
+  const unsummarized = (Array.isArray(allMessages) ? allMessages : []).filter(
+    (m) => Number(m?.id || 0) > watermark
+  );
+  const totalChars = unsummarized.reduce((sum, m) => sum + String(m?.content || "").length, 0);
+  const shouldCompact =
+    unsummarized.length > keepRecent &&
+    (unsummarized.length > triggerCount || totalChars > triggerChars);
+  if (!shouldCompact) {
+    return {
+      shouldCompact: false,
+      toCompact: [],
+      recentMessages: unsummarized,
+      newHighWaterId: watermark
+    };
+  }
+  const splitAt = unsummarized.length - keepRecent;
+  const toCompact = unsummarized.slice(0, splitAt);
+  const recentMessages = unsummarized.slice(splitAt);
+  const newHighWaterId = Number(toCompact[toCompact.length - 1]?.id || watermark);
+  return {
+    shouldCompact: true,
+    toCompact,
+    recentMessages,
+    newHighWaterId
+  };
+}
+
+export function mergeSessionAttachments(existingList = [], newList = [], { maxFiles = 3, maxTotalChars = 16000 } = {}) {
+  const combined = [];
+  const byName = new Map();
+  for (const raw of [...(Array.isArray(existingList) ? existingList : []), ...(Array.isArray(newList) ? newList : [])]) {
+    if (!raw || typeof raw !== "object") continue;
+    const text = String(raw.text || "").trim();
+    if (!text) continue;
+    const fileName = String(raw.fileName || "未命名附件").replace(/[\r\n]+/g, " ").trim().slice(0, 120) || "未命名附件";
+    const entry = { fileName, text, charCount: text.length };
+    if (byName.has(fileName)) {
+      const idx = combined.findIndex((x) => x.fileName === fileName);
+      if (idx >= 0) combined.splice(idx, 1);
+    }
+    byName.set(fileName, true);
+    combined.push(entry);
+  }
+  const kept = combined.slice(-maxFiles);
+  if (!kept.length) return [];
+  const totalChars = kept.reduce((sum, a) => sum + a.text.length, 0);
+  if (totalChars <= maxTotalChars) return kept;
+  const perFileBudget = Math.max(1000, Math.floor(maxTotalChars / kept.length));
+  return kept.map((a) => {
+    const trimmed = a.text.length > perFileBudget
+      ? `${a.text.slice(0, perFileBudget)}\n…（后续内容已截断）`
+      : a.text;
+    return { fileName: a.fileName, text: trimmed, charCount: trimmed.length };
+  });
+}
+
+export function extractEntityRefsFromToolOutput(toolName, toolData, existingRefs = []) {
+  const byKey = new Map();
+  for (const ref of Array.isArray(existingRefs) ? existingRefs : []) {
+    if (ref?.kind && ref?.id !== undefined && ref?.id !== null && String(ref.id) !== "") {
+      byKey.set(`${ref.kind}:${ref.id}`, ref);
+    }
+  }
+  const addRef = (kind, id, name, extra = null) => {
+    if (id === undefined || id === null || String(id).trim() === "") return;
+    const cleanId = String(id).trim();
+    const cleanName = String(name || "").replace(/[\r\n]+/g, " ").trim().slice(0, 48);
+    if (!cleanName) return;
+    const key = `${kind}:${cleanId}`;
+    byKey.set(key, {
+      kind,
+      id: cleanId,
+      name: cleanName,
+      ...(extra || {})
+    });
+  };
+
+  if (!toolData || typeof toolData !== "object") {
+    return [...byKey.values()].slice(0, 18);
+  }
+
+  const collectTasks = (list, defaultWsId = null) => {
+    for (const t of Array.isArray(list) ? list : []) {
+      const tid = t?.id || t?.taskId;
+      const tname = t?.name || t?.taskName;
+      const wsId = t?.workspaceUserId || defaultWsId || null;
+      if (tid && tname) {
+        addRef(wsId ? "collab_task" : "task", tid, tname, wsId ? { wsId: Number(wsId) } : null);
+      }
+    }
+  };
+
+  if (toolName === "query_workspace") {
+    const memberWsId = toolData.member?.id ? Number(toolData.member.id) : null;
+    collectTasks(toolData.tasks, memberWsId);
+    collectTasks(toolData.collabTasks, null);
+    collectTasks(toolData.schedule, memberWsId);
+    for (const ib of Array.isArray(toolData.inbox) ? toolData.inbox : []) {
+      if (ib?.id && ib?.text) addRef("inbox", ib.id, ib.text);
+    }
+    for (const mSlice of Array.isArray(toolData.members) ? toolData.members : []) {
+      const mId = mSlice?.member?.id ? Number(mSlice.member.id) : null;
+      collectTasks(mSlice?.tasks, mId);
+      collectTasks(mSlice?.schedule, mId);
+    }
+  } else if (toolName === "get_task_detail" && toolData.task?.id) {
+    const wsId = toolData.workspaceUserId ? Number(toolData.workspaceUserId) : null;
+    addRef("task", toolData.task.id, toolData.task.name, wsId ? { wsId } : null);
+  } else if (toolName === "query_org_and_projects") {
+    for (const p of Array.isArray(toolData.projects) ? toolData.projects : []) {
+      if (p?.id && p?.name) addRef("project", p.id, p.name);
+    }
+    if (toolData.project?.id && toolData.project?.name) {
+      addRef("project", toolData.project.id, toolData.project.name);
+    }
+    collectTasks(toolData.tasks, null);
+  } else if (toolName === "get_my_notifications") {
+    for (const n of Array.isArray(toolData.notifications) ? toolData.notifications : []) {
+      if (n?.notificationId && n?.sourceTitle) {
+        addRef("notification", n.notificationId, n.sourceTitle, {
+          ...(n.taskId ? { taskId: String(n.taskId) } : {}),
+          ...(n.workspaceUserId ? { wsId: Number(n.workspaceUserId) } : {})
+        });
+      }
+    }
+  } else if (toolName === "search_knowledge_base") {
+    for (const src of Array.isArray(toolData.sources) ? toolData.sources : []) {
+      if (src?.documentId && src?.title) addRef("kb", src.documentId, src.title);
+    }
+  }
+
+  return [...byKey.values()].slice(0, 18);
+}
+
+export function formatEntityRefsNote(entityRefs = []) {
+  const list = Array.isArray(entityRefs) ? entityRefs.slice(0, 18) : [];
+  if (!list.length) return "";
+  const parts = list.map((r) => {
+    if (r.kind === "project") return `项目「${r.name}」=${r.id}`;
+    if (r.kind === "notification") return `提醒#${r.id}=${r.name}${r.taskId ? `(taskId=${r.taskId}${r.wsId ? `,ws=${r.wsId}` : ""})` : ""}`;
+    if (r.kind === "inbox") return `小事「${r.name}」=${r.id}`;
+    if (r.kind === "kb") return `文档《${r.name}》=${r.id}`;
+    if (r.kind === "collab_task") return `协作任务「${r.name}」=${r.id}${r.wsId ? `(ws=${r.wsId})` : ""}`;
+    return `任务「${r.name}」=${r.id}${r.wsId ? `(ws=${r.wsId})` : ""}`;
+  });
+  return `（本轮实体ID索引：${parts.join("；")}）`;
+}
+
+export function compactToolPayloadForLlm(data, maxChars = MAX_TOOL_PAYLOAD_CHARS) {
+  const raw = JSON.stringify(data ?? {});
+  if (raw.length <= maxChars) return raw;
+
+  const prune = (val, maxArr, maxStr, depth = 0) => {
+    if (depth > 6 || val === null || val === undefined) return val;
+    if (typeof val === "string") {
+      return val.length > maxStr ? `${val.slice(0, maxStr)}…` : val;
+    }
+    if (Array.isArray(val)) {
+      const sliced = val.slice(0, maxArr).map((item) => prune(item, maxArr, maxStr, depth + 1));
+      if (val.length > maxArr) sliced.push(`…（共 ${val.length} 项，已截断剩余 ${val.length - maxArr} 项）`);
+      return sliced;
+    }
+    if (typeof val === "object") {
+      const out = {};
+      for (const [k, v] of Object.entries(val)) {
+        out[k] = prune(v, maxArr, maxStr, depth + 1);
+      }
+      return out;
+    }
+    return val;
+  };
+
+  for (const [maxArr, maxStr] of [[20, 600], [12, 260], [6, 140]]) {
+    const str = JSON.stringify(prune(data, maxArr, maxStr));
+    if (str.length <= maxChars) return str;
+  }
+  return JSON.stringify({
+    _truncated: true,
+    note: "返回数据过大，已截断摘要",
+    preview: raw.slice(0, Math.max(400, maxChars - 160))
+  });
+}
+
+export function normalizeAutoTitle(rawText) {
+  const firstLine = String(rawText || "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .find(Boolean) || "";
+  const cleaned = firstLine
+    .replace(/^(标题|会话标题|主题)[：:]\s*/i, "")
+    .replace(/^[#*`\s"'“”‘’《》「」【】]+/, "")
+    .replace(/[\s"'“”‘’《》「」【】。.!！?？;；:：,，]+$/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (cleaned.length < 2) return "";
+  return cleaned.slice(0, 28);
+}
+
+function stableJsonForToolArgs(args) {
+  if (!args || typeof args !== "object" || Array.isArray(args)) return JSON.stringify(args ?? {});
+  const sorted = {};
+  for (const k of Object.keys(args).sort()) {
+    sorted[k] = args[k];
+  }
+  return JSON.stringify(sorted);
 }
 
 function genAgentId(prefix = "ag") {
@@ -802,6 +1026,8 @@ export function buildAgentSystemPrompt({
   pinnedKbDoc = null,
   isWideMode = false,
   hasAttachments = false,
+  sessionAttachments = [],
+  conversationSummary = "",
   isImpersonating = false,
   workspaceUserName = "",
   categories = [],
@@ -858,17 +1084,20 @@ export function buildAgentSystemPrompt({
     ? `可用钉钉群机器人：${JSON.stringify(manageableWebhooks.slice(0, 20).map((w) => ({ id: w.id, name: w.name, scopeType: w.scopeType })))}。\n`
     : "可用钉钉群机器人：[]（当前未配置可用群机器人）。\n";
 
+  const carriedAttachmentsBlock = Array.isArray(sessionAttachments) && sessionAttachments.length
+    ? `\n【本会话先前上传的临时参考文件（跨轮保留，可直接依据原文回答追问，无需重复检索知识库）】\n${sessionAttachments
+        .map((a, idx) => `【会话附件 ${idx + 1}：${a.fileName}】\n${a.text}`)
+        .join("\n\n")}\n`
+    : "";
+
+  const summaryBlock = String(conversationSummary || "").trim()
+    ? `\n【早期对话压缩记忆（供连续上下文参考，最新事实以工具返回与近期消息为准）】\n${String(conversationSummary).trim()}\n`
+    : "";
+
+  // Prefix-Cache-Friendly layout: static rules + day-stable org anchors first,
+  // session-stable attachments & summary next, volatile per-minute hhmm & UI view at the very tail.
   return `你是「江苏文创 · 部门协作工作台」的专属工作智能体，直接对接用户的真实工作台数据。
-时间锚点（北京时间）：
-- 今天：${todayKey}（周${weekdayName}）${hhmm}；明天：${tomorrowKey}
-- 本周：${weekStart}（周一）~ ${weekEnd}（周日）
-- 下周：${nextWeekStart}（周一）~ ${nextWeekEnd}（周日）
-- 本月：${monthStart} ~ ${monthEnd}
-当前用户：${actor.displayName || actor.username}（${actor.jobTitle || roleDesc}）。
-当前界面：「${viewLabels[currentView] || "今日聚焦"}」${screenHints.length ? `（${screenHints.join("；")}）` : ""}。
-本人可用任务分类：${JSON.stringify((categories || []).slice(0, 15))}。
-当前活跃项目组：${JSON.stringify((activeProjects || []).slice(0, 20).map((p) => ({ id: p.id, name: p.name })))}。
-${orgContextLine}${webhookLine}
+
 核心工作原则：
 1. 先查后答，严守事实：凡涉及日程、任务、子清单、评论、待办、@提醒、项目、团队或汇报，必须先调工具读取真实数据；严格区分已完成（done:true）与未完成（done:false），改写或精简汇报时严禁把“推进中/待完成”事项写成“已完成/已处理”，绝不编造不存在的任务、人名或数字。
 2. 高效组合、静默调用：需要调用工具时直接发出 tool_calls，不要在调工具前输出过渡废话（如“我来帮你查 / 现在为你生成卡片”），等全部工具返回后再一次性给出最终清晰答复。善用正交工具减少轮次：
@@ -876,12 +1105,26 @@ ${orgContextLine}${webhookLine}
    - 查某条任务的详细描述、检查清单、链接、同事评论及近期改期/状态变更轨迹 → 调 \`get_task_detail\`；
    - 查项目看板、团队某区间负荷（谁忙谁闲）或部门人员花名册 → 调 \`query_org_and_projects\`；${canAccessTeam ? "\n   - 查周/月/季度完成率趋势、部门与项目交付对比、管理驾驶舱亮点与下周重点里程碑 → 调 `query_analytics`；" : ""}
    - 查公司制度、财务报销、行政流程、部门沉淀文档、个人资料或找某份附件 → 调 \`search_knowledge_base\`；回答知识库问题时必须严格依据召回的文档原文片段，明确标注来源文档名（如《文档标题》及所属知识库），找不到对应文档时诚实说明，绝不编造公司制度或数据；
-   - 当用户说“这个项目 / 这个任务 / 她下周忙不忙”时，优先结合上方“当前界面”上下文直接定位，无需反问。
-3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的只读确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、勾选完成、改字段/清单、发评论 @同事、处理 @提醒、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
+   - 当用户说“这个项目 / 这个任务 / 她下周忙不忙”或指代上轮查出的事项时，优先结合下方上下文与历史实体 ID 索引直接定位，无需反问。
+3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的只读确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、取消排期、勾选完成、改字段/清单、挂链接、发评论 @同事、处理 @提醒、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
 4. 规划今日建议：当用户说“帮我排今天 / 规划今日安排”时，一次调 \`query_workspace({ startDay: "${todayKey}", endDay: "${todayKey}" })\` 拿到已有排期、全部活跃任务、逾期、阻塞和顺延项，挑出最值得聚焦的 3~5 件事，调用 \`propose_update_workspace\`（\`add_daily_plan\`）生成确认卡片。
-5. ${isWideMode
-    ? "排版适配宽屏阅读模式：当前对话窗处于宽屏展开状态，在呈现多任务对比、团队排期/负荷汇总或附件要点清单时可使用简洁的 Markdown 表格（控制在 3~5 列、单元格简短），也可使用清晰的分组标题和要点列表；"
-    : "排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现；"}提到用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；引用知识库文档时尽量用完整书名号《文档标题》括起来（前端会自动渲染为可点击预览/下载来源）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。`;
+5. 提及用户的正式任务时尽量用「任务名」括起来（前端可点击直达详情）；引用知识库文档时尽量用完整书名号《文档标题》括起来（前端会自动渲染为可点击预览/下载来源）；严禁输出任何类似“[卡片:...]”的系统状态标签；推送到钉钉的正文严禁夹带 ### 或 ** 等 Markdown 符号。
+
+日期与身份锚点（北京时间）：
+- 今天：${todayKey}（周${weekdayName}）；明天：${tomorrowKey}
+- 本周：${weekStart}（周一）~ ${weekEnd}（周日）
+- 下周：${nextWeekStart}（周一）~ ${nextWeekEnd}（周日）
+- 本月：${monthStart} ~ ${monthEnd}
+当前用户：${actor.displayName || actor.username}（${actor.jobTitle || roleDesc}）。
+本人可用任务分类：${JSON.stringify((categories || []).slice(0, 15))}。
+当前活跃项目组：${JSON.stringify((activeProjects || []).slice(0, 20).map((p) => ({ id: p.id, name: p.name })))}。
+${orgContextLine}${webhookLine}${carriedAttachmentsBlock}${summaryBlock}
+本轮实时状态（易变上下文）：
+- 当前时刻：${hhmm}
+- 当前界面：「${viewLabels[currentView] || "今日聚焦"}」${screenHints.length ? `（${screenHints.join("；")}）` : ""}
+- ${isWideMode
+    ? "排版适配宽屏阅读模式：当前对话窗处于宽屏展开状态，在呈现多任务对比、团队排期/负荷汇总或附件要点清单时可使用简洁的 Markdown 表格（控制在 3~5 列、单元格简短），也可使用清晰的分组标题和要点列表。"
+    : "排版适配窄悬浮窗：对话窗宽度约 420px，**禁止使用 Markdown 表格（|...|...|）**，统一用简洁的分组标题和短要点列表呈现。"}`;
 }
 
 // ---- Pure State Mutation Engine for Confirmed Proposals (also unit-tested) ----
@@ -2466,7 +2709,7 @@ async function streamOneLlmRoundOnce({ baseUrl, apiKey, model, messages, tools, 
     const body = {
       model,
       temperature: 0.25,
-      max_tokens: 2200,
+      max_tokens: AGENT_MAX_OUTPUT_TOKENS,
       stream: true,
       messages,
       ...(tools?.length ? { tools, tool_choice: "auto" } : {}),
@@ -2640,34 +2883,50 @@ export async function listAgentConversations(actor, limit = 25) {
   }));
 }
 
-export async function getAgentConversation(actor, conversationId) {
+export async function getAgentConversation(actor, conversationId, { limit = 120, includeRuntimeMeta = false } = {}) {
   const cleanId = String(conversationId || "").trim();
   if (!cleanId) return null;
+  const safeLimit = Math.max(10, Math.min(200, Number(limit) || 120));
   const pool = getDbPool();
   const [convRows] = await pool.query(
-    "SELECT id, title, created_at, updated_at FROM ai_conversations WHERE id = ? AND user_id = ? LIMIT 1",
+    `SELECT id, title, summary_text, summarized_until_msg_id, attachments_json, title_auto_refined, created_at, updated_at
+       FROM ai_conversations
+      WHERE id = ? AND user_id = ?
+      LIMIT 1`,
     [cleanId, actor.id]
   );
   if (!convRows.length) return null;
-  const [msgRows] = await pool.query(
-    `SELECT id, role, content, tool_steps_json, proposals_json, model, created_at
+  // Fetch the LATEST N messages in DESC order then reverse so long conversations never drop recent turns!
+  const [msgRowsDesc] = await pool.query(
+    `SELECT id, role, content, tool_steps_json, proposals_json, entity_refs_json, model, created_at
        FROM ai_messages
       WHERE conversation_id = ? AND user_id = ?
-      ORDER BY id ASC
-      LIMIT 80`,
-    [cleanId, actor.id]
+      ORDER BY id DESC
+      LIMIT ?`,
+    [cleanId, actor.id, safeLimit]
   );
+  const msgRows = [...msgRowsDesc].reverse();
+  const conv = convRows[0];
   return {
-    id: convRows[0].id,
-    title: convRows[0].title || "新会话",
-    createdAt: convRows[0].created_at ? new Date(convRows[0].created_at).toISOString() : null,
-    updatedAt: convRows[0].updated_at ? new Date(convRows[0].updated_at).toISOString() : null,
+    id: conv.id,
+    title: conv.title || "新会话",
+    createdAt: conv.created_at ? new Date(conv.created_at).toISOString() : null,
+    updatedAt: conv.updated_at ? new Date(conv.updated_at).toISOString() : null,
+    ...(includeRuntimeMeta
+      ? {
+          summaryText: conv.summary_text || "",
+          summarizedUntilMsgId: Number(conv.summarized_until_msg_id || 0),
+          storedAttachments: safeParseJson(conv.attachments_json, []),
+          titleAutoRefined: Boolean(conv.title_auto_refined)
+        }
+      : {}),
     messages: msgRows.map((m) => ({
       id: Number(m.id),
       role: m.role,
       content: m.content || "",
       toolSteps: safeParseJson(m.tool_steps_json, []),
       proposals: safeParseJson(m.proposals_json, []),
+      ...(includeRuntimeMeta ? { entityRefs: safeParseJson(m.entity_refs_json, []) } : {}),
       model: m.model || "",
       createdAt: m.created_at ? new Date(m.created_at).toISOString() : null
     }))
@@ -2696,13 +2955,134 @@ export async function renameAgentConversation(actor, conversationId, title) {
   }
   const pool = getDbPool();
   const [result] = await pool.query(
-    "UPDATE ai_conversations SET title = ? WHERE id = ? AND user_id = ?",
+    "UPDATE ai_conversations SET title = ?, title_auto_refined = 1 WHERE id = ? AND user_id = ?",
     [cleanTitle, cleanId, actor.id]
   );
   if (result.affectedRows === 0) {
     throw Object.assign(new Error("会话不存在"), { code: "NOT_FOUND" });
   }
   return { id: cleanId, title: cleanTitle };
+}
+
+function formatHistoryMessageForLlm(m) {
+  const parts = [];
+  if (m.content) parts.push(m.content);
+  if (m.role === "assistant" && Array.isArray(m.proposals) && m.proposals.length) {
+    const statusZh = (st) => (st === "applied" ? "已确认执行" : st === "rejected" ? "用户已取消" : "待确认");
+    const propNotes = m.proposals.map((p) => `（先前卡片「${p.title}」：${statusZh(p.status)}）`).join(" ");
+    if (propNotes) parts.push(propNotes);
+  }
+  if (m.role === "assistant" && Array.isArray(m.entityRefs) && m.entityRefs.length) {
+    const refNote = formatEntityRefsNote(m.entityRefs);
+    if (refNote) parts.push(refNote);
+  }
+  return {
+    role: m.role === "assistant" ? "assistant" : "user",
+    content: parts.join("\n").trim()
+  };
+}
+
+async function compactConversationHistoryIfNeeded({
+  pool,
+  actor,
+  convId,
+  existingSummary = "",
+  summarizedUntilMsgId = 0,
+  allExisting = [],
+  signal = null
+}) {
+  const plan = selectMessagesToCompact(allExisting, { summarizedUntilMsgId });
+  if (!plan.shouldCompact || !plan.toCompact.length) {
+    return {
+      summaryText: existingSummary,
+      historyMessages: plan.recentMessages.slice(-MAX_FALLBACK_WINDOW_MESSAGES)
+    };
+  }
+
+  const transcript = plan.toCompact
+    .map((m) => {
+      const formatted = formatHistoryMessageForLlm(m);
+      const roleLabel = formatted.role === "assistant" ? "助手" : "用户";
+      const clipped = formatted.content.length > 1000 ? `${formatted.content.slice(0, 1000)}…` : formatted.content;
+      return `${roleLabel}：${clipped}`;
+    })
+    .join("\n\n");
+
+  const compactSystemPrompt = `你是企业工作台智能体的上下文记忆压缩器。请把“已有历史摘要”与“新增早期对话”合并压缩为一份精炼、准确、客观的中文记忆快照（严格控制在 650 字以内）。
+必须按以下 4 个小节组织（无内容的小节可写“无”）：
+【对话目标】用户正在解决的核心主题与口径要求
+【已确认事实与关键ID】已查出的关键人名、项目、日期、数字、以及实体 ID（如 taskId、projectId、documentId、notificationId，严禁编造或随意丢弃重要 ID）
+【已执行或取消的操作】确认卡片的已执行/已取消结论
+【未决与待跟进事项】尚未完成或下一轮可能继续追问的点`;
+
+  const compactUserPrompt = `${existingSummary ? `【已有历史摘要】\n${existingSummary}\n\n` : ""}【新增待压缩对话】\n${transcript}`;
+
+  try {
+    const res = await callBackgroundLightLlm({
+      userId: actor.id,
+      feature: "agent_compact",
+      systemPrompt: compactSystemPrompt,
+      userPrompt: compactUserPrompt,
+      temperature: 0.1,
+      maxTokens: 780,
+      timeoutMs: 16000,
+      signal
+    });
+    const nextSummary = String(res?.content || "").trim().slice(0, 2400);
+    if (nextSummary) {
+      await pool.query(
+        "UPDATE ai_conversations SET summary_text = ?, summarized_until_msg_id = ? WHERE id = ? AND user_id = ?",
+        [nextSummary, plan.newHighWaterId, convId, actor.id]
+      );
+      return {
+        summaryText: nextSummary,
+        historyMessages: plan.recentMessages
+      };
+    }
+  } catch (err) {
+    console.warn(`[agent] silent history compaction skipped conv=${convId}:`, err?.message || err);
+  }
+
+  return {
+    summaryText: existingSummary,
+    historyMessages: plan.recentMessages.slice(-MAX_FALLBACK_WINDOW_MESSAGES)
+  };
+}
+
+async function refineConversationTitleInBackground({ actor, convId, userMsg, assistantMsg, attachmentNames = [] }) {
+  try {
+    const pool = getDbPool();
+    const [rows] = await pool.query(
+      "SELECT title_auto_refined FROM ai_conversations WHERE id = ? AND user_id = ? LIMIT 1",
+      [convId, actor.id]
+    );
+    if (!rows.length || rows[0].title_auto_refined) return;
+
+    const snippet = [
+      attachmentNames.length ? `上传文件：${attachmentNames.join("、")}` : "",
+      `用户提问：${String(userMsg || "").slice(0, 400)}`,
+      `助手答复摘要：${String(assistantMsg || "").slice(0, 500)}`
+    ].filter(Boolean).join("\n");
+
+    const res = await callBackgroundLightLlm({
+      userId: actor.id,
+      feature: "agent_title",
+      systemPrompt: "你是对话标题提炼助手。请根据用户的首轮提问与助手答复，提炼一个精准、自然的中文会话标题（6~14 个字，不加书名号、引号或末尾标点，只输出标题本身）。",
+      userPrompt: snippet,
+      temperature: 0.2,
+      maxTokens: 48,
+      timeoutMs: 12000
+    });
+    const refined = normalizeAutoTitle(res?.content || "");
+    if (!refined) return;
+
+    await pool.query(
+      "UPDATE ai_conversations SET title = ?, title_auto_refined = 1 WHERE id = ? AND user_id = ? AND title_auto_refined = 0",
+      [refined, convId, actor.id]
+    );
+  } catch (err) {
+    console.warn(`[agent] silent title refinement skipped conv=${convId}:`, err?.message || err);
+  }
 }
 
 function sanitizeAgentAttachments(rawAttachments) {
@@ -2763,14 +3143,21 @@ export async function runAgentChatStream({
   try {
     const pool = getDbPool();
     let convId = String(conversationId || "").trim();
+    let isNewConversation = false;
     let convTitle = "";
+    let existingSummary = "";
+    let summarizedUntilMsgId = 0;
+    let storedSessionAttachments = [];
     let historyMessages = [];
     let reusedExistingUserRow = false;
 
     if (convId) {
-      const existing = await getAgentConversation(actor, convId);
+      const existing = await getAgentConversation(actor, convId, { includeRuntimeMeta: true, limit: 120 });
       if (existing) {
         convTitle = existing.title;
+        existingSummary = existing.summaryText || "";
+        summarizedUntilMsgId = Number(existing.summarizedUntilMsgId || 0);
+        storedSessionAttachments = Array.isArray(existing.storedAttachments) ? existing.storedAttachments : [];
         const allExisting = [...existing.messages];
         if (regenerate && allExisting.length) {
           const lastMsg = allExisting[allExisting.length - 1];
@@ -2788,7 +3175,17 @@ export async function runAgentChatStream({
             allExisting.pop();
           }
         }
-        historyMessages = allExisting.slice(-MAX_HISTORY_MESSAGES);
+        const compacted = await compactConversationHistoryIfNeeded({
+          pool,
+          actor,
+          convId,
+          existingSummary,
+          summarizedUntilMsgId,
+          allExisting,
+          signal
+        });
+        existingSummary = compacted.summaryText;
+        historyMessages = compacted.historyMessages;
       } else {
         convId = "";
       }
@@ -2805,12 +3202,27 @@ export async function runAgentChatStream({
       ? `${attachmentHeader}\n${cleanMsg}`
       : cleanMsg;
 
+    const mergedSessionAttachments = attachments.length
+      ? mergeSessionAttachments(storedSessionAttachments, attachments, { maxFiles: 3, maxTotalChars: 14000 })
+      : storedSessionAttachments;
+
     if (!convId) {
+      isNewConversation = true;
       convId = genAgentId("conv");
       convTitle = cleanMsg.replace(/\s+/g, " ").slice(0, 34) || "新会话";
       await pool.query(
-        "INSERT INTO ai_conversations (id, user_id, title) VALUES (?, ?, ?)",
-        [convId, actor.id, convTitle]
+        "INSERT INTO ai_conversations (id, user_id, title, attachments_json) VALUES (?, ?, ?, ?)",
+        [
+          convId,
+          actor.id,
+          convTitle,
+          mergedSessionAttachments.length ? JSON.stringify(mergedSessionAttachments) : null
+        ]
+      );
+    } else if (attachments.length) {
+      await pool.query(
+        "UPDATE ai_conversations SET attachments_json = ? WHERE id = ? AND user_id = ?",
+        [JSON.stringify(mergedSessionAttachments), convId, actor.id]
       );
     }
 
@@ -2859,6 +3271,11 @@ export async function runAgentChatStream({
         }
       : null;
 
+    // Carry over previously uploaded temporary attachments for cross-turn follow-ups
+    // (excluding files already attached verbatim in this turn's user message).
+    const currentTurnAttNames = new Set(attachments.map((a) => a.fileName));
+    const carriedAttachments = mergedSessionAttachments.filter((a) => !currentTurnAttNames.has(a.fileName));
+
     const systemPrompt = buildAgentSystemPrompt({
       actor,
       todayKey,
@@ -2874,6 +3291,8 @@ export async function runAgentChatStream({
       pinnedKbDoc: rawPinnedDoc,
       isWideMode: Boolean(context?.isWideMode),
       hasAttachments: attachments.length > 0,
+      sessionAttachments: carriedAttachments,
+      conversationSummary: existingSummary,
       isImpersonating: Boolean(context?.isImpersonating),
       workspaceUserName: String(context?.workspaceUserName || "").slice(0, 40),
       categories: stateRec.state?.categories || [],
@@ -2892,19 +3311,17 @@ export async function runAgentChatStream({
     const tools = buildAgentToolDefinitions({ canAccessTeam });
     const llmMessages = [
       { role: "system", content: systemPrompt },
-      ...historyMessages.map((m) => {
-        if (m.role === "assistant" && Array.isArray(m.proposals) && m.proposals.length) {
-          const statusZh = (st) => (st === "applied" ? "已确认执行" : st === "rejected" ? "用户已取消" : "待确认");
-          const propNotes = m.proposals.map((p) => `（先前卡片「${p.title}」：${statusZh(p.status)}）`).join(" ");
-          return { role: "assistant", content: `${m.content || ""}\n${propNotes}`.trim() };
-        }
-        return { role: m.role === "assistant" ? "assistant" : "user", content: m.content || "" };
-      }),
+      ...historyMessages.map(formatHistoryMessageForLlm),
       { role: "user", content: llmUserContent }
     ];
 
     const toolSteps = [];
     const proposals = [];
+    let collectedEntityRefs = [];
+    const seenReadToolCalls = new Map();
+    let duplicateToolHits = 0;
+    let continuationCount = 0;
+    let forceNoTools = false;
     const startedAt = Date.now();
     let finalAssistantText = "";
     let totalPromptTokens = 0;
@@ -2917,7 +3334,6 @@ export async function runAgentChatStream({
       const label = TOOL_LABELS[toolName] || toolName;
       const stepId = tc.id || genAgentId("step");
       const stepStarted = Date.now();
-      emit("tool_start", { id: stepId, tool: toolName, label });
 
       let parsedArgs = {};
       try {
@@ -2925,6 +3341,28 @@ export async function runAgentChatStream({
       } catch {
         parsedArgs = {};
       }
+
+      // Duplicate read-only tool loop guard: skip identical repeated queries within the same turn
+      const isReadOnly = READ_ONLY_AGENT_TOOLS.has(toolName);
+      const callFp = isReadOnly ? `${toolName}:${stableJsonForToolArgs(parsedArgs)}` : "";
+      if (isReadOnly && seenReadToolCalls.has(callFp)) {
+        duplicateToolHits += 1;
+        return {
+          tc,
+          stepRecord: null,
+          toolOut: {
+            summary: "已复用本轮查询结果",
+            data: {
+              notice: "该工具使用相同参数在本轮已经调用并返回过结果，请勿重复查询，直接综合已有信息作答或生成确认卡片。"
+            }
+          }
+        };
+      }
+      if (isReadOnly) {
+        seenReadToolCalls.set(callFp, true);
+      }
+
+      emit("tool_start", { id: stepId, tool: toolName, label });
 
       let toolOut;
       let ok = true;
@@ -2947,6 +3385,10 @@ export async function runAgentChatStream({
         toolOut = { summary: "工具调用异常", data: { error: err?.message || "工具执行失败" } };
       }
 
+      if (ok && toolOut?.data) {
+        collectedEntityRefs = extractEntityRefsFromToolOutput(toolName, toolOut.data, collectedEntityRefs);
+      }
+
       const stepRecord = {
         id: stepId,
         tool: toolName,
@@ -2964,13 +3406,14 @@ export async function runAgentChatStream({
       for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
         if (signal?.aborted) break;
 
+        const allowTools = !forceNoTools && round < MAX_TOOL_ROUNDS - 1;
         const roundRes = await streamOneLlmRound({
           baseUrl: safeBaseUrl,
           apiKey: cfg.apiKey,
           model: routed.model,
           fallbackModel: routed.fallbackModel,
           messages: llmMessages,
-          tools: round === MAX_TOOL_ROUNDS - 1 ? [] : tools,
+          tools: allowTools ? tools : [],
           signal,
           onTextDelta: (chunk) => {
             emit("delta", { text: chunk });
@@ -2987,6 +3430,20 @@ export async function runAgentChatStream({
         }
 
         if (!roundRes.toolCalls.length) {
+          // Seamless auto-continuation when a long answer hits the output token cap
+          if (
+            roundRes.finishReason === "length" &&
+            continuationCount < 1 &&
+            !signal?.aborted &&
+            finalAssistantText.trim().length > 0 &&
+            round < MAX_TOOL_ROUNDS - 1
+          ) {
+            continuationCount += 1;
+            forceNoTools = true;
+            llmMessages.push({ role: "assistant", content: roundRes.content || finalAssistantText });
+            llmMessages.push({ role: "user", content: "请紧接上一句未说完的位置继续输出剩余内容，不要重复前文，保持原有排版连贯。" });
+            continue;
+          }
           break;
         }
 
@@ -3028,12 +3485,16 @@ export async function runAgentChatStream({
 
         for (const res of resultsByIndex) {
           if (!res) continue;
-          toolSteps.push(res.stepRecord);
+          if (res.stepRecord) toolSteps.push(res.stepRecord);
           llmMessages.push({
             role: "tool",
             tool_call_id: res.tc.id,
-            content: JSON.stringify(res.toolOut?.data ?? {})
+            content: compactToolPayloadForLlm(res.toolOut?.data ?? {})
           });
+        }
+
+        if (duplicateToolHits >= 2) {
+          forceNoTools = true;
         }
 
         if (finalAssistantText && !finalAssistantText.endsWith("\n")) {
@@ -3053,14 +3514,15 @@ export async function runAgentChatStream({
       }
 
       const [insertRes] = await pool.query(
-        `INSERT INTO ai_messages (conversation_id, user_id, role, content, tool_steps_json, proposals_json, model)
-         VALUES (?, ?, 'assistant', ?, ?, ?, ?)`,
+        `INSERT INTO ai_messages (conversation_id, user_id, role, content, tool_steps_json, proposals_json, entity_refs_json, model)
+         VALUES (?, ?, 'assistant', ?, ?, ?, ?, ?)`,
         [
           convId,
           actor.id,
           finalAssistantText.trim(),
           toolSteps.length ? JSON.stringify(toolSteps) : null,
           proposals.length ? JSON.stringify(proposals) : null,
+          collectedEntityRefs.length ? JSON.stringify(collectedEntityRefs) : null,
           activeModel
         ]
       );
@@ -3086,6 +3548,17 @@ export async function runAgentChatStream({
         toolSteps,
         proposals
       });
+
+      // Fire-and-forget silent title refinement after the first completed turn (zero latency impact)
+      if (isNewConversation) {
+        void refineConversationTitleInBackground({
+          actor,
+          convId,
+          userMsg: cleanMsg,
+          assistantMsg: finalAssistantText,
+          attachmentNames: attachments.map((a) => a.fileName)
+        });
+      }
     } catch (err) {
       if (!signal?.aborted) {
         await recordAiUsage({

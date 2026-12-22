@@ -20,6 +20,8 @@ const BAILIAN_PRESET_IDS = {
 
 const FEATURE_LABELS = {
   agent_chat: "工作台智能体",
+  agent_compact: "长对话记忆压缩",
+  agent_title: "会话标题提炼",
   polish_report: "汇报润色",
   polish_report_table: "表格汇报提炼",
   breakdown: "任务拆解",
