@@ -22,8 +22,11 @@ import {
   addTaskComment,
   getCollabTaskDetail,
   getProjectBoard,
+  listMyCollabTasks,
   verifyCollabTaskAccess
 } from "./collab-repository.js";
+import { listTaskActivities } from "./activity-repository.js";
+import { getLeadershipDashboard } from "./leadership-repository.js";
 import {
   beijingDateKeyFromValue,
   beijingTodayKey,
@@ -60,6 +63,7 @@ import {
 } from "./state-repository.js";
 import { searchKnowledgeBaseForActor } from "./kb-repository.js";
 import {
+  getAnalyticsOverview,
   materializeRecurringPlansForTaskServer,
   normalizePlanItemServer,
   normalizeRecurrenceServer,
@@ -77,8 +81,9 @@ const VALID_STATUSES = new Set(["待启动", "进行中", "已搁置", "已完�
 
 const TOOL_LABELS = {
   query_workspace: "查询日程与任务",
-  get_task_detail: "查看任务详情与评论",
+  get_task_detail: "查看任务详情与轨迹",
   query_org_and_projects: "查看项目与团队组织",
+  query_analytics: "查询经营趋势与复盘统计",
   get_my_notifications: "查询同事 @ 协作提醒",
   draft_work_report: "汇总工作汇报数据",
   search_knowledge_base: "检索知识库文档",
@@ -91,10 +96,51 @@ const READ_ONLY_AGENT_TOOLS = new Set([
   "query_workspace",
   "get_task_detail",
   "query_org_and_projects",
+  "query_analytics",
   "get_my_notifications",
   "draft_work_report",
   "search_knowledge_base"
 ]);
+
+export function sanitizeSafeLinkUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed || /\s/.test(trimmed)) return "";
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    if (!/^https?:\/\//i.test(trimmed)) return "";
+  } else if (/^[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}(\/|$)/.test(trimmed)) {
+    return sanitizeSafeLinkUrl(`https://${trimmed}`);
+  } else {
+    return "";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    return trimmed.slice(0, 1000);
+  } catch {
+    return "";
+  }
+}
+
+export function rollupDailyTrendToWeeks(dailyTrend = []) {
+  const byWeek = new Map();
+  for (const slot of Array.isArray(dailyTrend) ? dailyTrend : []) {
+    if (!slot?.day || !isValidIsoDay(slot.day)) continue;
+    const { weekStart, weekEnd } = getWeekBoundsFromDay(slot.day);
+    let bucket = byWeek.get(weekStart);
+    if (!bucket) {
+      bucket = { weekStart, weekEnd, total: 0, done: 0 };
+      byWeek.set(weekStart, bucket);
+    }
+    bucket.total += Number(slot.total || 0);
+    bucket.done += Number(slot.done || 0);
+  }
+  return [...byWeek.values()]
+    .sort((a, b) => a.weekStart.localeCompare(b.weekStart))
+    .map((w) => ({
+      ...w,
+      completionRate: w.total > 0 ? Math.round((w.done / w.total) * 100) : null
+    }));
+}
 
 function genAgentId(prefix = "ag") {
   return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(4).toString("hex")}`;
@@ -378,14 +424,14 @@ function filterTasksByArgs(pool, safeArgs, todayKey) {
 
 export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
   return [
-    // 1. Unified Schedule + Task + Inbox + Deferred query across self / named subordinate(s) / whole visible team
+    // 1. Unified Schedule + Task + Collab + Inbox + Deferred query across self / named subordinate(s) / whole visible team
     {
       type: "function",
       function: {
         name: "query_workspace",
         description: canAccessTeam
-          ? "统一查询本人、指定一位或多位团队成员（或全团队）在任意日期区间（最长31天）内的排期计划、任务清单、今日小事与近14天未完成顺延项。一次调用可完成日程查询、多成员对比、或跨团队检索任务（如查下周某人安排、查多人谁比较闲、查全团队逾期/阻塞/关键词任务）。"
-          : "统一查询本人在任意日期区间（最长31天）内的排期计划、今日小事、近14天未完成顺延项，以及按关键词/状态/优先级/项目/逾期/阻塞/归档筛选本人正式任务。不传筛选参数可一次获取今日排期与全部活跃任务。",
+          ? "统一查询本人、指定一位或多位团队成员（或全团队）在任意日期区间（最长31天）内的排期计划、任务清单、同事拉其参与的协作任务、今日小事与近14天未完成顺延项。一次调用可完成日程查询、协作任务盘点、多成员对比、或跨团队检索任务。"
+          : "统一查询本人在任意日期区间（最长31天）内的排期计划、同事拉我参与的协作任务、今日小事、近14天未完成顺延项，以及按关键词/状态/优先级/项目/逾期/阻塞/归档筛选本人正式任务。不传筛选参数可一次获取今日排期、全部活跃任务与协作任务。",
         parameters: {
           type: "object",
           properties: {
@@ -410,6 +456,7 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
             includeArchived: { type: "boolean", description: "是否包含已完结归档任务，默认 false" },
             includeSchedule: { type: "boolean", description: "是否返回日期区间内的每日排期，默认 true" },
             includeTasks: { type: "boolean", description: "是否返回任务列表，默认 true" },
+            includeCollab: { type: "boolean", description: "是否包含他人工作台里 @ 配合的协作任务，默认 true" },
             includeInbox: { type: "boolean", description: "是否返回今日小事，默认 true" },
             includePastUnfinished: { type: "boolean", description: "是否返回近 14 天未完成顺延项，默认 true" }
           }
@@ -417,17 +464,17 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
       }
     },
 
-    // 2. Deep Single-Task Detail (description, checklist items, links, all dates, colleague comments)
+    // 2. Deep Single-Task Detail (description, checklist items, links, full schedule, colleague comments, activity timeline)
     {
       type: "function",
       function: {
         name: "get_task_detail",
-        description: "查看单条任务的完整详情：包括详细说明、子任务检查清单（checklist 每条勾选状态）、参考链接、全部日期的排期记录以及同事评论讨论串（comments）。支持本人、可见项目内或管辖下属的任务。",
+        description: "查看单条任务的完整详情：包括详细说明、子任务检查清单（checklist 每条勾选状态）、参考链接、全部日期的排期记录、同事评论讨论串（comments）以及近期操作演变轨迹（activities，可判断改期顺延次数与状态变化历史）。支持本人、可见项目内、参与协作或管辖下属的任务。",
         parameters: {
           type: "object",
           properties: {
             taskId: { type: "string", description: "真实任务 ID（先从 query_workspace / query_org_and_projects / get_my_notifications 获取）" },
-            workspaceUserId: { type: "number", description: "可选，任务所属工作台的用户数字 ID（查本人任务可省略，查他人/项目任务时传入）" }
+            workspaceUserId: { type: "number", description: "可选，任务所属工作台的用户数字 ID（查本人任务可省略，查他人/协作/项目任务时传入）" }
           },
           required: ["taskId"]
         }
@@ -466,6 +513,41 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
         }
       }
     },
+
+    // 3b. Manager BI Analytics & Leadership Dashboard (Managers / Admins ONLY!)
+    ...(canAccessTeam
+      ? [
+          {
+            type: "function",
+            function: {
+              name: "query_analytics",
+              description: "仅管理者可用：查询近 7~90 天（周/月/季度）的经营趋势统计、按周完成率演变、部门与项目交付/逾期/阻塞对比（view=overview），以及管理层驾驶舱概览（view=leadership，超管看全公司各部门亮点、本月完成数与下周重点里程碑；部门负责人看团队周度核心交付），或一次全部获取（view=both）用于月度/季度复盘分析。",
+              parameters: {
+                type: "object",
+                properties: {
+                  view: {
+                    type: "string",
+                    enum: ["overview", "leadership", "both"],
+                    description: "overview=近N天完成率趋势/部门与项目对比；leadership=管理层驾驶舱亮点与下周里程碑；both=两者同时获取，默认 overview"
+                  },
+                  days: {
+                    type: "number",
+                    description: "统计天数（7~90，默认 30；周度传 7，半月传 14，月度复盘传 30，季度复盘传 90）"
+                  },
+                  departmentId: {
+                    type: "number",
+                    description: "可选，限定某一管辖部门数字 ID（含下属子部门）；省略时超管看全公司、部门负责人看本部门"
+                  },
+                  projectId: {
+                    type: "number",
+                    description: "可选，限定某一可见项目数字 ID（仅在 overview 统计时生效）"
+                  }
+                }
+              }
+            }
+          }
+        ]
+      : []),
 
     // 4. Mentions & Comment Notifications
     {
@@ -629,9 +711,11 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
                     enum: [
                       "add_daily_plan",
                       "reschedule_plan",
+                      "cancel_plan",
                       "toggle_plan_done",
                       "update_task",
                       "update_checklist",
+                      "add_link",
                       "archive_task",
                       "toggle_inbox_done",
                       "add_comment",
@@ -641,11 +725,13 @@ export function buildAgentToolDefinitions({ canAccessTeam = false } = {}) {
                   taskId: { type: "string", description: "真实任务 ID（除 toggle_inbox_done / complete_notification 外必填）" },
                   workspaceUserId: { type: "number", description: "add_comment 时可选，任务所属工作台用户 ID（评论本人任务可省略）" },
                   notificationId: { type: "number", description: "complete_notification 时必填的提醒数字 ID" },
-                  day: { type: "string", description: "日期 YYYY-MM-DD（用于 add_daily_plan / toggle_plan_done）" },
+                  day: { type: "string", description: "日期 YYYY-MM-DD（用于 add_daily_plan / toggle_plan_done / cancel_plan）" },
                   fromDay: { type: "string", description: "原日期 YYYY-MM-DD（用于 reschedule_plan）" },
                   toDay: { type: "string", description: "目标日期 YYYY-MM-DD（用于 reschedule_plan）" },
                   title: { type: "string", description: "计划标题、待办内容或清单条目关键词" },
                   content: { type: "string", description: "计划备注或 add_comment 评论正文（支持 @中文姓名）" },
+                  linkTitle: { type: "string", description: "add_link 时的链接标题（如：需求文档、线上地址）" },
+                  linkUrl: { type: "string", description: "add_link 时的链接地址（必须为合法 http:// 或 https:// URL）" },
                   done: { type: "boolean", description: "完成状态（toggle_plan_done / toggle_inbox_done / update_checklist）" },
                   checklistAdd: { type: "array", items: { type: "string" }, description: "update_checklist 时要新增的子清单条目" },
                   checklistToggle: {
@@ -786,9 +872,9 @@ ${orgContextLine}${webhookLine}
 核心工作原则：
 1. 先查后答，严守事实：凡涉及日程、任务、子清单、评论、待办、@提醒、项目、团队或汇报，必须先调工具读取真实数据；严格区分已完成（done:true）与未完成（done:false），改写或精简汇报时严禁把“推进中/待完成”事项写成“已完成/已处理”，绝不编造不存在的任务、人名或数字。
 2. 高效组合、静默调用：需要调用工具时直接发出 tool_calls，不要在调工具前输出过渡废话（如“我来帮你查 / 现在为你生成卡片”），等全部工具返回后再一次性给出最终清晰答复。善用正交工具减少轮次：
-   - 查本人/下属/多人对比/全团队的日程与任务 → 统一一次调 \`query_workspace\`（查下周传入 ${nextWeekStart}~${nextWeekEnd}）；
-   - 查某条任务的详细描述、检查清单、链接或同事评论 → 调 \`get_task_detail\`；
-   - 查项目看板、团队某区间负荷（谁忙谁闲）或部门人员花名册 → 调 \`query_org_and_projects\`；
+   - 查本人/下属/多人对比/全团队的日程、任务与同事拉我配合的协作任务 → 统一一次调 \`query_workspace\`（查下周传入 ${nextWeekStart}~${nextWeekEnd}）；
+   - 查某条任务的详细描述、检查清单、链接、同事评论及近期改期/状态变更轨迹 → 调 \`get_task_detail\`；
+   - 查项目看板、团队某区间负荷（谁忙谁闲）或部门人员花名册 → 调 \`query_org_and_projects\`；${canAccessTeam ? "\n   - 查周/月/季度完成率趋势、部门与项目交付对比、管理驾驶舱亮点与下周重点里程碑 → 调 `query_analytics`；" : ""}
    - 查公司制度、财务报销、行政流程、部门沉淀文档、个人资料或找某份附件 → 调 \`search_knowledge_base\`；回答知识库问题时必须严格依据召回的文档原文片段，明确标注来源文档名（如《文档标题》及所属知识库），找不到对应文档时诚实说明，绝不编造公司制度或数据；
    - 当用户说“这个项目 / 这个任务 / 她下周忙不忙”时，优先结合上方“当前界面”上下文直接定位，无需反问。
 3. 写操作直接出确认卡片（禁止二次文字反问）：\`propose_create_items\`、\`propose_update_workspace\`、\`propose_push_dingtalk\` 本身就是给用户核对的只读确认卡片，绝不会静默写库或发群！只要用户表达了建任务、记待办、排期、改期、勾选完成、改字段/清单、发评论 @同事、处理 @提醒、归档或“准备推送/发到钉钉群”的意图，必须直接调用对应的 \`propose_*\` 工具弹出卡片，不要再用纯文字反问“确认推送/执行吗？”。即便用户要求“跳过确认直接改库”，也必须走确认卡片并温和说明系统保护机制。卡片渲染在回复正文**下方**，提示时请说“请核对下方卡片并点击「确认执行」”（不要说“上方卡片”）。
@@ -809,7 +895,8 @@ export function applyProposalOperationsToState(state, proposal, { todayKey, ment
     ? state.tasks.map((t) => ({
         ...t,
         dailyActions: { ...(t.dailyActions || {}) },
-        checklist: Array.isArray(t.checklist) ? t.checklist.map((c) => ({ ...c })) : []
+        checklist: Array.isArray(t.checklist) ? t.checklist.map((c) => ({ ...c })) : [],
+        links: Array.isArray(t.links) ? t.links.map((l) => ({ ...l })) : []
       }))
     : [];
   const nextArchived = Array.isArray(state?.archivedTasks) ? [...state.archivedTasks] : [];
@@ -981,6 +1068,33 @@ export function applyProposalOperationsToState(state, proposal, { todayKey, ment
         const toExisting = getCellItems(task, toDay, { includeCanceled: true }) || [];
         task.dailyActions[toDay] = [...toExisting, moved];
         appliedCount += 1;
+      } else if (op === "cancel_plan") {
+        const day = resolveDayOrDefault(opItem.day, safeToday);
+        const existing = getCellItems(task, day, { includeCanceled: true }) || [];
+        if (!existing.length) continue;
+        const matchIdx = opItem.title
+          ? existing.findIndex((it) => it.status !== "canceled" && (it.title || it.content || "").includes(String(opItem.title).trim()))
+          : existing.findIndex((it) => it.status !== "canceled");
+        if (matchIdx < 0) continue;
+        task.dailyActions[day] = existing.map((it, idx) =>
+          idx === matchIdx
+            ? { ...it, done: false, status: "canceled", handledAt: nowIso, handledReason: "canceled" }
+            : it
+        );
+        appliedCount += 1;
+      } else if (op === "add_link") {
+        const safeUrl = sanitizeSafeLinkUrl(opItem.linkUrl || opItem.url || "");
+        if (!safeUrl) continue;
+        const linkTitle = String(opItem.linkTitle || opItem.title || "").trim().slice(0, 200) || safeUrl;
+        const existingLinks = Array.isArray(task.links) ? task.links.map((l) => ({ ...l })) : [];
+        const dupIdx = existingLinks.findIndex((l) => String(l?.url || "").trim() === safeUrl);
+        if (dupIdx >= 0) {
+          existingLinks[dupIdx] = { ...existingLinks[dupIdx], title: linkTitle };
+        } else {
+          existingLinks.push({ id: genId(), title: linkTitle, url: safeUrl });
+        }
+        nextTasks[taskIdx] = { ...task, links: existingLinks.slice(0, 50) };
+        appliedCount += 1;
       } else if (op === "update_task") {
         const patch = {};
         if (opItem.status && VALID_STATUSES.has(opItem.status)) {
@@ -1107,7 +1221,13 @@ async function executeAgentTool(name, args, ctx) {
 
     // Helper to extract one user's data slice
     const buildUserSlice = async (targetUser, { compactTeamMode = false } = {}) => {
-      const { state } = await getStateRecord(targetUser.id, actor);
+      const wantCollab = !compactTeamMode && safeArgs.includeCollab !== false;
+      const [{ state }, collabRes] = await Promise.all([
+        getStateRecord(targetUser.id, actor),
+        wantCollab
+          ? listMyCollabTasks(actor, { workspaceUserId: targetUser.id, todayKey, weekStart, weekEnd }).catch(() => ({ tasks: [] }))
+          : Promise.resolve({ tasks: [] })
+      ]);
       const ownerMeta = Number(targetUser.id) === Number(actor.id) ? null : targetUser;
 
       const schedule = [];
@@ -1170,7 +1290,49 @@ async function executeAgentTool(name, args, ctx) {
           }))
         : [];
 
-      return { schedule, tasks: matchedTasks, inbox, pastUnfinished };
+      const rawCollabTasks = Array.isArray(collabRes?.tasks) ? collabRes.tasks : [];
+      const collabTasks = wantCollab
+        ? filterTasksByArgs(rawCollabTasks, safeArgs, todayKey)
+            .slice(0, 15)
+            .map((t) => {
+              const rangePlans = [];
+              if (includeSchedule) {
+                for (const day of Object.keys(t.dailyActions || {}).sort()) {
+                  if (day < startDay || day > endDay) continue;
+                  const items = getCellItems(t, day) || [];
+                  for (const item of items) {
+                    rangePlans.push({
+                      day,
+                      title: item.title || item.content,
+                      done: Boolean(item.done),
+                      status: item.status
+                    });
+                  }
+                }
+              }
+              return {
+                taskId: t.id,
+                workspaceUserId: t.workspaceUser?.id || null,
+                ownerName: t.workspaceUser?.displayName || t.workspaceUser?.username || "",
+                ownerDepartment: t.workspaceUser?.departmentName || "",
+                name: t.name,
+                status: t.status,
+                priority: t.priority,
+                category: t.category,
+                projectName: t.projectId ? (projectMap.get(Number(t.projectId)) || "") : "",
+                deadlineDate: t.deadlineMode === "date" ? t.deadlineDate : "",
+                isOverdue: Boolean(t.isOverdue),
+                blocked: Boolean(t.blocked),
+                blockerReason: t.blockerReason || "",
+                canCoEdit: Boolean(t.canCoEdit),
+                weekPlanTotal: Number(t.weekPlanTotal || 0),
+                weekPlanDone: Number(t.weekPlanDone || 0),
+                ...(rangePlans.length ? { rangePlans: rangePlans.slice(0, 8) } : {})
+              };
+            })
+        : [];
+
+      return { schedule, tasks: matchedTasks, ...(wantCollab ? { collabTasks } : {}), inbox, pastUnfinished };
     };
 
     // Case A: Team-wide cross-member search (`members: ["*"]`)
@@ -1208,8 +1370,9 @@ async function executeAgentTool(name, args, ctx) {
         const target = resolvedUsers[0];
         const slice = await buildUserSlice(target);
         const tName = target.displayName || target.username;
+        const collabPart = slice.collabTasks?.length ? `、${slice.collabTasks.length} 项协作任务` : "";
         return {
-          summary: `${tName}（${rangeLabel}）：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务、${slice.inbox.length} 条今日小事`,
+          summary: `${tName}（${rangeLabel}）：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务${collabPart}、${slice.inbox.length} 条今日小事`,
           data: {
             member: { id: target.id, name: tName, department: target.departmentName || "", jobTitle: target.jobTitle || "" },
             startDay,
@@ -1232,13 +1395,14 @@ async function executeAgentTool(name, args, ctx) {
 
     // Case C: Self workspace
     const slice = await buildUserSlice(actor);
+    const collabPart = slice.collabTasks?.length ? `、${slice.collabTasks.length} 项协作任务` : "";
     return {
-      summary: `${rangeLabel}：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务、${slice.inbox.length} 条今日小事`,
+      summary: `${rangeLabel}：${slice.schedule.length} 条排期、${slice.tasks.length} 项任务${collabPart}、${slice.inbox.length} 条今日小事`,
       data: { startDay, endDay, ...slice }
     };
   }
 
-  // 2. Deep Single-Task Detail (description, checklist, links, full schedule, colleague comments)
+  // 2. Deep Single-Task Detail (description, checklist, links, full schedule, colleague comments, activity timeline)
   if (name === "get_task_detail") {
     const taskId = String(safeArgs.taskId || "").trim();
     if (!taskId) {
@@ -1248,6 +1412,16 @@ async function executeAgentTool(name, args, ctx) {
     try {
       const detail = await getCollabTaskDetail(actor, { workspaceUserId: wsId, taskId });
       const task = detail.task;
+      const rawActivities = await listTaskActivities(detail.workspaceUser.id, task.id, actor, { limit: 25 }).catch(() => []);
+      const activities = rawActivities.map((a) => ({
+        time: a.createdAt || "",
+        actor: a.actorName || "",
+        actionType: a.actionType || "",
+        summary: a.summary || ""
+      }));
+      const rescheduleCount = activities.filter(
+        (a) => a.actionType === "plan_moved" || /改期|顺延/.test(a.summary)
+      ).length;
       const dailyPlans = [];
       for (const day of Object.keys(task.dailyActions || {}).sort()) {
         const items = getCellItems(task, day) || [];
@@ -1262,7 +1436,7 @@ async function executeAgentTool(name, args, ctx) {
         }
       }
       return {
-        summary: `任务「${task.name}」：${(task.checklist || []).length} 条清单、${(detail.comments || []).length} 条评论`,
+        summary: `任务「${task.name}」：${(task.checklist || []).length} 条清单、${(detail.comments || []).length} 条评论、${activities.length} 条协作轨迹`,
         data: {
           workspaceUserId: detail.workspaceUser.id,
           ownerName: detail.workspaceUser.displayName || detail.workspaceUser.username,
@@ -1291,7 +1465,12 @@ async function executeAgentTool(name, args, ctx) {
             department: c.author?.departmentName || "",
             content: c.content,
             createdAt: c.createdAt
-          }))
+          })),
+          activityStats: {
+            recentCount: activities.length,
+            rescheduleCount
+          },
+          activities
         }
       };
     } catch (err) {
@@ -1454,6 +1633,158 @@ async function executeAgentTool(name, args, ctx) {
     return {
       summary: `可见项目组 ${list.length} 个`,
       data: { projects: list }
+    };
+  }
+
+  // 3b. Manager BI Analytics & Leadership Dashboard (Managers / Admins ONLY!)
+  if (name === "query_analytics") {
+    if (!canAccessTeam) {
+      return { summary: "无权限", data: { error: "仅部门负责人或管理员可查看经营趋势与复盘统计" } };
+    }
+    const rawView = String(safeArgs.view || "overview").trim();
+    const view = ["overview", "leadership", "both"].includes(rawView) ? rawView : "overview";
+    const rawDays = Number(safeArgs.days);
+    const days = Number.isFinite(rawDays) ? Math.max(7, Math.min(90, Math.round(rawDays))) : 30;
+    const rawDeptId = safeArgs.departmentId ? Number(safeArgs.departmentId) : null;
+    const deptIdParam = Number.isInteger(rawDeptId) && rawDeptId > 0 ? rawDeptId : null;
+    const rawProjectId = safeArgs.projectId ? Number(safeArgs.projectId) : null;
+    const projectIdParam = Number.isInteger(rawProjectId) && rawProjectId > 0 ? rawProjectId : null;
+
+    const superAdmin = isSuperAdmin(actor);
+    const [visibleAll, allDepartments] = await Promise.all([
+      listVisibleUsers(actor),
+      listDepartments()
+    ]);
+    const visible = visibleAll.filter((u) => u.isActive && !isRootAdmin(u));
+    const visibleProjectIds = visibleProjects.map((p) => Number(p.id));
+
+    let scopedUsers = visible;
+    let scopeLabel = superAdmin ? "全公司" : (actor.departmentName || "本部门");
+    let leadershipMode = superAdmin ? "company" : "department";
+    let resolvedDeptId = deptIdParam || (!superAdmin && actor.departmentId ? Number(actor.departmentId) : null);
+
+    if (projectIdParam) {
+      if (!(await canViewProject(actor, projectIdParam))) {
+        return { summary: "无权限", data: { error: "你不是该项目组成员，无权查看该项目统计" } };
+      }
+      const proj = await getProjectById(projectIdParam, actor);
+      if (!proj) {
+        return { summary: "项目不存在", data: { error: "未找到指定的项目组" } };
+      }
+      scopeLabel = `项目组「${proj.name}」`;
+      const memberIds = new Set((proj.members || []).map((m) => Number(m.userId)));
+      const allActive = (await listUsers()).filter((u) => u.isActive && !isRootAdmin(u));
+      scopedUsers = allActive.filter((u) => memberIds.has(Number(u.id)));
+      leadershipMode = "department";
+    } else if (deptIdParam) {
+      if (!superAdmin) {
+        const allowedSubtree = actor.departmentId ? await getDepartmentSubtreeIds(actor.departmentId) : new Set();
+        if (!allowedSubtree.has(deptIdParam)) {
+          return { summary: "无权限", data: { error: "你没有权限查看该部门的经营统计数据" } };
+        }
+      }
+      const subtree = await getDepartmentSubtreeIds(deptIdParam);
+      scopedUsers = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
+      const found = allDepartments.find((d) => Number(d.id) === deptIdParam);
+      if (found) scopeLabel = found.name;
+      leadershipMode = "department";
+    }
+
+    const wantOverview = view === "overview" || view === "both";
+    const wantLeadership = (view === "leadership" || view === "both") && !projectIdParam;
+
+    const [overviewRaw, leadershipRaw] = await Promise.all([
+      wantOverview
+        ? getAnalyticsOverview({
+            users: scopedUsers,
+            projectId: projectIdParam,
+            visibleProjectIds,
+            todayKey,
+            days
+          })
+        : Promise.resolve(null),
+      wantLeadership
+        ? getLeadershipDashboard({
+            actor,
+            mode: leadershipMode,
+            todayKey,
+            users: scopedUsers,
+            departments: allDepartments,
+            visibleProjectIds,
+            scopeLabel,
+            departmentId: resolvedDeptId,
+            canGoBackToCompany: false
+          })
+        : Promise.resolve(null)
+    ]);
+
+    const resultData = { scopeLabel, view };
+    const summaryParts = [];
+
+    if (overviewRaw) {
+      const weeklyTrend = rollupDailyTrendToWeeks(overviewRaw.dailyTrend || []);
+      resultData.overview = {
+        range: overviewRaw.range,
+        summary: overviewRaw.summary,
+        statusBreakdown: overviewRaw.statusBreakdown,
+        priorityBreakdown: overviewRaw.priorityBreakdown,
+        weeklyTrend,
+        recentTrend: days <= 14 ? overviewRaw.dailyTrend : (overviewRaw.dailyTrend || []).slice(-7),
+        departmentBreakdown: (overviewRaw.departmentBreakdown || []).slice(0, 15),
+        projectBreakdown: (overviewRaw.projectBreakdown || []).slice(0, 12)
+      };
+      const rateStr = overviewRaw.summary?.periodCompletionRate !== null && overviewRaw.summary?.periodCompletionRate !== undefined
+        ? `${overviewRaw.summary.periodCompletionRate}%`
+        : "暂无排期";
+      summaryParts.push(`近${overviewRaw.range.days}天完成率 ${rateStr}、进行中 ${overviewRaw.summary.activeTasks}、逾期 ${overviewRaw.summary.overdueTasks}、阻塞 ${overviewRaw.summary.blockedTasks}`);
+    }
+
+    if (leadershipRaw) {
+      if (leadershipRaw.mode === "company") {
+        resultData.leadership = {
+          mode: "company",
+          thisWeek: leadershipRaw.thisWeek,
+          nextWeek: leadershipRaw.nextWeek,
+          summary: leadershipRaw.summary,
+          departments: (leadershipRaw.departments || []).slice(0, 15).map((d) => ({
+            departmentId: d.departmentId,
+            departmentName: d.name || "",
+            leaderLabel: d.leaderLabel || "",
+            membersTotal: Number(d.membersTotal || 0),
+            membersActive: Number(d.membersActive || 0),
+            activeTasks: Number(d.activeTasks || 0),
+            monthCompletedTasks: Number(d.monthCompletedTasks || 0),
+            nextWeekCount: Number(d.nextWeekCount || 0),
+            highlights: (d.highlights || []).slice(0, 4)
+          })),
+          nextWeekMilestones: (leadershipRaw.nextWeekMilestones || []).slice(0, 10)
+        };
+        summaryParts.push(`驾驶舱 ${leadershipRaw.summary?.activeDepts || 0}/${leadershipRaw.summary?.totalDepts || 0} 活跃部门、下周重点节点 ${leadershipRaw.nextWeekMilestones?.length || 0} 项`);
+      } else {
+        resultData.leadership = {
+          mode: "department",
+          thisWeek: leadershipRaw.thisWeek,
+          nextWeek: leadershipRaw.nextWeek,
+          summary: leadershipRaw.summary,
+          members: (leadershipRaw.members || []).slice(0, 25).map((m) => ({
+            name: m.user?.displayName || m.user?.username || "",
+            jobTitle: m.user?.jobTitle || "",
+            departmentName: m.user?.departmentName || "",
+            thisWeekTotal: (m.thisWeekItems || []).length,
+            thisWeekDone: (m.thisWeekItems || []).filter((i) => i.done).length,
+            nextWeekTotal: (m.nextWeekItems || []).length,
+            highlights: (m.thisWeekItems || []).slice(0, 4).map((i) => `${i.done ? "✓" : "○"} ${i.text}`),
+            nextWeekFocus: (m.nextWeekItems || []).slice(0, 3).map((i) => `${i.day} ${i.text}`),
+            collabCount: (m.collabTasks || []).length
+          }))
+        };
+        summaryParts.push(`本周团队排期完成 ${leadershipRaw.summary?.thisWeekDone || 0}/${leadershipRaw.summary?.thisWeekTotal || 0}`);
+      }
+    }
+
+    return {
+      summary: `${scopeLabel}经营分析：${summaryParts.join("；") || "已完成"}`,
+      data: resultData
     };
   }
 
@@ -1842,6 +2173,43 @@ async function executeAgentTool(name, args, ctx) {
           toDay,
           title,
           label: `顺延/改期：${task.name}${title ? `「${title}」` : ""}（${fromDay} → ${toDay}）`
+        });
+      } else if (op === "cancel_plan") {
+        const day = resolveDayOrDefault(opItem.day, todayKey);
+        const dayItems = getCellItems(task, day) || [];
+        const needle = String(opItem.title || "").trim();
+        const matched = needle
+          ? dayItems.find((it) => (it.title || it.content || "").includes(needle))
+          : dayItems[0];
+        if (!matched) {
+          invalidErrors.push(`任务「${task.name}」在 ${day} 未找到可取消的排期${needle ? `「${needle}」` : ""}`);
+          continue;
+        }
+        const matchedTitle = (matched.title || matched.content || task.name).slice(0, 100);
+        const reason = String(opItem.reason || "").trim().slice(0, 60);
+        validatedOps.push({
+          op,
+          taskId: task.id,
+          taskName: task.name,
+          day,
+          title: matchedTitle,
+          ...(reason ? { reason } : {}),
+          label: `取消排期：${task.name} · ${matchedTitle}（${day}）`
+        });
+      } else if (op === "add_link") {
+        const safeUrl = sanitizeSafeLinkUrl(opItem.linkUrl || opItem.url || "");
+        if (!safeUrl) {
+          invalidErrors.push(`任务「${task.name}」添加的链接地址无效，必须为合法的 http:// 或 https:// 网址`);
+          continue;
+        }
+        const linkTitle = String(opItem.linkTitle || opItem.title || "").trim().slice(0, 200) || safeUrl;
+        validatedOps.push({
+          op,
+          taskId: task.id,
+          taskName: task.name,
+          linkTitle,
+          linkUrl: safeUrl,
+          label: `挂载链接至「${task.name}」：${linkTitle}`
         });
       } else if (op === "toggle_plan_done") {
         const day = resolveDayOrDefault(opItem.day, todayKey);
@@ -2803,6 +3171,14 @@ export function applyProposalOverrides(proposal, overrides, mentionUsers = []) {
         }
       } else if (updated.op === "reschedule_plan") {
         if (typeof ov.toDay === "string" && isValidIsoDay(ov.toDay.trim())) updated.toDay = ov.toDay.trim();
+      } else if (updated.op === "add_link") {
+        if (typeof ov.linkTitle === "string" && ov.linkTitle.trim()) {
+          updated.linkTitle = ov.linkTitle.trim().slice(0, 200);
+        }
+        if (typeof ov.linkUrl === "string") {
+          const safeUrl = sanitizeSafeLinkUrl(ov.linkUrl);
+          if (safeUrl) updated.linkUrl = safeUrl;
+        }
       } else if (updated.op === "update_task" && ov.patch && typeof ov.patch === "object") {
         const nextPatch = { ...(updated.patch || {}) };
         if (typeof ov.patch.priority === "string" && VALID_PRIORITIES.has(ov.patch.priority)) {

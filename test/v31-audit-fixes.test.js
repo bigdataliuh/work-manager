@@ -24,7 +24,9 @@ import {
   applyProposalOverrides,
   buildAgentSystemPrompt,
   buildAgentToolDefinitions,
-  createStreamRoundAccumulator
+  createStreamRoundAccumulator,
+  rollupDailyTrendToWeeks,
+  sanitizeSafeLinkUrl
 } from "../server/ai-agent.js";
 import { getHierarchyRank, readSessionCookie } from "../server/auth-repository.js";
 import {
@@ -359,13 +361,15 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.8-max"), true);
     assert.equal(AI_PROVIDER_PRESETS.dashscope.models.includes("qwen3.7-plus"), true);
 
-    // 2. Orthogonal 9-tool RBAC isolation (including search_knowledge_base; member schema strips team params)
+    // 2. Orthogonal RBAC isolation (member: 9 tools without query_analytics; manager: 10 tools including query_analytics)
     const memberToolDefs = buildAgentToolDefinitions({ canAccessTeam: false });
     const managerToolDefs = buildAgentToolDefinitions({ canAccessTeam: true });
     assert.equal(memberToolDefs.length, 9);
-    assert.equal(managerToolDefs.length, 9);
+    assert.equal(managerToolDefs.length, 10);
     const memberTools = memberToolDefs.map((t) => t.function.name);
     const managerTools = managerToolDefs.map((t) => t.function.name);
+    assert.equal(memberTools.includes("query_analytics"), false);
+    assert.equal(managerTools.includes("query_analytics"), true);
     assert.equal(memberTools.includes("search_knowledge_base"), true);
     assert.equal(managerTools.includes("search_knowledge_base"), true);
     const memberQueryProps = memberToolDefs.find((t) => t.function.name === "query_workspace")?.function?.parameters?.properties;
@@ -1590,5 +1594,96 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  test("agent tool upgrades: RBAC-gated query_analytics, cancel_plan, add_link URL safety, and weekly trend rollup", () => {
+    // 1. RBAC tool definitions: regular member cannot see query_analytics; manager can
+    const memberTools = buildAgentToolDefinitions({ canAccessTeam: false });
+    const managerTools = buildAgentToolDefinitions({ canAccessTeam: true });
+    assert.equal(memberTools.some((t) => t.function?.name === "query_analytics"), false);
+    const analyticsTool = managerTools.find((t) => t.function?.name === "query_analytics");
+    assert.ok(analyticsTool);
+    assert.deepEqual(analyticsTool.function.parameters.properties.view.enum, ["overview", "leadership", "both"]);
+
+    const queryWs = memberTools.find((t) => t.function?.name === "query_workspace");
+    assert.equal(queryWs.function.parameters.properties.includeCollab?.type, "boolean");
+
+    const updateWs = memberTools.find((t) => t.function?.name === "propose_update_workspace");
+    const opEnum = updateWs.function.parameters.properties.operations.items.properties.op.enum;
+    assert.equal(opEnum.includes("cancel_plan"), true);
+    assert.equal(opEnum.includes("add_link"), true);
+
+    // 2. Link URL sanitizer blocks dangerous schemes
+    assert.equal(sanitizeSafeLinkUrl("https://docs.example.com/spec"), "https://docs.example.com/spec");
+    assert.equal(sanitizeSafeLinkUrl("example.com/a"), "https://example.com/a");
+    assert.equal(sanitizeSafeLinkUrl("javascript:alert(1)"), "");
+    assert.equal(sanitizeSafeLinkUrl("data:text/html,<script>1</script>"), "");
+    assert.equal(sanitizeSafeLinkUrl("file:///etc/passwd"), "");
+
+    // 3. applyProposalOperationsToState handles cancel_plan & add_link cleanly
+    const baseState = {
+      categories: ["项目推进"],
+      tasks: [
+        {
+          id: "t1",
+          name: "接口联调",
+          category: "项目推进",
+          status: "进行中",
+          priority: "高",
+          links: [{ id: "l0", title: "旧标题", url: "https://old.example.com" }],
+          dailyActions: {
+            "2026-12-23": [
+              { title: "上午压测", content: "", done: false, status: "pending" },
+              { title: "下午复盘", content: "", done: false, status: "pending" }
+            ]
+          }
+        }
+      ],
+      archivedTasks: [],
+      inbox: []
+    };
+    const { nextState, appliedCount } = applyProposalOperationsToState(
+      baseState,
+      {
+        type: "update_workspace",
+        payload: {
+          operations: [
+            { op: "cancel_plan", taskId: "t1", day: "2026-12-23", title: "上午压测" },
+            { op: "add_link", taskId: "t1", linkTitle: "Swagger 文档", linkUrl: "https://api.example.com/docs" },
+            { op: "add_link", taskId: "t1", linkTitle: "更新后的旧链接", linkUrl: "https://old.example.com" },
+            { op: "add_link", taskId: "t1", linkTitle: "恶意链接", linkUrl: "javascript:void(0)" }
+          ]
+        }
+      },
+      { todayKey: "2026-12-22" }
+    );
+    assert.equal(appliedCount, 3);
+    assert.equal(nextState.tasks[0].dailyActions["2026-12-23"][0].status, "canceled");
+    assert.equal(nextState.tasks[0].dailyActions["2026-12-23"][1].status, "pending");
+    assert.equal(nextState.tasks[0].links.length, 2);
+    assert.equal(nextState.tasks[0].links[0].title, "更新后的旧链接");
+    assert.equal(nextState.tasks[0].links[1].url, "https://api.example.com/docs");
+
+    // 4. Proposal override on add_link keeps original URL when edited URL is unsafe
+    const linkEdited = applyProposalOverrides(
+      {
+        id: "p_link",
+        type: "update_workspace",
+        payload: { operations: [{ op: "add_link", taskId: "t1", linkTitle: "原名", linkUrl: "https://safe.example.com" }] }
+      },
+      { operations: { 0: { linkTitle: "新名", linkUrl: "javascript:alert(1)" } } }
+    );
+    assert.equal(linkEdited.payload.operations[0].linkTitle, "新名");
+    assert.equal(linkEdited.payload.operations[0].linkUrl, "https://safe.example.com");
+
+    // 5. Weekly trend rollup groups daily slots cleanly into ISO Mon~Sun weeks
+    const rolled = rollupDailyTrendToWeeks([
+      { day: "2026-12-14", total: 4, done: 3 },
+      { day: "2026-12-15", total: 6, done: 5 },
+      { day: "2026-12-21", total: 5, done: 2 }
+    ]);
+    assert.equal(rolled.length, 2);
+    assert.deepEqual(rolled[0], { weekStart: "2026-12-14", weekEnd: "2026-12-20", total: 10, done: 8, completionRate: 80 });
+    assert.deepEqual(rolled[1], { weekStart: "2026-12-21", weekEnd: "2026-12-27", total: 5, done: 2, completionRate: 40 });
   });
 });

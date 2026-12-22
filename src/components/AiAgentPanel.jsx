@@ -23,9 +23,11 @@ const ACCEPTED_ATTACHMENT_EXTS = ".docx,.xlsx,.pptx,.csv,.txt,.md,.markdown,.jso
 const OP_TYPE_META = {
   add_daily_plan: { label: "排入计划", tone: "accent" },
   reschedule_plan: { label: "顺延改期", tone: "warning" },
+  cancel_plan: { label: "取消排期", tone: "warning" },
   toggle_plan_done: { label: "完成状态", tone: "success" },
   update_task: { label: "更新任务", tone: "accent" },
   update_checklist: { label: "子清单", tone: "accent" },
+  add_link: { label: "参考链接", tone: "accent" },
   archive_task: { label: "完结归档", tone: "muted" },
   toggle_inbox_done: { label: "今日小事", tone: "success" },
   add_comment: { label: "发表评论", tone: "accent" },
@@ -49,6 +51,9 @@ function buildFollowupSuggestions(msg, { canAccessTeam = false, pinnedKbDoc = nu
   }
   if (tools.has("draft_work_report")) {
     return ["精简压缩成钉钉群快报风格", "突出核心交付成果与风险卡点", "生成推送到钉钉群的确认卡片"];
+  }
+  if (tools.has("query_analytics")) {
+    return ["对比各部门/项目的逾期与阻塞风险", "梳理下周最需要重点盯防的里程碑", "整理成一份管理层复盘简报"];
   }
   if (tools.has("query_org_and_projects")) {
     return canAccessTeam
@@ -657,7 +662,7 @@ function ProposalCard({
             const op = ov ? { ...rawOp, ...ov } : rawOp;
             const checked = selectedSet.has(idx);
             const meta = OP_TYPE_META[op.op] || { label: "更新", tone: "accent" };
-            const isEditableOp = op.op === "add_daily_plan" || op.op === "add_comment" || op.op === "reschedule_plan";
+            const isEditableOp = op.op === "add_daily_plan" || op.op === "add_comment" || op.op === "reschedule_plan" || op.op === "add_link";
             const isRowEditing = canInlineEdit && isEditableOp && editingIdx === idx;
             const displayLabel = ov
               ? (op.op === "add_daily_plan"
@@ -666,7 +671,9 @@ function ProposalCard({
                     ? `${op.taskName ? `「${op.taskName}」` : ""}${op.content || ""}`
                     : op.op === "reschedule_plan"
                       ? `${op.taskName || op.label || ""} → ${op.toDay || ""}`
-                      : (op.label || op.taskName || op.title))
+                      : op.op === "add_link"
+                        ? `挂载链接至「${op.taskName || ""}」：${op.linkTitle || op.linkUrl || ""}`
+                        : (op.label || op.taskName || op.title))
               : (op.label || op.taskName || op.title);
             return (
               <div
@@ -722,6 +729,28 @@ function ProposalCard({
                             value={op.content || ""}
                             placeholder="输入评论内容（支持 @姓名）"
                             onChange={(e) => updateOpOverride(idx, { content: e.target.value })}
+                          />
+                          <div className="agent-prop-editor-row">
+                            <button type="button" className="btn btn-secondary btn-xs" onClick={() => setEditingIdx(null)}>
+                              完成
+                            </button>
+                          </div>
+                        </>
+                      ) : op.op === "add_link" ? (
+                        <>
+                          <input
+                            className="agent-prop-input"
+                            value={op.linkTitle || ""}
+                            maxLength={200}
+                            placeholder="链接名称（如：原型文档）"
+                            onChange={(e) => updateOpOverride(idx, { linkTitle: e.target.value })}
+                          />
+                          <input
+                            className="agent-prop-input"
+                            value={op.linkUrl || ""}
+                            maxLength={1000}
+                            placeholder="https://..."
+                            onChange={(e) => updateOpOverride(idx, { linkUrl: e.target.value })}
                           />
                           <div className="agent-prop-editor-row">
                             <button type="button" className="btn btn-secondary btn-xs" onClick={() => setEditingIdx(null)}>

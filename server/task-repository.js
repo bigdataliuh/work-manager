@@ -1976,7 +1976,7 @@ export async function createAssignedTaskRelational({ actor, targetUserId, payloa
 // ---- Pure SQL Indexed BI Analytics Engine ----
 
 export async function getAnalyticsOverview({ users = [], projectId = null, visibleProjectIds = null, todayKey = "", days = 14 }) {
-  const safeDays = clampInt(days, 14, 7, 30);
+  const safeDays = clampInt(days, 14, 7, 90);
   const today = isValidIsoDay(todayKey) ? todayKey : beijingTodayKey();
   const startDay = shiftIsoDay(today, -(safeDays - 1));
   const soonEnd = shiftIsoDay(today, 3);
