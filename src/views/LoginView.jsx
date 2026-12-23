@@ -126,7 +126,6 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
         </div>
 
         <div className="auth-stage-footer">
-          <span>江苏文创 · 内部工作台</span>
           <span className="auth-stage-rhythm">任务排期 · 每日推进 · 一键汇报</span>
         </div>
       </aside>
@@ -162,7 +161,7 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
         </div>
 
         <footer className="auth-panel-footer">
-          {footerText || "请使用公司统一分配的内部账号登录 · 首次登录将引导设置专属安全密码"}
+          {footerText || "首次登录将引导设置专属安全密码"}
         </footer>
       </main>
     </div>
@@ -268,12 +267,12 @@ export function LoginView({ onSubmit, error, sessionNotice, onClearError, loadin
     event.preventDefault();
     const trimmed = username.trim();
     if (!trimmed) {
-      setLocalError("请输入登录账号");
+      setLocalError("请输入账号");
       userInputRef.current?.focus();
       return;
     }
     if (!password) {
-      setLocalError("请输入登录密码");
+      setLocalError("请输入密码");
       passInputRef.current?.focus();
       return;
     }
@@ -289,7 +288,7 @@ export function LoginView({ onSubmit, error, sessionNotice, onClearError, loadin
     <AuthSplitShell themeMode={themeMode} onChangeTheme={onChangeTheme}>
       <form className="auth-form-wrap" onSubmit={handleSubmit} noValidate>
         <div className="auth-head">
-          <h2 className="auth-heading">登录工作台</h2>
+          <h2 className="auth-heading">账号登录</h2>
           <p className="auth-desc">使用公司统一分配的内部账号继续</p>
         </div>
 
@@ -302,7 +301,7 @@ export function LoginView({ onSubmit, error, sessionNotice, onClearError, loadin
 
         <div className="auth-field">
           <div className="auth-field-head">
-            <label className="field-label" htmlFor="login-user">登录账号</label>
+            <label className="field-label" htmlFor="login-user">账号</label>
           </div>
           <div className="auth-input-shell">
             <span className="auth-input-icon" aria-hidden="true">
@@ -318,7 +317,7 @@ export function LoginView({ onSubmit, error, sessionNotice, onClearError, loadin
                 if (localError) setLocalError("");
                 if (error) onClearError?.();
               }}
-              placeholder="请输入公司分配的登录账号"
+              placeholder="请输入账号"
               autoComplete="username"
               autoFocus={!username}
             />
@@ -327,8 +326,8 @@ export function LoginView({ onSubmit, error, sessionNotice, onClearError, loadin
 
         <div className="auth-field">
           <div className="auth-field-head">
-            <label className="field-label" htmlFor="login-pass">登录密码</label>
-            <span className="auth-field-hint">忘记密码请联系管理员重置</span>
+            <label className="field-label" htmlFor="login-pass">密码</label>
+            <span className="auth-field-hint">忘记密码请联系管理员</span>
           </div>
           <div className="auth-input-shell">
             <span className="auth-input-icon" aria-hidden="true">
@@ -347,7 +346,7 @@ export function LoginView({ onSubmit, error, sessionNotice, onClearError, loadin
               }}
               onKeyDown={handlePasswordKeyEvent}
               onKeyUp={handlePasswordKeyEvent}
-              placeholder="请输入登录密码"
+              placeholder="请输入密码"
               autoComplete="current-password"
             />
             <button
@@ -426,7 +425,7 @@ export function ForcePasswordChangeView({ user, onSubmit, onLogout, onClearError
     <AuthSplitShell
       themeMode={themeMode}
       onChangeTheme={onChangeTheme}
-      footerText="设置专属密码后即可进入工作台"
+      footerText="设置完成后将自动进入工作台"
     >
       <form className="auth-form-wrap auth-form-wrap-wide" onSubmit={handleSubmit}>
         <div className="auth-head">
