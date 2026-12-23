@@ -1949,8 +1949,23 @@ function App() {
   }
 
   // ---- Auth Gates ----
-  if (authStatus === "loading") return <LoadingScreen />;
-  if (authStatus === "unavailable") return <ServiceUnavailableScreen onRetry={() => window.location.reload()} />;
+  if (authStatus === "loading") {
+    return (
+      <LoadingScreen
+        themeMode={preferences.themeMode}
+        onChangeTheme={preferences.setThemeMode}
+      />
+    );
+  }
+  if (authStatus === "unavailable") {
+    return (
+      <ServiceUnavailableScreen
+        onRetry={() => window.location.reload()}
+        themeMode={preferences.themeMode}
+        onChangeTheme={preferences.setThemeMode}
+      />
+    );
+  }
   if (!currentUser) {
     return (
       <LoginView
@@ -1959,6 +1974,8 @@ function App() {
         sessionNotice={sessionNotice}
         onClearError={() => setLoginError("")}
         loading={loginBusy}
+        themeMode={preferences.themeMode}
+        onChangeTheme={preferences.setThemeMode}
       />
     );
   }
@@ -1971,6 +1988,8 @@ function App() {
         onClearError={() => setForcePwError("")}
         onSubmit={handleForcePasswordChange}
         onLogout={handleLogout}
+        themeMode={preferences.themeMode}
+        onChangeTheme={preferences.setThemeMode}
       />
     );
   }
