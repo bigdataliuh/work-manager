@@ -9,7 +9,7 @@ function formatSnapshotTime(value) {
   return Number.isNaN(dt.getTime()) ? "未知时间" : dt.toLocaleString("zh-CN");
 }
 
-export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, onToast }) {
+export function SettingsHistoryPanel({ workspaceId, targetLabel = "", onRestored, onAskConfirm, onToast }) {
   const [history, setHistory] = useState([]);
   const [loading, setLoading] = useState(true);
   const [restoringRev, setRestoringRev] = useState(null);
@@ -77,9 +77,10 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
   function handleRestore(entry) {
     if (restoringRev !== null) return;
     const targetWs = workspaceId;
+    const who = targetLabel ? `「${targetLabel}」的` : "";
     onAskConfirm?.({
-      title: `恢复到云端历史版本 #${entry.revision}`,
-      message: `将工作台回滚到 ${formatSnapshotTime(entry.createdAt)} 的快照（含 ${entry.taskCount} 项活跃任务、${entry.planCount} 条计划）。如果近期有项目成员协同编辑过任务，回滚会覆盖这些变更；回滚前的当前版本也会自动保留为新快照，可随时再次恢复。`,
+      title: `恢复${who}工作台到历史版本 #${entry.revision}`,
+      message: `将${who}工作台回滚到 ${formatSnapshotTime(entry.createdAt)} 的快照（含 ${entry.taskCount} 项活跃任务、${entry.planCount} 条计划）。如果近期有项目成员协同编辑过任务，回滚会覆盖这些变更；回滚前的当前版本也会自动保留为新快照，可随时再次恢复。`,
       confirmLabel: "确认回滚恢复",
       confirmTone: "danger",
       onConfirm: async () => {
@@ -91,7 +92,7 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
           setPreviewEntry(null);
           onRestored?.(restored);
           await refresh();
-          onToast?.(`已成功回滚到历史版本 #${entry.revision}`);
+          onToast?.(`已成功将${who}工作台回滚到历史版本 #${entry.revision}`);
         } catch (err) {
           if (workspaceIdRef.current === targetWs) {
             onToast?.(err?.message || "回滚失败", "error");
@@ -111,7 +112,10 @@ export function SettingsHistoryPanel({ workspaceId, onRestored, onAskConfirm, on
     <>
       <div className="card">
         <div className="card-header">
-          <div className="card-title"><Icon.History size={15} /> 云端历史快照（自动保留最近 50 次版本）</div>
+          <div className="card-title">
+            <Icon.History size={15} />
+            <span>云端历史快照{targetLabel ? ` · ${targetLabel}` : ""}（自动保留最近 50 次版本）</span>
+          </div>
           <button type="button" className="btn btn-secondary btn-sm" onClick={refresh} disabled={loading || anyRestoring}>
             <Icon.Refresh size={13} /> 刷新
           </button>

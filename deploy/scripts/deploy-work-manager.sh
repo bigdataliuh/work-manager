@@ -8,6 +8,7 @@
 #   deploy-work-manager rollback     restore the most recent pre-deploy backup
 #   deploy-work-manager backup-kb    snapshot /var/lib/work-manager/kb-files to /var/backups/work-manager
 #   deploy-work-manager cleanup-legacy  archive (chmod 600) & remove retired /opt/work-manager + old nginx backup, audit storage
+#   deploy-work-manager recover-task    surgically inspect or restore a single deleted task from user_state_history
 #   deploy-work-manager seed-org     run idempotent company org seed
 #   deploy-work-manager migrate-admin-to-liuhao  back up DB and migrate admin data to liuhao work account
 #   deploy-work-manager setup-https  install Certbot, issue TLS cert, enable auto-renew & update .env
@@ -408,13 +409,19 @@ cleanup_legacy() {
   log "cleanup-legacy complete"
 }
 
+recover_task() {
+  [ -f "$APP_DIR/server/recover-deleted-task.js" ] || fail "recovery script not found: $APP_DIR/server/recover-deleted-task.js"
+  (cd "$APP_DIR" && node server/recover-deleted-task.js "$@")
+}
+
 case "${1:-deploy}" in
   deploy) deploy ;;
   rollback) rollback ;;
   backup-kb) backup_kb ;;
   cleanup-legacy) cleanup_legacy ;;
+  recover-task) shift; recover_task "$@" ;;
   seed-org) seed_org ;;
   migrate-admin-to-liuhao) shift; migrate_admin_to_liuhao "$@" ;;
   setup-https) setup_https "${2:-$DOMAIN}" "${3:-}" ;;
-  *) fail "unknown command: $1 (expected: deploy | rollback | backup-kb | cleanup-legacy | seed-org | migrate-admin-to-liuhao | setup-https)" ;;
+  *) fail "unknown command: $1 (expected: deploy | rollback | backup-kb | cleanup-legacy | recover-task | seed-org | migrate-admin-to-liuhao | setup-https)" ;;
 esac

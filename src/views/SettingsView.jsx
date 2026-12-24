@@ -7,7 +7,7 @@ import { SettingsDingTalkPanel } from "../components/SettingsDingTalkPanel.jsx";
 import { SettingsHistoryPanel } from "../components/SettingsHistoryPanel.jsx";
 import { SettingsOrgPanel } from "../components/SettingsOrgPanel.jsx";
 import { Avatar, Modal } from "../components/UI.jsx";
-import { transferUserKbAssets } from "../sync.js";
+import { loadWorkspaceState, transferUserKbAssets } from "../sync.js";
 import { PasswordStrengthChecklist, checkStrongPassword } from "./LoginView.jsx";
 
 const SHORTCUTS = [
@@ -117,6 +117,8 @@ export function SettingsView({
   const [transferKbTarget, setTransferKbTarget] = useState(null);
   const [transferToUserId, setTransferToUserId] = useState("");
   const [transferBusy, setTransferBusy] = useState(false);
+  const [dataTargetUserId, setDataTargetUserId] = useState("");
+  const [exportingTargetJson, setExportingTargetJson] = useState(false);
 
   const tabs = useMemo(() => [
     { key: "account", label: "账号与安全", icon: <Icon.Shield size={15} /> },
@@ -136,6 +138,65 @@ export function SettingsView({
       setTabState("account");
     }
   }, [initialTab, tabs, tab]);
+
+  useEffect(() => {
+    if (tab === "data" && isSuperAdmin && adminUsers.length <= 1) {
+      onRefreshAdminUsers?.();
+    }
+  }, [tab, isSuperAdmin, adminUsers.length, onRefreshAdminUsers]);
+
+  const dataUserOptions = useMemo(() => {
+    const activeList = (adminUsers || []).filter((u) => u && u.id);
+    const sorted = [...activeList].sort((a, b) => {
+      if (a.id === currentUser?.id) return -1;
+      if (b.id === currentUser?.id) return 1;
+      return String(a.displayName || a.username).localeCompare(String(b.displayName || b.username), "zh-CN");
+    });
+    return sorted.map((u) => ({
+      value: String(u.id),
+      label: `${u.displayName || u.username}（@${u.username}${u.departmentName ? ` · ${u.departmentName}` : ""}）${u.isActive === false ? " [已停用]" : ""}`
+    }));
+  }, [adminUsers, currentUser?.id]);
+
+  const effectiveDataUserId = dataTargetUserId
+    ? Number(dataTargetUserId)
+    : Number(workspaceUser?.id || currentUser?.id || 0);
+  const effectiveDataUser = useMemo(
+    () => (adminUsers || []).find((u) => Number(u.id) === effectiveDataUserId) || workspaceUser || currentUser,
+    [adminUsers, effectiveDataUserId, workspaceUser, currentUser]
+  );
+  const isOwnDataTarget = Number(effectiveDataUserId) === Number(workspaceUser?.id || currentUser?.id || 0);
+  const effectiveHistoryWorkspaceId = isOwnDataTarget
+    ? workspaceId
+    : (effectiveDataUserId > 0 ? String(effectiveDataUserId) : workspaceId);
+
+  async function handleExportTargetData() {
+    if (isOwnDataTarget) {
+      onExportData?.();
+      return;
+    }
+    if (!effectiveDataUserId || exportingTargetJson) return;
+    setExportingTargetJson(true);
+    try {
+      const loaded = await loadWorkspaceState(String(effectiveDataUserId));
+      const payload = loaded?.state || {};
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const safeName = (effectiveDataUser?.username || String(effectiveDataUserId)).replace(/[^a-zA-Z0-9_-]/g, "_");
+      a.href = url;
+      a.download = `work-manager-${safeName}-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onToast?.(`已导出「${effectiveDataUser?.displayName || safeName}」的只读 JSON 备份`);
+    } catch (err) {
+      onToast?.(err?.message || "导出目标成员数据失败", "error");
+    } finally {
+      setExportingTargetJson(false);
+    }
+  }
 
   function selectTab(nextTab) {
     setTabState(nextTab);
@@ -754,24 +815,46 @@ export function SettingsView({
                   <div className="card-header"><div className="card-title"><Icon.Cloud size={15} /> 云端同步与只读导出（仅超级管理员可见）</div></div>
                   <div className="card-body">
                     <div className="setting-row">
-                      <div>
-                        <div className="setting-row-title">当前工作台：{workspaceUser?.displayName || workspaceUser?.username}</div>
+                      <div style={{ minWidth: 0, flex: 1 }}>
+                        <div className="setting-row-title">
+                          容灾目标成员：{effectiveDataUser?.displayName || effectiveDataUser?.username}
+                          {!isOwnDataTarget ? <span className="badge badge-active" style={{ marginLeft: 8 }}>他人工作台</span> : null}
+                        </div>
                         <div className="setting-row-desc">
-                          状态：{{ ok: "已与服务端实时同步", syncing: "正在同步…", pending: "等待同步…", loading: "正在加载…", error: sync.errorMessage || "同步异常", conflict: "检测到版本冲突" }[sync.status] || "同步中"}
+                          {isOwnDataTarget
+                            ? `当前同步状态：${{ ok: "已与服务端实时同步", syncing: "正在同步…", pending: "等待同步…", loading: "正在加载…", error: sync.errorMessage || "同步异常", conflict: "检测到版本冲突" }[sync.status] || "同步中"}`
+                            : "下方「云端历史快照」与「只读 JSON 导出」将严格针对所选成员生效，不会影响管理员自己的工作台。"}
                         </div>
                       </div>
-                      <button type="button" className="btn btn-secondary" onClick={onPullFromCloud}>
-                        <Icon.Refresh size={14} /> 从服务端强制刷新
-                      </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        {dataUserOptions.length > 0 ? (
+                          <div style={{ minWidth: 230 }}>
+                            <CustomSelect
+                              variant="compact"
+                              value={String(effectiveDataUserId || "")}
+                              onChange={(val) => setDataTargetUserId(String(val || ""))}
+                              options={dataUserOptions}
+                              ariaLabel="选择容灾目标成员"
+                            />
+                          </div>
+                        ) : null}
+                        {isOwnDataTarget ? (
+                          <button type="button" className="btn btn-secondary btn-sm" onClick={onPullFromCloud}>
+                            <Icon.Refresh size={14} /> 强制刷新
+                          </button>
+                        ) : null}
+                      </div>
                     </div>
 
                     <div className="setting-row">
                       <div>
                         <div className="setting-row-title">只读 JSON 数据导出</div>
-                        <div className="setting-row-desc">导出当前工作台完整 JSON 用于线下归档或排障（不支持覆写导入，避免破坏多人协作记录）</div>
+                        <div className="setting-row-desc">
+                          导出「{effectiveDataUser?.displayName || effectiveDataUser?.username}」的完整工作台 JSON 用于线下归档或排障（不支持覆写导入，避免破坏多人协作记录）
+                        </div>
                       </div>
-                      <button type="button" className="btn btn-secondary" onClick={onExportData}>
-                        <Icon.Download size={14} /> 导出 JSON
+                      <button type="button" className="btn btn-secondary" onClick={handleExportTargetData} disabled={exportingTargetJson}>
+                        <Icon.Download size={14} /> {exportingTargetJson ? "导出中…" : "导出 JSON"}
                       </button>
                     </div>
                   </div>
@@ -779,8 +862,11 @@ export function SettingsView({
 
                 {/* Cloud Version History (Super-Admin Disaster Recovery) */}
                 <SettingsHistoryPanel
-                  workspaceId={workspaceId}
-                  onRestored={onHistoryRestored}
+                  workspaceId={effectiveHistoryWorkspaceId}
+                  targetLabel={effectiveDataUser?.displayName || effectiveDataUser?.username || ""}
+                  onRestored={(restored) => {
+                    if (isOwnDataTarget) onHistoryRestored?.(restored);
+                  }}
                   onAskConfirm={onAskConfirm}
                   onToast={onToast}
                 />
