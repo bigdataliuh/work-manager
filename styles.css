@@ -644,7 +644,7 @@ textarea:focus-visible,
   width: 100%;
   height: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1.14fr) minmax(420px, 0.86fr);
+  grid-template-columns: minmax(0, 1.04fr) minmax(420px, 0.96fr);
   overflow: hidden;
   background: var(--auth-panel-bg);
 }
@@ -660,18 +660,18 @@ textarea:focus-visible,
   --auth-btn-shadow-hover: 0 12px 28px rgba(37, 99, 235, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.24);
 }
 
-/* Left Brand & Live Daily Calendar Panel */
+/* Left Brand & Rich Daily Calendar Panel */
 .auth-stage {
   position: relative;
   min-height: 0;
   overflow: hidden;
-  background: linear-gradient(160deg, #0b1833 0%, #10244a 54%, #153060 100%);
+  background: linear-gradient(155deg, #0b1833 0%, #10244a 52%, #163265 100%);
   color: #f8fafc;
-  padding: clamp(32px, 4.5vw, 56px);
+  padding: clamp(28px, 3.8vw, 48px) clamp(28px, 4.2vw, 56px);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
-  gap: 28px;
+  gap: 24px;
   isolation: isolate;
 }
 
@@ -680,30 +680,57 @@ textarea:focus-visible,
   position: absolute;
   inset: 0;
   background:
-    radial-gradient(640px circle at 16% 14%, rgba(147, 197, 253, 0.13), transparent 62%),
-    radial-gradient(540px circle at 84% 88%, rgba(153, 213, 201, 0.1), transparent 64%);
+    radial-gradient(680px circle at 18% 16%, rgba(147, 197, 253, 0.14), transparent 62%),
+    radial-gradient(560px circle at 84% 86%, rgba(125, 211, 252, 0.09), transparent 64%);
   pointer-events: none;
   z-index: -2;
 }
 
+.auth-stage-grid {
+  position: absolute;
+  inset: 20px;
+  border-radius: 14px;
+  background-image: radial-gradient(rgba(226, 232, 240, 0.065) 1px, transparent 1px);
+  background-size: 28px 28px;
+  -webkit-mask-image: radial-gradient(ellipse 85% 75% at 72% 28%, #000 10%, transparent 78%);
+  mask-image: radial-gradient(ellipse 85% 75% at 72% 28%, #000 10%, transparent 78%);
+  pointer-events: none;
+  z-index: -2;
+}
+
+.auth-stage-arcs {
+  position: absolute;
+  top: -120px;
+  right: -120px;
+  width: 520px;
+  height: 520px;
+  pointer-events: none;
+  z-index: -1;
+  opacity: 0.42;
+}
+
 /* Solemn national memorial days (12·13, 9·18, 9·30, 7·7): dignified muted slate gray */
 .auth-stage.is-solemn {
-  background: linear-gradient(160deg, #17191d 0%, #22262c 54%, #2c3138 100%);
+  background: linear-gradient(155deg, #16181c 0%, #21252b 54%, #2b3037 100%);
 }
 
 .auth-stage.is-solemn::before {
   background:
-    radial-gradient(640px circle at 18% 14%, rgba(226, 232, 240, 0.055), transparent 62%),
+    radial-gradient(640px circle at 18% 16%, rgba(226, 232, 240, 0.055), transparent 62%),
     radial-gradient(520px circle at 84% 88%, rgba(148, 163, 184, 0.04), transparent 64%);
 }
 
 .auth-stage.is-solemn .auth-stage-watermark {
-  opacity: 0.04;
+  opacity: 0.038;
   filter: grayscale(1);
 }
 
+.auth-stage.is-solemn .auth-stage-arcs {
+  opacity: 0.24;
+}
+
 .auth-stage.is-solemn .auth-quote-rule {
-  background: linear-gradient(90deg, rgba(203, 213, 225, 0.62), rgba(203, 213, 225, 0.12));
+  background: linear-gradient(90deg, rgba(203, 213, 225, 0.65), rgba(203, 213, 225, 0.12));
 }
 
 .auth-stage.is-solemn .auth-quote-badge {
@@ -711,23 +738,48 @@ textarea:focus-visible,
 }
 
 .auth-stage.is-solemn .auth-daily-type,
-.auth-stage.is-solemn .auth-daily-clock {
+.auth-stage.is-solemn .auth-daily-clock,
+.auth-stage.is-solemn .auth-cal-hint {
   color: rgba(203, 213, 225, 0.68);
 }
 
+.auth-stage.is-solemn .auth-cal-day.is-today {
+  background: rgba(241, 245, 249, 0.9);
+  color: #17191d;
+}
+
+.auth-stage.is-solemn .auth-year-prog-fill {
+  background: rgba(203, 213, 225, 0.72);
+}
+
 /* Subtle warm gold hairline accent on major Chinese festive days (建党节/国庆/春节/中秋等) */
+.auth-stage.is-festive::before {
+  background:
+    radial-gradient(680px circle at 18% 16%, rgba(246, 209, 134, 0.12), transparent 62%),
+    radial-gradient(560px circle at 84% 86%, rgba(147, 197, 253, 0.09), transparent 64%);
+}
+
 .auth-stage.is-festive .auth-quote-rule {
-  background: linear-gradient(90deg, rgba(246, 209, 134, 0.85), rgba(246, 209, 134, 0.16));
+  background: linear-gradient(90deg, rgba(246, 209, 134, 0.88), rgba(246, 209, 134, 0.16));
 }
 
 .auth-stage.is-festive .auth-quote-badge {
-  color: rgba(248, 221, 164, 0.92);
+  color: rgba(248, 221, 164, 0.94);
+}
+
+.auth-stage.is-festive .auth-cal-day.is-today {
+  background: #f3d28f;
+  color: #16233d;
+}
+
+.auth-stage.is-festive .auth-year-prog-fill {
+  background: #f3d28f;
 }
 
 .auth-stage-frame {
   position: absolute;
-  inset: 20px;
-  border: 1px solid rgba(255, 255, 255, 0.068);
+  inset: 18px;
+  border: 1px solid rgba(255, 255, 255, 0.072);
   border-radius: 14px;
   pointer-events: none;
   z-index: -1;
@@ -735,11 +787,11 @@ textarea:focus-visible,
 
 .auth-stage-watermark {
   position: absolute;
-  right: -72px;
-  bottom: -58px;
-  width: clamp(320px, 34vw, 440px);
+  right: -68px;
+  bottom: -56px;
+  width: clamp(280px, 28vw, 380px);
   height: auto;
-  opacity: 0.058;
+  opacity: 0.055;
   pointer-events: none;
   z-index: -1;
   user-select: none;
@@ -750,6 +802,12 @@ textarea:focus-visible,
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.auth-stage-top-meta {
+  font-size: 12px;
+  letter-spacing: 0.08em;
+  color: rgba(203, 213, 225, 0.62);
 }
 
 .auth-stage-brand {
@@ -786,11 +844,12 @@ textarea:focus-visible,
 }
 
 .auth-stage-body {
-  max-width: 480px;
-  margin: auto 0;
+  width: 100%;
+  max-width: 556px;
+  margin: auto;
   display: flex;
   flex-direction: column;
-  gap: 30px;
+  gap: 24px;
   animation: authFadeUp 0.6s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
@@ -823,21 +882,21 @@ textarea:focus-visible,
   height: 2px;
   border-radius: 99px;
   flex-shrink: 0;
-  background: linear-gradient(90deg, rgba(196, 220, 248, 0.78), rgba(196, 220, 248, 0.16));
+  background: linear-gradient(90deg, rgba(196, 220, 248, 0.84), rgba(196, 220, 248, 0.16));
 }
 
 .auth-quote-badge {
   font-size: 12px;
   font-weight: 500;
   letter-spacing: 0.12em;
-  color: rgba(196, 220, 248, 0.84);
+  color: rgba(196, 220, 248, 0.88);
 }
 
 .auth-quote-title {
   font-family: "Source Han Serif SC", "Noto Serif SC", "Songti SC", "STZhongsong", "PingFang SC", "Microsoft YaHei", sans-serif;
-  font-size: clamp(27px, 2.75vw, 37px);
+  font-size: clamp(27px, 2.7vw, 37px);
   font-weight: 500;
-  line-height: 1.4;
+  line-height: 1.38;
   letter-spacing: 0.03em;
   color: #ffffff;
 }
@@ -846,45 +905,51 @@ textarea:focus-visible,
   color: rgba(226, 236, 249, 0.86);
 }
 
-.auth-daily-card {
+/* 2-Column Daily + Mini Month Calendar Glass Panel */
+.auth-daily-panel {
   width: 100%;
-  max-width: 344px;
-  background: rgba(255, 255, 255, 0.058);
+  background: rgba(255, 255, 255, 0.056);
   border: 1px solid rgba(255, 255, 255, 0.125);
-  border-radius: 16px;
-  padding: 20px 24px 18px;
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  border-radius: 18px;
+  padding: 22px 24px;
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
   box-shadow:
-    0 20px 44px rgba(4, 10, 24, 0.28),
-    inset 0 1px 0 rgba(255, 255, 255, 0.1);
+    0 24px 48px rgba(4, 10, 24, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.11);
+  display: grid;
+  grid-template-columns: 188px 1px minmax(0, 1fr);
+  gap: 22px;
+  align-items: stretch;
+}
+
+.auth-daily-divider {
+  background: linear-gradient(180deg, transparent 0%, rgba(255, 255, 255, 0.14) 20%, rgba(255, 255, 255, 0.14) 80%, transparent 100%);
+}
+
+.auth-daily-left {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  justify-content: space-between;
+  gap: 14px;
 }
 
-.auth-daily-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
+.auth-daily-ym {
   font-size: 12px;
-  letter-spacing: 0.06em;
-  color: rgba(203, 213, 225, 0.78);
-  padding-bottom: 13px;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.09);
+  letter-spacing: 0.08em;
+  color: rgba(203, 213, 225, 0.76);
 }
 
-.auth-daily-main {
+.auth-daily-center {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .auth-daily-day {
-  font-size: 62px;
+  font-size: 66px;
   font-weight: 300;
-  line-height: 1;
+  line-height: 0.96;
   letter-spacing: -0.04em;
   color: #ffffff;
 }
@@ -892,13 +957,11 @@ textarea:focus-visible,
 .auth-daily-meta {
   display: flex;
   flex-direction: column;
-  align-items: flex-end;
-  gap: 4px;
-  text-align: right;
+  gap: 3px;
 }
 
 .auth-daily-weekday {
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 500;
   letter-spacing: 0.08em;
   color: rgba(241, 245, 249, 0.95);
@@ -906,18 +969,18 @@ textarea:focus-visible,
 
 .auth-daily-type {
   font-size: 12px;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.05em;
   color: rgba(186, 214, 245, 0.72);
 }
 
 .auth-daily-foot {
-  padding-top: 13px;
+  padding-top: 12px;
   border-top: 1px dashed rgba(255, 255, 255, 0.11);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  font-size: 12.5px;
+  font-size: 12px;
   color: rgba(226, 232, 240, 0.82);
   letter-spacing: 0.04em;
 }
@@ -925,6 +988,181 @@ textarea:focus-visible,
 .auth-daily-clock {
   font-size: 12px;
   color: rgba(186, 214, 245, 0.74);
+}
+
+/* Mini Month Calendar */
+.auth-cal-wrap {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.auth-cal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.auth-cal-title {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.05em;
+  color: rgba(203, 213, 225, 0.8);
+  flex-shrink: 0;
+}
+
+.auth-cal-hint {
+  font-size: 11px;
+  color: rgba(186, 214, 245, 0.72);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.auth-cal-grid {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 3px 2px;
+  text-align: center;
+}
+
+.auth-cal-dow {
+  font-size: 11px;
+  color: rgba(186, 206, 232, 0.56);
+  padding-bottom: 4px;
+  font-weight: 500;
+}
+
+.auth-cal-day {
+  position: relative;
+  height: 28px;
+  border-radius: 7px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: rgba(226, 236, 249, 0.84);
+  transition: background 0.15s ease;
+  user-select: none;
+}
+
+.auth-cal-day.is-weekend {
+  color: rgba(186, 206, 232, 0.52);
+}
+
+.auth-cal-day.is-empty {
+  pointer-events: none;
+}
+
+.auth-cal-day.is-today {
+  background: rgba(255, 255, 255, 0.94);
+  color: #0f2347;
+  font-weight: 700;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
+}
+
+.auth-cal-day.has-mark:not(.is-today):hover {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.auth-cal-dot {
+  position: absolute;
+  bottom: 2px;
+  width: 4px;
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(147, 197, 253, 0.85);
+}
+
+.auth-cal-dot.is-festive {
+  background: #f3d28f;
+}
+
+.auth-cal-dot.is-solemn {
+  background: rgba(226, 232, 240, 0.72);
+}
+
+/* Bottom Upcoming Nodes & Year Progress Strip */
+.auth-upcoming-strip {
+  width: 100%;
+  background: rgba(255, 255, 255, 0.042);
+  border: 1px solid rgba(255, 255, 255, 0.095);
+  border-radius: 13px;
+  padding: 12px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+}
+
+.auth-upcoming-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  min-width: 0;
+}
+
+.auth-upcoming-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: rgba(226, 236, 249, 0.86);
+  white-space: nowrap;
+}
+
+.auth-upcoming-days {
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.1);
+  color: rgba(248, 250, 252, 0.95);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.auth-year-prog {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: rgba(186, 210, 238, 0.72);
+  flex-shrink: 0;
+}
+
+.auth-year-prog-track {
+  display: inline-block;
+  width: 52px;
+  height: 4px;
+  border-radius: 99px;
+  background: rgba(255, 255, 255, 0.12);
+  overflow: hidden;
+}
+
+.auth-year-prog-fill {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: rgba(147, 197, 253, 0.88);
+}
+
+@media (max-width: 1140px) {
+  .auth-daily-panel {
+    grid-template-columns: 156px 1px minmax(0, 1fr);
+    gap: 16px;
+    padding: 18px;
+  }
+  .auth-daily-day {
+    font-size: 54px;
+  }
 }
 
 .auth-stage-footer {

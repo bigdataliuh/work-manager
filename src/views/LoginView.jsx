@@ -1,13 +1,17 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { getIsoWeekInfo } from "../data.js";
 import { buildDailyCardInfo } from "../chineseCalendar.js";
 import { Icon } from "../components/Icons.jsx";
 import { Checkbox } from "../components/FormControls.jsx";
 
 const REMEMBERED_USER_KEY = "wm_remembered_username_v1";
+const CAL_WEEKDAY_HEADERS = ["一", "二", "三", "四", "五", "六", "日"];
 
-function buildDailyInfo(date = new Date()) {
-  return buildDailyCardInfo(date, { isoWeek: getIsoWeekInfo(date) });
+function formatLiveClock(date) {
+  const h = date.getHours();
+  const pad = (n) => String(n).padStart(2, "0");
+  const greeting = h >= 5 && h < 11 ? "早上好" : h >= 11 && h < 14 ? "中午好" : h >= 14 && h < 19 ? "下午好" : "晚上好";
+  return { greeting, clock: `${pad(h)}:${pad(date.getMinutes())}` };
 }
 
 function resolveIsDark(themeMode) {
@@ -29,13 +33,21 @@ function loadRememberedUsername() {
 
 function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
   const [now, setNow] = useState(() => new Date());
+  const [hoveredMarkText, setHoveredMarkText] = useState("");
 
   useEffect(() => {
     const timer = window.setInterval(() => setNow(new Date()), 30000);
     return () => window.clearInterval(timer);
   }, []);
 
-  const daily = buildDailyInfo(now);
+  const dayStamp = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+  const daily = useMemo(
+    () => buildDailyCardInfo(now, { isoWeek: getIsoWeekInfo(now) }),
+    // Recompute calendar grid & upcoming nodes only when the calendar date changes
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [dayStamp]
+  );
+  const { greeting, clock } = formatLiveClock(now);
   const isDark = resolveIsDark(themeMode);
 
   function handleToggleTheme() {
@@ -48,11 +60,23 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
       ? "is-festive"
       : "";
 
+  const defaultCalHint = daily.calendar.markCount > 0 ? `本月 ${daily.calendar.markCount} 个节点` : daily.weekLabel;
+
   return (
     <div className="auth-split">
-      {/* Left Brand & Live Daily Calendar Panel */}
+      {/* Left Brand & Rich Daily Calendar Panel */}
       <aside className={`auth-stage ${stageToneClass}`.trim()} aria-label="江苏文创工作台日签">
+        <div className="auth-stage-grid" aria-hidden="true" />
         <div className="auth-stage-frame" aria-hidden="true" />
+
+        <svg className="auth-stage-arcs" viewBox="0 0 520 520" fill="none" aria-hidden="true">
+          <circle cx="370" cy="150" r="110" stroke="rgba(255,255,255,0.09)" strokeWidth="1" />
+          <circle cx="370" cy="150" r="185" stroke="rgba(255,255,255,0.065)" strokeWidth="1" strokeDasharray="3 6" />
+          <circle cx="370" cy="150" r="265" stroke="rgba(255,255,255,0.05)" strokeWidth="1" />
+          <line x1="100" y1="150" x2="520" y2="150" stroke="rgba(255,255,255,0.045)" strokeWidth="1" />
+          <line x1="370" y1="0" x2="370" y2="420" stroke="rgba(255,255,255,0.045)" strokeWidth="1" />
+        </svg>
+
         <img
           src="./assets/jiangsu-wenchuang-mark.png"
           alt=""
@@ -67,6 +91,9 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
             </div>
             <span className="auth-stage-brand-name">江苏文创 · 工作台</span>
           </div>
+          {daily.topMeta ? (
+            <span className="auth-stage-top-meta tabular">{daily.topMeta}</span>
+          ) : null}
         </div>
 
         <div className="auth-stage-body">
@@ -84,21 +111,77 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
             </h1>
           </div>
 
-          <div className="auth-daily-card" aria-label="今日日签">
-            <div className="auth-daily-top">
-              <span>{daily.yearMonth}</span>
-              <span className="tabular">{daily.weekLabel}</span>
-            </div>
-            <div className="auth-daily-main">
-              <div className="auth-daily-day tabular">{daily.dayNum}</div>
-              <div className="auth-daily-meta">
-                <span className="auth-daily-weekday">{daily.weekdayLabel}</span>
-                <span className="auth-daily-type">{daily.cardMetaSub}</span>
+          {/* 2-Column Frosted Glass Daily + Mini Month Calendar Panel */}
+          <div className="auth-daily-panel" aria-label="今日日签与本月日历">
+            <div className="auth-daily-left">
+              <div className="auth-daily-ym">{daily.yearMonth}</div>
+              <div className="auth-daily-center">
+                <div className="auth-daily-day tabular">{daily.dayNum}</div>
+                <div className="auth-daily-meta">
+                  <span className="auth-daily-weekday">{daily.weekdayLabel}</span>
+                  <span className="auth-daily-type">{daily.cardMetaSub}</span>
+                </div>
+              </div>
+              <div className="auth-daily-foot">
+                <span>{greeting}</span>
+                <span className="auth-daily-clock tabular">{clock}</span>
               </div>
             </div>
-            <div className="auth-daily-foot">
-              <span>{daily.greeting}</span>
-              <span className="auth-daily-clock tabular">{daily.clock}</span>
+
+            <div className="auth-daily-divider" aria-hidden="true" />
+
+            <div className="auth-cal-wrap">
+              <div className="auth-cal-head">
+                <span className="auth-cal-title">{daily.monthCn}日历</span>
+                <span className="auth-cal-hint tabular">{hoveredMarkText || defaultCalHint}</span>
+              </div>
+              <div className="auth-cal-grid">
+                {CAL_WEEKDAY_HEADERS.map((dow) => (
+                  <span key={dow} className="auth-cal-dow">{dow}</span>
+                ))}
+                {Array.from({ length: daily.calendar.leadingEmpty }, (_, i) => (
+                  <span key={`e-${i}`} className="auth-cal-day is-empty" aria-hidden="true" />
+                ))}
+                {daily.calendar.days.map((cell) => {
+                  const dotCls = cell.mark?.tone === "festive"
+                    ? "is-festive"
+                    : cell.mark?.tone === "solemn"
+                      ? "is-solemn"
+                      : "";
+                  const markHint = cell.mark ? `${daily.monthNum}月${cell.day}日 · ${cell.mark.label}` : "";
+                  return (
+                    <span
+                      key={cell.day}
+                      className={`auth-cal-day tabular${cell.isWeekend ? " is-weekend" : ""}${cell.isToday ? " is-today" : ""}${cell.mark ? " has-mark" : ""}`}
+                      onMouseEnter={markHint ? () => setHoveredMarkText(markHint) : undefined}
+                      onMouseLeave={markHint ? () => setHoveredMarkText("") : undefined}
+                    >
+                      {cell.day}
+                      {cell.mark && !cell.isToday ? (
+                        <span className={`auth-cal-dot ${dotCls}`.trim()} aria-hidden="true" />
+                      ) : null}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {/* Slim Upcoming Nodes & Year Progress Strip */}
+          <div className="auth-upcoming-strip" aria-label="近期节点与年度进度">
+            <div className="auth-upcoming-list">
+              {daily.upcoming.map((item) => (
+                <span key={`${item.month}-${item.day}-${item.label}`} className="auth-upcoming-item">
+                  <span className="auth-upcoming-days tabular">{item.daysLabel}</span>
+                  <span>{item.label}</span>
+                </span>
+              ))}
+            </div>
+            <div className="auth-year-prog tabular">
+              <span>{daily.yearNum} 已过 {daily.yearProgressPct}%</span>
+              <span className="auth-year-prog-track" aria-hidden="true">
+                <span className="auth-year-prog-fill" style={{ width: `${daily.yearProgressPct}%` }} />
+              </span>
             </div>
           </div>
         </div>

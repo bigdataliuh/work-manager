@@ -34,66 +34,79 @@ const SOLAR_TERM_NAMES = [
 const MEMORIAL_SOLAR_DAYS = {
   "04-23": {
     label: "南京解放纪念日",
+    shortLabel: "南京解放纪念日",
     tone: "commemorate",
     lines: ["钟山风雨起苍黄，", "走好眼下每一步。"]
   },
   "05-04": {
     label: "五四青年节",
+    shortLabel: "五四青年节",
     tone: "commemorate",
     lines: ["保持热忱，", "永远有奔头。"]
   },
   "07-01": {
     label: "建党节",
+    shortLabel: "建党节",
     tone: "festive",
     lines: ["不忘初心，", "把手头的事做扎实。"]
   },
   "07-07": {
     label: "全民族抗战爆发纪念日",
+    shortLabel: "七七纪念日",
     tone: "solemn",
     lines: ["铭记七七，", "吾辈自强。"]
   },
   "08-01": {
     label: "建军节",
+    shortLabel: "建军节",
     tone: "commemorate",
     lines: ["致敬最可爱的人，", "珍惜今日山河安稳。"]
   },
   "09-03": {
     label: "抗战胜利纪念日",
+    shortLabel: "抗战胜利纪念日",
     tone: "commemorate",
     lines: ["铭记伟大胜利，", "珍惜当下和平。"]
   },
   "09-18": {
     label: "九一八事变纪念日",
+    shortLabel: "九一八纪念日",
     tone: "solemn",
     lines: ["勿忘国耻，", "警钟长鸣。"]
   },
   "09-30": {
     label: "烈士纪念日",
+    shortLabel: "烈士纪念日",
     tone: "solemn",
     lines: ["山河无恙，", "致敬先烈。"]
   },
   "10-01": {
     label: "国庆节",
+    shortLabel: "国庆节",
     tone: "festive",
     lines: ["盛世华诞，", "假期好好歇一歇。"]
   },
   "10-25": {
     label: "抗美援朝纪念日",
+    shortLabel: "抗美援朝纪念日",
     tone: "commemorate",
     lines: ["致敬志愿军，", "珍惜来之不易的安稳。"]
   },
   "12-13": {
     label: "国家公祭日",
+    shortLabel: "国家公祭日",
     tone: "solemn",
     lines: ["铭记历史，珍爱和平，", "砥砺前行。"]
   },
   "12-24": {
     label: "长津湖战役胜利纪念日",
+    shortLabel: "长津湖纪念日",
     tone: "commemorate",
     lines: ["铭记风雪长津湖，", "珍惜眼前的安稳时光。"]
   },
   "12-26": {
     label: "毛泽东同志诞辰纪念日",
+    shortLabel: "毛泽东同志诞辰",
     tone: "commemorate",
     lines: ["实事求是，", "把工作落到实处。"]
   }
@@ -261,6 +274,7 @@ export function getLunarInfo(year, month, day) {
   try {
     const dt = new Date(Date.UTC(year, month - 1, day, 4, 0, 0)); // 12:00 Asia/Shanghai
     const parts = formatter.formatToParts(dt);
+    const yearNamePart = parts.find((p) => p.type === "yearName")?.value || "";
     const monthPart = parts.find((p) => p.type === "month")?.value || "";
     const dayPart = parts.find((p) => p.type === "day")?.value || "";
     const isLeap = monthPart.startsWith("闰");
@@ -270,10 +284,12 @@ export function getLunarInfo(year, month, day) {
     if (!lunarMonth || !lunarDay) return null;
     const monthLabel = `${isLeap ? "闰" : ""}${LUNAR_MONTH_DISPLAY[lunarMonth] || `${lunarMonth}月`}`;
     const dayLabel = LUNAR_DAYS[lunarDay] || `${lunarDay}日`;
+    const yearLabel = yearNamePart ? `${yearNamePart}年` : "";
     return {
       month: lunarMonth,
       day: lunarDay,
       isLeap,
+      yearLabel,
       monthLabel,
       dayLabel,
       label: `农历${monthLabel}${dayLabel}`
@@ -391,7 +407,79 @@ function resolveSpecialDay(year, month, day, lunar, solarTerm) {
 }
 
 /**
- * Build complete daily card + editorial quote data for LoginView / AuthSplitShell.
+ * Compute exact Mon–Sun mini month calendar with marked special days (memorials, holidays, solar terms).
+ */
+export function getMonthCalendarGrid(year, month, activeDay = 0) {
+  const firstDow = (new Date(Date.UTC(year, month - 1, 1, 4, 0, 0)).getUTCDay() + 6) % 7; // Mon=0..Sun=6
+  const daysInMonth = new Date(Date.UTC(year, month, 0, 4, 0, 0)).getUTCDate();
+  const days = [];
+  let markCount = 0;
+
+  for (let d = 1; d <= daysInMonth; d += 1) {
+    const dow = (firstDow + d - 1) % 7;
+    const lunar = getLunarInfo(year, month, d);
+    const solarTerm = getSolarTermName(year, month, d);
+    const special = resolveSpecialDay(year, month, d, lunar, solarTerm);
+    let mark = null;
+    if (special) {
+      markCount += 1;
+      mark = {
+        label: special.kind === "solar_term" ? (special.shortLabel || solarTerm) : special.label,
+        tone: special.tone
+      };
+    }
+    days.push({
+      day: d,
+      isToday: d === activeDay,
+      isWeekend: dow >= 5,
+      mark
+    });
+  }
+
+  return { leadingEmpty: firstDow, days, markCount };
+}
+
+/**
+ * Scan forward up to `lookaheadDays` to find the next upcoming Chinese holidays, memorials, or solar terms.
+ */
+export function getUpcomingSpecialDays(year, month, day, { maxCount = 3, lookaheadDays = 60 } = {}) {
+  const out = [];
+  for (let delta = 1; delta <= lookaheadDays && out.length < maxCount; delta += 1) {
+    const dt = new Date(Date.UTC(year, month - 1, day + delta, 4, 0, 0));
+    const y = dt.getUTCFullYear();
+    const m = dt.getUTCMonth() + 1;
+    const d = dt.getUTCDate();
+    const lunar = getLunarInfo(y, m, d);
+    const solarTerm = getSolarTermName(y, m, d);
+    const special = resolveSpecialDay(y, m, d, lunar, solarTerm);
+    if (!special) continue;
+    out.push({
+      daysAway: delta,
+      daysLabel: delta === 1 ? "明天" : `${delta} 天后`,
+      label: special.shortLabel || special.label,
+      fullLabel: special.kind === "solar_term" ? (special.shortLabel || solarTerm) : special.label,
+      tone: special.tone,
+      month: m,
+      day: d
+    });
+  }
+  return out;
+}
+
+/**
+ * Percentage of the current solar year elapsed (1..100).
+ */
+export function getYearProgressPct(year, month, day) {
+  const start = Date.UTC(year, 0, 1);
+  const curr = Date.UTC(year, month - 1, day);
+  const next = Date.UTC(year + 1, 0, 1);
+  const totalDays = Math.round((next - start) / 86400000) || 365;
+  const elapsedDays = Math.round((curr - start) / 86400000) + 1;
+  return Math.max(1, Math.min(100, Math.round((elapsedDays / totalDays) * 100)));
+}
+
+/**
+ * Build complete daily card + editorial quote + mini month calendar + upcoming countdown data for LoginView.
  */
 export function buildDailyCardInfo(date = new Date(), { isoWeek = null } = {}) {
   const year = date.getFullYear();
@@ -414,9 +502,18 @@ export function buildDailyCardInfo(date = new Date(), { isoWeek = null } = {}) {
       : `${lunarPart} · ${dayTypeBase}`)
     : (solarTerm ? `${solarTerm} · ${dayTypeBase}` : dayTypeBase);
 
+  const weekLabel = isoWeek ? `第 ${isoWeek.week} 周` : "";
+  const lunarYearLabel = lunar?.yearLabel || "";
+  const topMeta = [lunarYearLabel, weekLabel].filter(Boolean).join(" · ");
+
   return {
+    yearNum: year,
+    monthNum: month,
+    monthCn: CN_MONTHS[month - 1],
     yearMonth: `${year} 年 ${CN_MONTHS[month - 1]}`,
-    weekLabel: isoWeek ? `第 ${isoWeek.week} 周` : "",
+    weekLabel,
+    lunarYearLabel,
+    topMeta,
     dayNum: pad(day),
     weekdayLabel: CN_WEEKDAYS[dayOfWeek],
     dayTypeLabel: dayTypeBase,
@@ -428,6 +525,9 @@ export function buildDailyCardInfo(date = new Date(), { isoWeek = null } = {}) {
     isSolemn: special?.tone === "solemn",
     greeting: getTimeGreeting(date.getHours()),
     clock: `${pad(date.getHours())}:${pad(date.getMinutes())}`,
-    lines: special?.lines || WEEKDAY_LINES[dayOfWeek] || WEEKDAY_LINES[1]
+    lines: special?.lines || WEEKDAY_LINES[dayOfWeek] || WEEKDAY_LINES[1],
+    calendar: getMonthCalendarGrid(year, month, day),
+    upcoming: getUpcomingSpecialDays(year, month, day, { maxCount: 3, lookaheadDays: 60 }),
+    yearProgressPct: getYearProgressPct(year, month, day)
   };
 }

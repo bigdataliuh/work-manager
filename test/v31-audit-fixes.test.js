@@ -1963,11 +1963,23 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(buildDailyCardInfo(mkDate("2026-09-18")).isSolemn, true);
     assert.equal(buildDailyCardInfo(mkDate("2026-09-30")).isSolemn, true);
 
-    // 2. Party & national commemorative/festive dates
-    const dec24 = buildDailyCardInfo(mkDate("2026-12-24"));
+    // 2. Party & national commemorative/festive dates + month grid + upcoming countdown + year progress
+    const dec24 = buildDailyCardInfo(mkDate("2026-12-24"), { isoWeek: { year: 2026, week: 52 } });
     assert.equal(dec24.specialLabel, "长津湖战役胜利纪念日");
     assert.equal(dec24.isSolemn, false);
     assert.equal(dec24.lunarLabel, "农历冬月十六");
+    assert.equal(dec24.topMeta, "丙午年 · 第 52 周");
+    assert.equal(dec24.yearProgressPct, 98);
+    assert.equal(dec24.calendar.days.length, 31);
+    assert.equal(dec24.calendar.days.find((d) => d.day === 24)?.isToday, true);
+    assert.deepEqual(
+      dec24.calendar.days.filter((d) => d.mark).map((d) => d.day),
+      [7, 13, 22, 24, 26, 31]
+    );
+    assert.deepEqual(
+      dec24.upcoming.map((u) => `${u.daysLabel}:${u.label}`),
+      ["2 天后:毛泽东同志诞辰", "7 天后:岁末收官", "8 天后:元旦"]
+    );
 
     assert.equal(buildDailyCardInfo(mkDate("2026-12-26")).specialLabel, "毛泽东同志诞辰纪念日");
     assert.equal(buildDailyCardInfo(mkDate("2026-07-01")).specialLabel, "建党节");
