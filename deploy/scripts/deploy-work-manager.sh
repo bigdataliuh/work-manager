@@ -7,6 +7,7 @@
 #   deploy-work-manager              deploy /home/deploy/work-manager-release.tgz
 #   deploy-work-manager rollback     restore the most recent pre-deploy backup
 #   deploy-work-manager backup-kb    snapshot /var/lib/work-manager/kb-files to /var/backups/work-manager
+#   deploy-work-manager cleanup-legacy  archive (chmod 600) & remove retired /opt/work-manager + old nginx backup, audit storage
 #   deploy-work-manager seed-org     run idempotent company org seed
 #   deploy-work-manager migrate-admin-to-liuhao  back up DB and migrate admin data to liuhao work account
 #   deploy-work-manager setup-https  install Certbot, issue TLS cert, enable auto-renew & update .env
@@ -188,6 +189,7 @@ deploy() {
   fi
 
   retire_legacy_static_server
+  rm -f "$RELEASE_TGZ"
   log "deploy ok: $(cat "$APP_DIR/VERSION" 2>/dev/null || echo unknown)"
 }
 
@@ -353,12 +355,66 @@ backup_kb() {
   log "kb files backup written: $out_file ($(stat -c%s "$out_file" 2>/dev/null || echo 0) bytes)"
 }
 
+cleanup_legacy() {
+  local ts
+  ts=$(date +%Y%m%d-%H%M%S)
+  mkdir -p "$BACKUP_DIR"
+  chmod 700 "$BACKUP_DIR"
+
+  # 1. Archive retired /opt/work-manager into a root-only (600) backup before removal
+  if [ -d /opt/work-manager ]; then
+    local legacy_arc="$BACKUP_DIR/legacy-opt-work-manager-$ts.tgz"
+    tar -czf "$legacy_arc" -C /opt work-manager
+    chmod 600 "$legacy_arc"
+    rm -rf /opt/work-manager
+    log "archived and removed /opt/work-manager -> $legacy_arc ($(stat -c%s "$legacy_arc" 2>/dev/null || echo 0) bytes)"
+  else
+    log "/opt/work-manager already absent"
+  fi
+
+  # 2. Move old Nginx backup file out of /etc/nginx/conf.d into root-only backup dir
+  local old_nginx_bak=/etc/nginx/conf.d/work-manager.conf.yihe-backup-20260908-1955
+  if [ -f "$old_nginx_bak" ]; then
+    local bak_dest="$BACKUP_DIR/legacy-nginx-work-manager-yihe-backup-20260908-1955.conf"
+    mv "$old_nginx_bak" "$bak_dest"
+    chmod 600 "$bak_dest"
+    nginx -t
+    log "moved old nginx backup -> $bak_dest"
+  else
+    log "old nginx backup already absent"
+  fi
+
+  # 3. Prune orphaned KB upload temp files older than 24 hours (never touches active uploads)
+  if [ -d /var/lib/work-manager/kb-files/.tmp ]; then
+    local pruned
+    pruned=$(find /var/lib/work-manager/kb-files/.tmp -mindepth 1 -type f -mmin +1440 -print -delete | wc -l)
+    log "pruned $pruned stale kb upload temp file(s)"
+  fi
+
+  # 4. Clean leftover uploaded release package if present
+  if [ -f "$RELEASE_TGZ" ]; then
+    rm -f "$RELEASE_TGZ"
+    log "removed leftover $RELEASE_TGZ"
+  fi
+
+  # 5. Read-only storage summary for root-protected operational dirs
+  log "--- storage summary ---"
+  du -sh "$BACKUP_DIR" /var/lib/work-manager/kb-files 2>/dev/null || true
+  ls -lh "$BACKUP_DIR" 2>/dev/null || true
+  ls -lh /root/.pm2/logs/work-manager-api* 2>/dev/null || true
+
+  # 6. Verify live service remains completely healthy
+  verify || fail "post-cleanup verification failed"
+  log "cleanup-legacy complete"
+}
+
 case "${1:-deploy}" in
   deploy) deploy ;;
   rollback) rollback ;;
   backup-kb) backup_kb ;;
+  cleanup-legacy) cleanup_legacy ;;
   seed-org) seed_org ;;
   migrate-admin-to-liuhao) shift; migrate_admin_to_liuhao "$@" ;;
   setup-https) setup_https "${2:-$DOMAIN}" "${3:-}" ;;
-  *) fail "unknown command: $1 (expected: deploy | rollback | backup-kb | seed-org | migrate-admin-to-liuhao | setup-https)" ;;
+  *) fail "unknown command: $1 (expected: deploy | rollback | backup-kb | cleanup-legacy | seed-org | migrate-admin-to-liuhao | setup-https)" ;;
 esac
