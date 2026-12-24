@@ -221,8 +221,8 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
           {children}
         </div>
 
-        <footer className="auth-panel-footer">
-          {footerText || "首次登录将引导设置专属安全密码"}
+        <footer className="auth-panel-footer" aria-hidden={!footerText || undefined}>
+          {footerText || ""}
         </footer>
       </main>
     </div>
