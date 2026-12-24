@@ -84,6 +84,7 @@ import {
   normalizeRecurrenceServer,
   taskFieldsFingerprint
 } from "../server/task-repository.js";
+import { buildDailyCardInfo, getSolarTermName } from "../src/chineseCalendar.js";
 import {
   buildWorkReport,
   doesRecurrenceMatchDay,
@@ -1943,5 +1944,55 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     // 6. Auto title cleaner strips think tags, prefixes, quotes, and punctuation
     assert.equal(normalizeAutoTitle("<think>思考一下</think>\n标题：《大报恩寺12月排期复盘》。"), "大报恩寺12月排期复盘");
     assert.equal(normalizeAutoTitle("啊"), "");
+  });
+
+  test("chineseCalendar resolves Party/national memorials, solemn mode, lunar festivals, 24 solar terms, and excludes Western holidays", () => {
+    const mkDate = (iso) => new Date(`${iso}T10:30:00+08:00`);
+
+    // 1. Solemn memorial days trigger solemn charcoal theme & beat overlapping solar terms
+    const dec13 = buildDailyCardInfo(mkDate("2026-12-13"));
+    assert.equal(dec13.specialLabel, "国家公祭日");
+    assert.equal(dec13.isSolemn, true);
+    assert.match(dec13.lines.join(""), /铭记历史/);
+
+    const jul07 = buildDailyCardInfo(mkDate("2026-07-07")); // overlaps 小暑 in 2026
+    assert.equal(jul07.specialLabel, "全民族抗战爆发纪念日");
+    assert.equal(jul07.isSolemn, true);
+    assert.match(jul07.cardMetaSub, /小暑/);
+
+    assert.equal(buildDailyCardInfo(mkDate("2026-09-18")).isSolemn, true);
+    assert.equal(buildDailyCardInfo(mkDate("2026-09-30")).isSolemn, true);
+
+    // 2. Party & national commemorative/festive dates
+    const dec24 = buildDailyCardInfo(mkDate("2026-12-24"));
+    assert.equal(dec24.specialLabel, "长津湖战役胜利纪念日");
+    assert.equal(dec24.isSolemn, false);
+    assert.equal(dec24.lunarLabel, "农历冬月十六");
+
+    assert.equal(buildDailyCardInfo(mkDate("2026-12-26")).specialLabel, "毛泽东同志诞辰纪念日");
+    assert.equal(buildDailyCardInfo(mkDate("2026-07-01")).specialLabel, "建党节");
+    assert.equal(buildDailyCardInfo(mkDate("2026-07-01")).tone, "festive");
+    assert.equal(buildDailyCardInfo(mkDate("2026-10-01")).specialLabel, "国庆节");
+    assert.equal(buildDailyCardInfo(mkDate("2026-04-23")).specialLabel, "南京解放纪念日");
+
+    // 3. Lunar traditional festivals including 29-day vs 30-day 腊月 除夕 detection
+    assert.equal(buildDailyCardInfo(mkDate("2026-02-16")).specialLabel, "除夕");
+    assert.equal(buildDailyCardInfo(mkDate("2026-02-17")).specialLabel, "春节");
+    assert.equal(buildDailyCardInfo(mkDate("2027-02-05")).specialLabel, ""); // 2027 腊月廿九 is NOT 除夕
+    assert.equal(buildDailyCardInfo(mkDate("2027-02-06")).specialLabel, "除夕");
+    assert.equal(buildDailyCardInfo(mkDate("2026-06-19")).specialLabel, "端午节");
+    assert.equal(buildDailyCardInfo(mkDate("2026-09-25")).specialLabel, "中秋节");
+
+    // 4. Exact 24 Solar Terms across years
+    assert.equal(getSolarTermName(2025, 4, 4), "清明");
+    assert.equal(getSolarTermName(2026, 4, 5), "清明");
+    assert.equal(buildDailyCardInfo(mkDate("2026-12-22")).specialLabel, "节气 · 冬至");
+
+    // 5. Strictly zero Western holidays (Christmas, Valentine's, Halloween, April Fools fall back to weekday lines)
+    for (const western of ["2026-12-25", "2026-02-14", "2026-10-31", "2026-04-01"]) {
+      const info = buildDailyCardInfo(mkDate(western));
+      assert.equal(info.specialLabel, "", `Western holiday ${western} must not trigger special label`);
+    }
+    assert.equal(buildDailyCardInfo(mkDate("2026-12-25")).lines[0], "今天周五，");
   });
 });

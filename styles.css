@@ -686,6 +686,44 @@ textarea:focus-visible,
   z-index: -2;
 }
 
+/* Solemn national memorial days (12·13, 9·18, 9·30, 7·7): dignified muted slate gray */
+.auth-stage.is-solemn {
+  background: linear-gradient(160deg, #17191d 0%, #22262c 54%, #2c3138 100%);
+}
+
+.auth-stage.is-solemn::before {
+  background:
+    radial-gradient(640px circle at 18% 14%, rgba(226, 232, 240, 0.055), transparent 62%),
+    radial-gradient(520px circle at 84% 88%, rgba(148, 163, 184, 0.04), transparent 64%);
+}
+
+.auth-stage.is-solemn .auth-stage-watermark {
+  opacity: 0.04;
+  filter: grayscale(1);
+}
+
+.auth-stage.is-solemn .auth-quote-rule {
+  background: linear-gradient(90deg, rgba(203, 213, 225, 0.62), rgba(203, 213, 225, 0.12));
+}
+
+.auth-stage.is-solemn .auth-quote-badge {
+  color: rgba(226, 232, 240, 0.78);
+}
+
+.auth-stage.is-solemn .auth-daily-type,
+.auth-stage.is-solemn .auth-daily-clock {
+  color: rgba(203, 213, 225, 0.68);
+}
+
+/* Subtle warm gold hairline accent on major Chinese festive days (建党节/国庆/春节/中秋等) */
+.auth-stage.is-festive .auth-quote-rule {
+  background: linear-gradient(90deg, rgba(246, 209, 134, 0.85), rgba(246, 209, 134, 0.16));
+}
+
+.auth-stage.is-festive .auth-quote-badge {
+  color: rgba(248, 221, 164, 0.92);
+}
+
 .auth-stage-frame {
   position: absolute;
   inset: 20px;
@@ -773,11 +811,26 @@ textarea:focus-visible,
   gap: 14px;
 }
 
+.auth-quote-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 18px;
+}
+
 .auth-quote-rule {
-  width: 30px;
+  width: 28px;
   height: 2px;
   border-radius: 99px;
+  flex-shrink: 0;
   background: linear-gradient(90deg, rgba(196, 220, 248, 0.78), rgba(196, 220, 248, 0.16));
+}
+
+.auth-quote-badge {
+  font-size: 12px;
+  font-weight: 500;
+  letter-spacing: 0.12em;
+  color: rgba(196, 220, 248, 0.84);
 }
 
 .auth-quote-title {

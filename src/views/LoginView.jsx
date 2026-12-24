@@ -1,46 +1,13 @@
 import React, { useEffect, useRef, useState } from "react";
 import { getIsoWeekInfo } from "../data.js";
+import { buildDailyCardInfo } from "../chineseCalendar.js";
 import { Icon } from "../components/Icons.jsx";
 import { Checkbox } from "../components/FormControls.jsx";
 
 const REMEMBERED_USER_KEY = "wm_remembered_username_v1";
 
-const CN_MONTHS = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"];
-const CN_WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
-
-// 周一到周日随日常节奏自动切换的短句
-const WEEKDAY_LINES = {
-  1: ["新的一周，", "先喝口水慢慢开工。"],
-  2: ["稳步推进，", "离周五又近了一天。"],
-  3: ["过完今天，", "这周就过半了。"],
-  4: ["周四了，", "手头的活慢慢收口。"],
-  5: ["今天周五，", "发完周报早点下班。"],
-  0: ["周末还在忙，", "弄完就休息吧。"],
-  6: ["周末还在忙，", "弄完就休息吧。"]
-};
-
-function getTimeGreeting(hour) {
-  if (hour >= 5 && hour < 11) return "早上好";
-  if (hour >= 11 && hour < 14) return "中午好";
-  if (hour >= 14 && hour < 19) return "下午好";
-  return "晚上好";
-}
-
 function buildDailyInfo(date = new Date()) {
-  const dayOfWeek = date.getDay();
-  const isWeekend = dayOfWeek === 0 || dayOfWeek === 6;
-  const isoWeek = getIsoWeekInfo(date);
-  const pad = (n) => String(n).padStart(2, "0");
-  return {
-    yearMonth: `${date.getFullYear()} 年 ${CN_MONTHS[date.getMonth()]}`,
-    weekLabel: `第 ${isoWeek.week} 周`,
-    dayNum: pad(date.getDate()),
-    weekdayLabel: CN_WEEKDAYS[dayOfWeek],
-    dayTypeLabel: isWeekend ? "周末" : "工作日",
-    greeting: getTimeGreeting(date.getHours()),
-    clock: `${pad(date.getHours())}:${pad(date.getMinutes())}`,
-    lines: WEEKDAY_LINES[dayOfWeek] || WEEKDAY_LINES[1]
-  };
+  return buildDailyCardInfo(date, { isoWeek: getIsoWeekInfo(date) });
 }
 
 function resolveIsDark(themeMode) {
@@ -75,10 +42,16 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
     onChangeTheme?.(isDark ? "light" : "dark");
   }
 
+  const stageToneClass = daily.isSolemn
+    ? "is-solemn"
+    : daily.tone === "festive"
+      ? "is-festive"
+      : "";
+
   return (
     <div className="auth-split">
       {/* Left Brand & Live Daily Calendar Panel */}
-      <aside className="auth-stage" aria-label="江苏文创工作台日签">
+      <aside className={`auth-stage ${stageToneClass}`.trim()} aria-label="江苏文创工作台日签">
         <div className="auth-stage-frame" aria-hidden="true" />
         <img
           src="./assets/jiangsu-wenchuang-mark.png"
@@ -98,7 +71,12 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
 
         <div className="auth-stage-body">
           <div className="auth-quote-block">
-            <span className="auth-quote-rule" aria-hidden="true" />
+            <div className="auth-quote-eyebrow">
+              <span className="auth-quote-rule" aria-hidden="true" />
+              {daily.specialLabel ? (
+                <span className="auth-quote-badge">{daily.specialLabel}</span>
+              ) : null}
+            </div>
             <h1 className="auth-quote-title">
               {daily.lines[0]}
               <br />
@@ -115,7 +93,7 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
               <div className="auth-daily-day tabular">{daily.dayNum}</div>
               <div className="auth-daily-meta">
                 <span className="auth-daily-weekday">{daily.weekdayLabel}</span>
-                <span className="auth-daily-type">{daily.dayTypeLabel}</span>
+                <span className="auth-daily-type">{daily.cardMetaSub}</span>
               </div>
             </div>
             <div className="auth-daily-foot">
