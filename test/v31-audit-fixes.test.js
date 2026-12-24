@@ -70,7 +70,11 @@ import {
   shiftIsoDay
 } from "../server/date-utils.js";
 import { escapeDingTalkMarkdown, isWithinScheduleWindow } from "../server/dingtalk-service.js";
-import { buildLeadershipDashboardPayload } from "../server/leadership-repository.js";
+import {
+  applyLeadershipBriefSummaries,
+  buildLeadershipBriefInput,
+  buildLeadershipDashboardPayload
+} from "../server/leadership-repository.js";
 import { buildUserMentionMap, resolveMentionedUsers } from "../server/notification-repository.js";
 import {
   doesRecurrenceMatchDayServer,
@@ -660,6 +664,119 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     assert.equal(tang.thisWeekItems.length, 0);
     // Empty member sorted after active members
     assert.equal(dept.members[dept.members.length - 1].user.id, 10);
+  });
+
+  test("holistic leadership cockpit builds company dual-track projects/escalations, department workstreams/rhythm, and AI brief cache overlays", () => {
+    const departments = [
+      { id: 1, name: "数智产品部", parentId: null, sortOrder: 10, description: "数智化" },
+      { id: 2, name: "数智拓展", parentId: 1, sortOrder: 11, description: "" },
+      { id: 3, name: "会展事业部", parentId: null, sortOrder: 20, description: "会展" }
+    ];
+    const users = [
+      { id: 11, username: "liu", displayName: "刘昊", jobTitle: "数智拓展总监", departmentId: 2, departmentName: "数智拓展", deptRole: "manager" },
+      { id: 12, username: "xu", displayName: "徐军", jobTitle: "JAVA工程师", departmentId: 2, departmentName: "数智拓展", deptRole: "member" },
+      { id: 21, username: "jiang", displayName: "姜懿珍", jobTitle: "会展部部长", departmentId: 3, departmentName: "会展事业部", deptRole: "manager" }
+    ];
+    const projects = [
+      {
+        id: 100,
+        name: "AI 视听平台专项",
+        code: "AV01",
+        color: "#2563EB",
+        status: "active",
+        ownerUserId: 11,
+        ownerName: "刘昊",
+        members: [{ userId: 11 }, { userId: 12 }, { userId: 21 }]
+      },
+      {
+        id: 999,
+        name: "保密项目",
+        code: "SEC",
+        color: "#000",
+        status: "active",
+        ownerUserId: 21,
+        ownerName: "姜懿珍",
+        members: [{ userId: 21 }]
+      }
+    ];
+    const tasks = [
+      {
+        workspaceUserId: 11, id: "t1", name: "配音灰度修复", status: "进行中", priority: "高",
+        projectId: 100, projectName: "AI 视听平台专项", blocked: false, blockerReason: "",
+        deadlineMode: "date", deadlineDate: "2026-12-25", isArchived: false, updatedAt: "2026-12-23T10:00:00Z"
+      },
+      {
+        workspaceUserId: 12, id: "t2", name: "微信扫码登录", status: "进行中", priority: "高",
+        projectId: 100, projectName: "AI 视听平台专项", blocked: true, blockerReason: "主体资质待用印",
+        deadlineMode: "date", deadlineDate: "2026-12-22", isArchived: false, updatedAt: "2026-12-23T11:00:00Z"
+      },
+      {
+        workspaceUserId: 21, id: "t3", name: "新春特展筹备", status: "进行中", priority: "高",
+        projectId: 999, projectName: "保密项目", blocked: false, blockerReason: "",
+        deadlineMode: "date", deadlineDate: "2026-12-25", isArchived: false, updatedAt: "2026-12-23T09:00:00Z"
+      }
+    ];
+    const dailyActions = [
+      { workspaceUserId: 11, taskId: "t1", dayKey: "2026-12-21", title: "完成预发灰度验证", content: "", done: true, status: "done" },
+      { workspaceUserId: 12, taskId: "t2", dayKey: "2026-12-23", title: "提交主体盖章申请", content: "", done: false, status: "pending" },
+      { workspaceUserId: 21, taskId: "t3", dayKey: "2026-12-23", title: "完成二稿评审", content: "", done: true, status: "done" }
+    ];
+
+    const company = buildLeadershipDashboardPayload({
+      mode: "company",
+      todayKey: "2026-12-24",
+      users,
+      departments,
+      projects,
+      tasks,
+      dailyActions,
+      visibleProjectIds: [100]
+    });
+    assert.equal(company.projects.length, 1); // project 999 filtered out by visibleProjectIds
+    assert.equal(company.projects[0].projectId, 100);
+    assert.equal(company.projects[0].blockedCount, 1);
+    assert.equal(company.projects[0].status, "risk");
+    assert.equal(company.projects[0].thisWeekDone, 1);
+    assert.equal(company.projects[0].thisWeekTotal, 2);
+    assert.equal(company.summary.blockedCount, 1);
+    assert.equal(company.summary.overdueCount, 1);
+    assert.equal(company.escalations[0].kind, "blocked");
+    assert.equal(company.escalations[0].title, "微信扫码登录");
+
+    const briefIn = buildLeadershipBriefInput(company);
+    const briefIn2 = buildLeadershipBriefInput(company);
+    assert.equal(briefIn.cacheKey, "company:2026-12-21");
+    assert.equal(briefIn.fingerprint, briefIn2.fingerprint);
+    assert.ok(briefIn.items.some((i) => i.id === "proj:100"));
+
+    applyLeadershipBriefSummaries(company, {
+      "proj:100": "**配音灰度已验证**，微信扫码等待主体用印。"
+    });
+    assert.equal(company.projects[0].aiSummary, "配音灰度已验证，微信扫码等待主体用印。");
+
+    const dept = buildLeadershipDashboardPayload({
+      mode: "department",
+      todayKey: "2026-12-24",
+      users: users.slice(0, 2),
+      departments,
+      projects,
+      tasks: tasks.slice(0, 2),
+      dailyActions: dailyActions.slice(0, 2),
+      visibleProjectIds: [100],
+      scopeLabel: "数智拓展",
+      departmentId: 2
+    });
+    assert.equal(dept.workstreams.length, 1); // t1 + t2 merged into project 100 workstream!
+    assert.equal(dept.workstreams[0].kind, "project");
+    assert.equal(dept.workstreams[0].done, 1);
+    assert.equal(dept.workstreams[0].total, 2);
+    assert.equal(dept.thisWeekRhythm.length, 5);
+    assert.equal(dept.thisWeekRhythm[0].done, 1); // Monday 12-21
+    assert.equal(dept.thisWeekRhythm[3].isToday, true); // Thursday 12-24
+    assert.equal(dept.risks.length, 2); // t2 blocked + t1 due soon
+    const xuRow = dept.members.find((m) => m.user.id === 12);
+    assert.equal(xuRow.loadLevel, "risk");
+    assert.equal(xuRow.loadLabel, "阻塞 1");
   });
 
   test("recurring task engine handles weekdays, weekly, monthly (incl. Feb clamp), skippedDays, deadline cap, and agent proposals", () => {

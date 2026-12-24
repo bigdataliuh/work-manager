@@ -319,3 +319,13 @@ CREATE TABLE IF NOT EXISTS kb_doc_acl (
   INDEX idx_kb_acl_target (target_type, target_id),
   CONSTRAINT fk_kb_acl_doc FOREIGN KEY (document_id) REFERENCES kb_documents(id) ON DELETE CASCADE
 ) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+
+CREATE TABLE IF NOT EXISTS leadership_brief_cache (
+  cache_key VARCHAR(160) NOT NULL PRIMARY KEY,
+  fingerprint CHAR(64) NOT NULL,
+  summaries_json MEDIUMTEXT NOT NULL,
+  model VARCHAR(80) NOT NULL DEFAULT '',
+  generated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+  INDEX idx_leadership_brief_updated (updated_at)
+) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;

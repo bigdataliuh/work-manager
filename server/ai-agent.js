@@ -1956,7 +1956,8 @@ async function executeAgentTool(name, args, ctx) {
             visibleProjectIds,
             scopeLabel,
             departmentId: resolvedDeptId,
-            canGoBackToCompany: false
+            canGoBackToCompany: false,
+            includeCachedBrief: false
           })
         : Promise.resolve(null)
     ]);

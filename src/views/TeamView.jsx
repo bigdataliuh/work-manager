@@ -733,26 +733,28 @@ export function TeamView({
           </div>
 
           <div className="team-toolbar-right">
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => onGoToDepartmentReport?.(selectedDeptId)}
-            >
-              <Icon.FileText size={14} /> {selectedDeptId ? "生成本部门周报" : "一键生成汇总周报"}
-            </button>
             {viewMode !== "analytics" ? (
-              <CustomSelect
-                variant="compact"
-                value={sortBy}
-                onChange={setSortBy}
-                options={[
-                  { value: "load", label: "按今日负荷排序" },
-                  { value: "blocked", label: "按阻塞告警排序" },
-                  { value: "overdue", label: "按逾期风险排序" },
-                  { value: "name", label: "按姓名排序" }
-                ]}
-                ariaLabel="排序方式"
-              />
+              <>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  onClick={() => onGoToDepartmentReport?.(selectedDeptId)}
+                >
+                  <Icon.FileText size={14} /> {selectedDeptId ? "生成本部门周报" : "一键生成汇总周报"}
+                </button>
+                <CustomSelect
+                  variant="compact"
+                  value={sortBy}
+                  onChange={setSortBy}
+                  options={[
+                    { value: "load", label: "按今日负荷排序" },
+                    { value: "blocked", label: "按阻塞告警排序" },
+                    { value: "overdue", label: "按逾期风险排序" },
+                    { value: "name", label: "按姓名排序" }
+                  ]}
+                  ariaLabel="排序方式"
+                />
+              </>
             ) : null}
             <button type="button" className="btn btn-secondary" onClick={refresh} disabled={loading}>
               <Icon.Refresh size={14} /> 刷新

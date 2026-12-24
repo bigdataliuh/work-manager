@@ -288,6 +288,19 @@ export async function getLeadershipDashboard({ today, departmentId, signal } = {
   });
 }
 
+export async function refreshLeadershipBrief({ today, departmentId, force = false, signal } = {}) {
+  return request("/analytics/leadership/brief", {
+    method: "POST",
+    body: {
+      today: today || undefined,
+      departmentId: departmentId || undefined,
+      force: Boolean(force)
+    },
+    signal,
+    timeoutMs: 32000
+  });
+}
+
 // ---- Cross-workspace Collaboration & Task Comments ----
 
 export async function getCollabItem({ workspaceUserId, taskId, day } = {}) {
