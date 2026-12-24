@@ -258,10 +258,11 @@ export function DeadlineChip({ task, todayKey }) {
 export function Avatar({ name, seed, size = 28 }) {
   const bg = getAvatarColor(seed || name);
   const fullInitials = getUserInitials(name);
-  const initials = size <= 18
+  const compactSingle = size <= 24;
+  const initials = compactSingle
     ? (Array.from(String(name || fullInitials).trim())[0] || fullInitials.slice(0, 1)).toUpperCase()
     : fullInitials;
-  const fontSize = size <= 18 ? Math.max(9, Math.round(size * 0.52)) : Math.max(10, Math.round(size * 0.36));
+  const fontSize = compactSingle ? Math.max(9, Math.round(size * 0.48)) : Math.max(10, Math.round(size * 0.36));
   return (
     <span
       className="avatar"

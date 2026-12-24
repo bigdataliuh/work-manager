@@ -291,13 +291,13 @@ export async function getLeadershipDashboard({ today, departmentId, signal } = {
 export async function refreshLeadershipBrief({ today, departmentId, force = false, signal } = {}) {
   return request("/analytics/leadership/brief", {
     method: "POST",
-    body: {
+    body: JSON.stringify({
       today: today || undefined,
       departmentId: departmentId || undefined,
       force: Boolean(force)
-    },
+    }),
     signal,
-    timeoutMs: 32000
+    timeoutMs: 45000
   });
 }
 

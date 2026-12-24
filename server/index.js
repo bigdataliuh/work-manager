@@ -1412,7 +1412,7 @@ app.post("/api/analytics/leadership/brief", requireAuth, async (request, respons
     });
     response.json(result);
   } catch (error) {
-    next(error);
+    handleAiError(error, response, next);
   }
 });
 

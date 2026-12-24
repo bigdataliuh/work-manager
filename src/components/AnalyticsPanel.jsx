@@ -1,9 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { getLeadershipDashboard, refreshLeadershipBrief } from "../sync.js";
 import { Checkbox, CustomSelect } from "./FormControls.jsx";
 import { Icon } from "./Icons.jsx";
-import { Avatar } from "./UI.jsx";
+import { Avatar, Drawer } from "./UI.jsx";
+
+const DEFAULT_WORKSTREAM_LIMIT = 8;
 
 function fmtShortRange(range) {
   if (!range?.startDay || !range?.endDay) return "";
@@ -64,41 +65,17 @@ function groupItemsByDay(items) {
 }
 
 function CockpitDrawer({ open, title, subtitle, headerAction, onClose, children }) {
-  useEffect(() => {
-    if (!open) return undefined;
-    const onKeyDown = (event) => {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopPropagation();
-        onClose?.();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, onClose]);
-
-  if (!open) return null;
-
-  return createPortal(
-    <>
-      <div className="cockpit-drawer-backdrop" onClick={onClose} aria-hidden="true" />
-      <aside className="cockpit-drawer" role="dialog" aria-modal="true" aria-label={title || "详情下钻"}>
-        <div className="cockpit-drawer-head">
-          <div className="cockpit-drawer-title-wrap">
-            <h3 className="cockpit-drawer-title">{title}</h3>
-            {subtitle ? <div className="cockpit-drawer-sub">{subtitle}</div> : null}
-          </div>
-          <div className="cockpit-drawer-actions">
-            {headerAction}
-            <button type="button" className="btn btn-ghost btn-icon btn-sm" onClick={onClose} aria-label="关闭抽屉">
-              <Icon.X size={16} />
-            </button>
-          </div>
-        </div>
-        <div className="cockpit-drawer-body">{children}</div>
-      </aside>
-    </>,
-    document.body
+  return (
+    <Drawer
+      open={open}
+      onClose={onClose}
+      title={title}
+      subtitle={subtitle}
+      width="min(520px, 94vw)"
+      headerExtra={headerAction}
+    >
+      <div className="cockpit-drawer-content">{children}</div>
+    </Drawer>
   );
 }
 
@@ -121,11 +98,13 @@ export function AnalyticsPanel({
   const [subTeamFilter, setSubTeamFilter] = useState("all");
   const [hideBlankMembers, setHideBlankMembers] = useState(false);
   const [expandedMemberIds, setExpandedMemberIds] = useState(() => new Set());
+  const [showAllWorkstreams, setShowAllWorkstreams] = useState(false);
   const [drawerState, setDrawerState] = useState(null); // { type: 'project' | 'workstream' | 'member', id }
 
   const [briefOverrides, setBriefOverrides] = useState({});
   const [briefMeta, setBriefMeta] = useState(null);
   const [briefRefreshing, setBriefRefreshing] = useState(false);
+  const [briefFailed, setBriefFailed] = useState(false);
 
   const reqIdRef = useRef(0);
   const abortRef = useRef(null);
@@ -137,6 +116,7 @@ export function AnalyticsPanel({
     const controller = new AbortController();
     briefAbortRef.current = controller;
     setBriefRefreshing(true);
+    setBriefFailed(false);
     try {
       const res = await refreshLeadershipBrief({
         today: todayKey,
@@ -149,13 +129,15 @@ export function AnalyticsPanel({
         setBriefOverrides((prev) => ({ ...prev, ...res.summaries }));
       }
       if (res?.briefMeta) {
-        setBriefMeta(res.briefMeta);
+        setBriefMeta((prev) => ({ ...(prev || {}), ...res.briefMeta }));
       }
       if (force && !silent) {
         onToast?.("驾驶舱简报已更新");
       }
     } catch (err) {
       if (err?.code === "ABORTED" || err?.name === "AbortError") return;
+      if (briefAbortRef.current !== controller) return;
+      setBriefFailed(true);
       if (force && !silent) {
         onToast?.(err?.message || "简报刷新失败，当前显示原始进展", "error");
       }
@@ -179,6 +161,8 @@ export function AnalyticsPanel({
     setLoading(true);
     setError("");
     setBriefRefreshing(false);
+    setBriefFailed(false);
+    setShowAllWorkstreams(false);
     try {
       const res = await getLeadershipDashboard({
         today: todayKey,
@@ -273,7 +257,7 @@ export function AnalyticsPanel({
 
   const isThisWeek = weekTab === "thisWeek";
   const briefUpdatedClock = fmtClockTime(briefMeta?.updatedAt);
-  const canRefreshBrief = Boolean(briefMeta?.available && briefMeta?.hasItems);
+  const canRefreshBrief = Boolean(isThisWeek && briefMeta?.available && briefMeta?.hasItems);
 
   const briefControls = canRefreshBrief ? (
     <div className="cockpit-brief-controls">
@@ -282,7 +266,9 @@ export function AnalyticsPanel({
           ? "正在提炼简报…"
           : briefUpdatedClock
             ? `摘要更新于 ${briefUpdatedClock}`
-            : "等待生成简报"}
+            : briefFailed
+              ? "暂显示原始进展"
+              : "等待生成简报"}
       </span>
       <button
         type="button"
@@ -387,12 +373,19 @@ export function AnalyticsPanel({
                   : "项下周计划"}
               </span>
             </div>
-            <div className="progress-bar" style={{ height: 5 }}>
-              <div
-                className={`progress-bar-fill ${(s.thisWeekRate || 0) >= 80 ? "done" : ""}`}
-                style={{ width: `${isThisWeek ? Math.min(100, Number(s.thisWeekRate || 0)) : (s.nextWeekTotal > 0 ? 45 : 0)}%` }}
-              />
-            </div>
+            {isThisWeek ? (
+              <div className="progress-bar" style={{ height: 5 }}>
+                <div
+                  className={`progress-bar-fill ${(s.thisWeekRate || 0) >= 80 ? "done" : ""}`}
+                  style={{ width: `${Math.min(100, Number(s.thisWeekRate || 0))}%` }}
+                />
+              </div>
+            ) : (
+              <div className="cockpit-kpi-foot">
+                <span>关键里程碑 <strong>{Number(s.nextWeekMilestonesCount || 0)}</strong> 项</span>
+                <span>活跃板块 {Number(s.activeDepts || 0)}/{Number(s.totalDepts || 0)}</span>
+              </div>
+            )}
           </div>
 
           <div className="card cockpit-kpi-card">
@@ -499,12 +492,14 @@ export function AnalyticsPanel({
                           <span className={`badge ${statusBadgeClass(p.status)}`}>{p.statusLabel}</span>
                         </div>
                         <div className="cockpit-ws-prog tabular">
-                          <div className="cockpit-mini-track">
-                            <div
-                              className={`progress-bar-fill ${p.progressPct === 100 && p.thisWeekTotal > 0 ? "done" : ""}`}
-                              style={{ width: `${isThisWeek ? p.progressPct : 0}%` }}
-                            />
-                          </div>
+                          {isThisWeek && p.thisWeekTotal > 0 ? (
+                            <div className="cockpit-mini-track">
+                              <div
+                                className={`progress-bar-fill ${p.progressPct === 100 ? "done" : ""}`}
+                                style={{ width: `${p.progressPct}%` }}
+                              />
+                            </div>
+                          ) : null}
                           <span className="cockpit-ws-pct">
                             {isThisWeek
                               ? (p.thisWeekTotal > 0 ? `${p.progressPct}% (${p.thisWeekDone}/${p.thisWeekTotal})` : `在推 ${p.activeTaskCount} 项`)
@@ -843,6 +838,11 @@ export function AnalyticsPanel({
   const workstreams = isThisWeek
     ? (Array.isArray(data.workstreams) ? data.workstreams : [])
     : (Array.isArray(data.nextWeekWorkstreams) ? data.nextWeekWorkstreams : []);
+  const totalWorkstreamCount = isThisWeek
+    ? Math.max(workstreams.length, Number(s.workstreamCount || 0))
+    : Math.max(workstreams.length, Number(s.nextWeekWorkstreamCount || 0));
+  const visibleWorkstreams = showAllWorkstreams ? workstreams : workstreams.slice(0, DEFAULT_WORKSTREAM_LIMIT);
+  const hiddenWorkstreamCount = Math.max(0, workstreams.length - visibleWorkstreams.length);
   const rhythm = isThisWeek
     ? (Array.isArray(data.thisWeekRhythm) ? data.thisWeekRhythm : [])
     : (Array.isArray(data.nextWeekRhythm) ? data.nextWeekRhythm : []);
@@ -915,7 +915,10 @@ export function AnalyticsPanel({
               role="tab"
               aria-selected={isThisWeek}
               className={`segmented-item ${isThisWeek ? "active" : ""}`}
-              onClick={() => setWeekTab("thisWeek")}
+              onClick={() => {
+                setWeekTab("thisWeek");
+                setShowAllWorkstreams(false);
+              }}
             >
               本周 {fmtShortRange(data.thisWeek)}
             </button>
@@ -924,7 +927,10 @@ export function AnalyticsPanel({
               role="tab"
               aria-selected={!isThisWeek}
               className={`segmented-item ${!isThisWeek ? "active" : ""}`}
-              onClick={() => setWeekTab("nextWeek")}
+              onClick={() => {
+                setWeekTab("nextWeek");
+                setShowAllWorkstreams(false);
+              }}
             >
               下周 {fmtShortRange(data.nextWeek)}
             </button>
@@ -932,18 +938,6 @@ export function AnalyticsPanel({
         </div>
 
         <div className="cockpit-topbar-right">
-          {subTeams.length >= 2 ? (
-            <CustomSelect
-              variant="compact"
-              value={subTeamFilter}
-              onChange={setSubTeamFilter}
-              options={[
-                { value: "all", label: "全部子团队" },
-                ...subTeams.map((st) => ({ value: st, label: st }))
-              ]}
-              ariaLabel="按子团队筛选"
-            />
-          ) : null}
           {deptSubView === "overview" ? briefControls : null}
         </div>
       </div>
@@ -972,19 +966,26 @@ export function AnalyticsPanel({
                     : "项已排定计划"}
                 </span>
               </div>
-              <div className="progress-bar" style={{ height: 5 }}>
-                <div
-                  className={`progress-bar-fill ${(s.thisWeekRate || 0) >= 80 ? "done" : ""}`}
-                  style={{ width: `${isThisWeek ? Math.min(100, Number(s.thisWeekRate || 0)) : (s.nextWeekTotal > 0 ? 45 : 0)}%` }}
-                />
-              </div>
+              {isThisWeek ? (
+                <div className="progress-bar" style={{ height: 5 }}>
+                  <div
+                    className={`progress-bar-fill ${(s.thisWeekRate || 0) >= 80 ? "done" : ""}`}
+                    style={{ width: `${Math.min(100, Number(s.thisWeekRate || 0))}%` }}
+                  />
+                </div>
+              ) : (
+                <div className="cockpit-kpi-foot">
+                  <span>覆盖成员 <strong>{activeMemberCount}/{totalMemberCount}</strong> 人</span>
+                  <span>{totalWorkstreamCount} 条主线</span>
+                </div>
+              )}
             </div>
 
             <div className="card cockpit-kpi-card">
               <div className="cockpit-kpi-top">
                 <span>核心工作线</span>
                 <span className="badge badge-active">
-                  {isThisWeek ? Number(s.workstreamCount || workstreams.length) : Number(s.nextWeekWorkstreamCount || workstreams.length)} 条主线
+                  {totalWorkstreamCount} 条主线
                 </span>
               </div>
               <div className="cockpit-kpi-main">
@@ -1065,7 +1066,11 @@ export function AnalyticsPanel({
                   <h2 className="cockpit-panel-title">{isThisWeek ? "核心工作线推进全景" : "下周重点工作线规划"}</h2>
                   <span className="cockpit-panel-sub">按项目与任务自动聚合，点击查看底层原始明细</span>
                 </div>
-                <span className="badge badge-neutral tabular">{workstreams.length} 条主线</span>
+                <span className="badge badge-neutral tabular">
+                  {hiddenWorkstreamCount > 0
+                    ? `展示前 ${visibleWorkstreams.length} / 共 ${totalWorkstreamCount} 条`
+                    : `${totalWorkstreamCount} 条主线`}
+                </span>
               </div>
 
               {!workstreams.length ? (
@@ -1074,7 +1079,7 @@ export function AnalyticsPanel({
                 </div>
               ) : (
                 <div className="cockpit-workstream-list">
-                  {workstreams.map((ws) => {
+                  {visibleWorkstreams.map((ws) => {
                     const summaryText = isThisWeek
                       ? (briefOverrides[ws.briefId] || ws.aiSummary || ws.fallbackSummary)
                       : ws.fallbackSummary;
@@ -1100,12 +1105,14 @@ export function AnalyticsPanel({
                             <span className={`badge ${statusBadgeClass(ws.status)}`}>{ws.statusLabel}</span>
                           </div>
                           <div className="cockpit-ws-prog tabular">
-                            <div className="cockpit-mini-track">
-                              <div
-                                className={`progress-bar-fill ${ws.progressPct === 100 && ws.total > 0 ? "done" : ""}`}
-                                style={{ width: `${isThisWeek ? ws.progressPct : 0}%` }}
-                              />
-                            </div>
+                            {isThisWeek && ws.total > 0 ? (
+                              <div className="cockpit-mini-track">
+                                <div
+                                  className={`progress-bar-fill ${ws.progressPct === 100 ? "done" : ""}`}
+                                  style={{ width: `${ws.progressPct}%` }}
+                                />
+                              </div>
+                            ) : null}
                             <span className="cockpit-ws-pct">
                               {isThisWeek
                                 ? (ws.total > 0 ? `${ws.done}/${ws.total} (${ws.progressPct}%)` : `在推 ${ws.activeTaskCount} 项`)
@@ -1132,6 +1139,17 @@ export function AnalyticsPanel({
                       </article>
                     );
                   })}
+                  {workstreams.length > DEFAULT_WORKSTREAM_LIMIT ? (
+                    <button
+                      type="button"
+                      className="cockpit-expand-btn"
+                      onClick={() => setShowAllWorkstreams((v) => !v)}
+                    >
+                      {showAllWorkstreams
+                        ? `收起至前 ${DEFAULT_WORKSTREAM_LIMIT} 条`
+                        : `展开其余 ${hiddenWorkstreamCount} 条工作线（共 ${totalWorkstreamCount} 条）`}
+                    </button>
+                  ) : null}
                 </div>
               )}
             </div>
@@ -1247,11 +1265,11 @@ export function AnalyticsPanel({
               </button>
             </div>
 
-            {!deptMembersFiltered.length ? (
+            {!allMembers.length ? (
               <div className="cockpit-empty-box">当前范围内暂无成员数据</div>
             ) : (
               <div className="cockpit-member-compact-grid tabular">
-                {deptMembersFiltered.map((row) => {
+                {allMembers.map((row) => {
                   const u = row.user || {};
                   const done = isThisWeek ? Number(row.thisWeekDone || 0) : 0;
                   const total = isThisWeek ? Number(row.thisWeekTotal || 0) : Number(row.nextWeekTotal || 0);
@@ -1310,15 +1328,29 @@ export function AnalyticsPanel({
         /* ==================== SUB-VIEW 2: OPT-IN MEMBER DETAILS (COLLAPSIBLE + DAY-GROUPED) ==================== */
         <div className="cockpit-detail-wrap">
           <div className="cockpit-detail-bar">
-            <button
-              type="button"
-              className="leader-check-toggle"
-              aria-pressed={hideBlankMembers}
-              onClick={() => setHideBlankMembers((v) => !v)}
-            >
-              <Checkbox checked={hideBlankMembers} readOnly ariaLabel="隐藏空白成员" />
-              <span>隐藏空白成员</span>
-            </button>
+            <div className="cockpit-detail-bar-left">
+              <button
+                type="button"
+                className="leader-check-toggle"
+                aria-pressed={hideBlankMembers}
+                onClick={() => setHideBlankMembers((v) => !v)}
+              >
+                <Checkbox checked={hideBlankMembers} readOnly ariaLabel="隐藏空白成员" />
+                <span>隐藏空白成员</span>
+              </button>
+              {subTeams.length >= 2 ? (
+                <CustomSelect
+                  variant="compact"
+                  value={subTeamFilter}
+                  onChange={setSubTeamFilter}
+                  options={[
+                    { value: "all", label: "全部子团队" },
+                    ...subTeams.map((st) => ({ value: st, label: st }))
+                  ]}
+                  ariaLabel="按子团队筛选"
+                />
+              ) : null}
+            </div>
             <div className="cockpit-detail-bar-right">
               <button
                 type="button"

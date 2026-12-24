@@ -16,7 +16,6 @@ import { buildUserMentionMap, resolveMentionedUsers } from "./notification-repos
 import { doesRecurrenceMatchDayServer, normalizeRecurrenceServer } from "./task-repository.js";
 
 const WEEKDAY_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
-const BRIEF_CACHE_TTL_MS = 2 * 60 * 60 * 1000; // 2 hours soft freshness even if minor edits happen
 const inFlightBriefJobs = new Map();
 
 let briefSchemaReadyPromise = null;
@@ -1357,8 +1356,8 @@ export function buildLeadershipDashboardPayload({
       normalLoadMembers,
       lightLoadMembers
     },
-    workstreams: allThisWeekWorkstreams.slice(0, 8),
-    nextWeekWorkstreams: allNextWeekWorkstreams.slice(0, 8),
+    workstreams: allThisWeekWorkstreams.slice(0, 30),
+    nextWeekWorkstreams: allNextWeekWorkstreams.slice(0, 30),
     thisWeekRhythm: buildDailyRhythm(thisWeekStart, safeToday, allThisWeekItemsForRhythm),
     nextWeekRhythm: buildDailyRhythm(nextWeekStart, safeToday, allNextWeekItemsForRhythm),
     risks: deptRisks.slice(0, 6).map(({ rank: _r, priorityRank: _p, ...rest }) => rest),
@@ -1430,6 +1429,66 @@ export function buildLeadershipBriefInput(payload) {
 }
 
 /**
+ * Pure helper: parse LLM JSON output using short slot keys (k0, k1, ...) or direct briefId keys,
+ * returning a sanitized map keyed by real briefId.
+ */
+export function parseLeadershipBriefLlmOutput(rawText, items = []) {
+  const parsed = extractJsonFromText(rawText || "");
+  if (!parsed || typeof parsed !== "object") return {};
+
+  const slotToBriefId = new Map();
+  const allowedBriefIds = new Set();
+  (items || []).forEach((item, idx) => {
+    if (!item?.id) return;
+    slotToBriefId.set(`k${idx}`, item.id);
+    allowedBriefIds.add(item.id);
+  });
+
+  const cleanLine = (val) => safeClipUnicode(
+    normalizeAiText(String(val || ""), { stripMarkdown: true }).replace(/\s+/g, " ").trim(),
+    120
+  );
+
+  const out = {};
+  const assignEntry = (rawKey, rawVal) => {
+    const key = String(rawKey || "").trim();
+    const briefId = slotToBriefId.get(key) || (allowedBriefIds.has(key) ? key : "");
+    if (!briefId) return;
+    const text = typeof rawVal === "string"
+      ? rawVal
+      : (rawVal && typeof rawVal === "object" ? (rawVal.summary || rawVal.text || "") : "");
+    const line = cleanLine(text);
+    if (line) out[briefId] = line;
+  };
+
+  if (Array.isArray(parsed)) {
+    for (const entry of parsed) {
+      if (entry && typeof entry === "object") {
+        assignEntry(entry.k ?? entry.id, entry.summary ?? entry.text ?? entry.value);
+      }
+    }
+    return out;
+  }
+
+  const mapObj = parsed.summaries && typeof parsed.summaries === "object" && !Array.isArray(parsed.summaries)
+    ? parsed.summaries
+    : (Array.isArray(parsed.summaries) ? null : parsed);
+
+  if (mapObj) {
+    for (const [k, v] of Object.entries(mapObj)) {
+      assignEntry(k, v);
+    }
+  } else if (Array.isArray(parsed.summaries)) {
+    for (const entry of parsed.summaries) {
+      if (entry && typeof entry === "object") {
+        assignEntry(entry.k ?? entry.id, entry.summary ?? entry.text ?? entry.value);
+      }
+    }
+  }
+  return out;
+}
+
+/**
  * Pure helper: overlay cached/generated AI one-line summaries onto a dashboard payload.
  */
 export function applyLeadershipBriefSummaries(payload, summariesMap = {}) {
@@ -1469,7 +1528,9 @@ async function readBriefCacheRow(cacheKey) {
     const row = rows[0];
     let summaries = {};
     try {
-      const parsed = JSON.parse(row.summaries_json || "{}");
+      const parsed = typeof row.summaries_json === "string"
+        ? JSON.parse(row.summaries_json || "{}")
+        : row.summaries_json;
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) summaries = parsed;
     } catch {
       summaries = {};
@@ -1667,18 +1728,18 @@ export async function getLeadershipDashboard({
   }
 
   const cached = briefInput.items.length > 0 ? await readBriefCacheRow(briefInput.cacheKey) : null;
-  if (cached && Object.keys(cached.summaries).length > 0) {
+  const cachedHasContent = Boolean(cached && Object.keys(cached.summaries).length > 0);
+  if (cachedHasContent) {
     applyLeadershipBriefSummaries(payload, cached.summaries);
   }
 
   let status = "unavailable";
   if (!briefInput.items.length) {
     status = "ready";
-  } else if (cached && cached.fingerprint === briefInput.fingerprint) {
+  } else if (cachedHasContent && cached.fingerprint === briefInput.fingerprint) {
     status = "ready";
-  } else if (cached) {
-    const ageMs = cached.generatedAt ? (Date.now() - Date.parse(cached.generatedAt)) : Infinity;
-    status = aiAvailable && ageMs > BRIEF_CACHE_TTL_MS ? "stale" : (aiAvailable ? "stale" : "ready");
+  } else if (cachedHasContent) {
+    status = aiAvailable ? "stale" : "ready";
   } else {
     status = aiAvailable ? "empty" : "unavailable";
   }
@@ -1687,8 +1748,8 @@ export async function getLeadershipDashboard({
     available: aiAvailable,
     hasItems: briefInput.items.length > 0,
     status,
-    updatedAt: cached?.generatedAt || null,
-    model: cached?.model || ""
+    updatedAt: cachedHasContent ? (cached?.generatedAt || null) : null,
+    model: cachedHasContent ? (cached?.model || "") : ""
   };
 
   return payload;
@@ -1710,7 +1771,7 @@ export async function generateLeadershipBrief({
   if (!cfg.configured || !cfg.enabled) {
     return {
       summaries: {},
-      briefMeta: { available: false, status: "unavailable", updatedAt: null, model: "" }
+      briefMeta: { available: false, hasItems: false, status: "unavailable", updatedAt: null, model: "" }
     };
   }
 
@@ -1734,7 +1795,7 @@ export async function generateLeadershipBrief({
   if (!briefInput.items.length) {
     return {
       summaries: {},
-      briefMeta: { available: true, status: "ready", updatedAt: new Date().toISOString(), model: "" }
+      briefMeta: { available: true, hasItems: false, status: "ready", updatedAt: new Date().toISOString(), model: "" }
     };
   }
 
@@ -1745,6 +1806,7 @@ export async function generateLeadershipBrief({
         summaries: existing.summaries,
         briefMeta: {
           available: true,
+          hasItems: true,
           status: "ready",
           updatedAt: existing.generatedAt,
           model: existing.model
@@ -1766,55 +1828,57 @@ export async function generateLeadershipBrief({
       "严格要求：",
       "1. 每条控制在 22~52 个汉字，直接说已完成什么、当前卡点或关键节点是什么。",
       "2. 禁止空话套话（如“持续赋能”“全面推进”“稳步迈向新台阶”），禁止编造原始记录里没有的数字、金额或人名。",
-      "3. 保持平实、干练的内部工作汇报口吻。",
-      "4. 只输出合法 JSON 对象，格式为：{\"summaries\": {\"<id>\": \"<一句话进展>\"}}，不要输出任何额外解释。"
+      "3. 保持平实、干练的内部工作汇报口吻，去掉 @人名 噪声。",
+      "4. 严格保留每条输入的短键 k（如 k0、k1），只输出合法 JSON 对象：{\"summaries\": {\"k0\": \"一句话进展\", \"k1\": \"一句话进展\"}}，不要输出任何额外解释。"
     ].join("\n");
+
+    const promptItems = briefInput.items.map((item, idx) => ({
+      k: `k${idx}`,
+      name: item.name,
+      progress: item.progress,
+      ...(item.deadline ? { deadline: item.deadline } : {}),
+      evidence: item.evidence
+    }));
 
     const userPrompt = JSON.stringify({
       scope: scopeLabel || (mode === "company" ? "全公司" : "部门"),
       today: source.safeToday,
-      items: briefInput.items
+      items: promptItems
     });
 
+    const maxTokens = Math.min(2800, Math.max(1000, promptItems.length * 110));
     const result = await callBackgroundLightLlm({
       userId: Number(actor?.id || 0),
       feature: "leadership_brief",
       systemPrompt,
       userPrompt,
       temperature: 0.15,
-      maxTokens: 1100,
-      timeoutMs: 26000,
+      maxTokens,
+      timeoutMs: 36000,
       signal
     });
 
-    const parsed = extractJsonFromText(result?.text || "");
-    const rawMap = parsed?.summaries && typeof parsed.summaries === "object"
-      ? parsed.summaries
-      : (parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {});
-
-    const allowedIds = new Set(briefInput.items.map((i) => i.id));
-    const cleanSummaries = {};
-    for (const [k, v] of Object.entries(rawMap)) {
-      if (!allowedIds.has(k)) continue;
-      const line = safeClipUnicode(normalizeAiText(String(v || ""), { stripMarkdown: true }).replace(/\s+/g, " ").trim(), 120);
-      if (line) cleanSummaries[k] = line;
+    const rawText = result?.content ?? result?.text ?? "";
+    const cleanSummaries = parseLeadershipBriefLlmOutput(rawText, briefInput.items);
+    if (!Object.keys(cleanSummaries).length) {
+      console.warn("[leadership-brief] empty parsed summaries; raw preview:", String(rawText).slice(0, 260));
+      throw Object.assign(new Error("AI 简报返回格式异常，请稍后重试"), { code: "AI_PARSE_ERROR" });
     }
 
     const updatedAt = new Date().toISOString();
     const modelUsed = String(result?.model || "");
-    if (Object.keys(cleanSummaries).length > 0) {
-      await writeBriefCacheRow({
-        cacheKey: briefInput.cacheKey,
-        fingerprint: briefInput.fingerprint,
-        summaries: cleanSummaries,
-        model: modelUsed
-      });
-    }
+    await writeBriefCacheRow({
+      cacheKey: briefInput.cacheKey,
+      fingerprint: briefInput.fingerprint,
+      summaries: cleanSummaries,
+      model: modelUsed
+    });
 
     return {
       summaries: cleanSummaries,
       briefMeta: {
         available: true,
+        hasItems: true,
         status: "ready",
         updatedAt,
         model: modelUsed

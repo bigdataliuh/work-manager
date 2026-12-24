@@ -73,7 +73,8 @@ import { escapeDingTalkMarkdown, isWithinScheduleWindow } from "../server/dingta
 import {
   applyLeadershipBriefSummaries,
   buildLeadershipBriefInput,
-  buildLeadershipDashboardPayload
+  buildLeadershipDashboardPayload,
+  parseLeadershipBriefLlmOutput
 } from "../server/leadership-repository.js";
 import { buildUserMentionMap, resolveMentionedUsers } from "../server/notification-repository.js";
 import {
@@ -777,6 +778,57 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     const xuRow = dept.members.find((m) => m.user.id === 12);
     assert.equal(xuRow.loadLevel, "risk");
     assert.equal(xuRow.loadLabel, "阻塞 1");
+
+    // parseLeadershipBriefLlmOutput maps short slot keys (k0/k1) back to arbitrary Chinese briefIds and strips Markdown
+    const slotItems = [
+      { id: "proj:100", name: "AI 视听平台专项" },
+      { id: "ws:task:江苏文创员工工作管理平台开发及优化", name: "江苏文创员工工作管理平台开发及优化" }
+    ];
+    const parsedSlots = parseLeadershipBriefLlmOutput(
+      "```json\n{\"summaries\":{\"k0\":\"**配音灰度已完成**，微信扫码等待主体盖章。\",\"k1\":\"登录页与驾驶舱已发布上线。\",\"k99\":\"忽略未知键\"}}\n```",
+      slotItems
+    );
+    assert.deepEqual(parsedSlots, {
+      "proj:100": "配音灰度已完成，微信扫码等待主体盖章。",
+      "ws:task:江苏文创员工工作管理平台开发及优化": "登录页与驾驶舱已发布上线。"
+    });
+    // Also supports array output and direct briefId fallback
+    const parsedArray = parseLeadershipBriefLlmOutput(
+      JSON.stringify([{ id: "proj:100", summary: "项目推进正常" }]),
+      slotItems
+    );
+    assert.deepEqual(parsedArray, { "proj:100": "项目推进正常" });
+
+    // Department payload exposes >8 workstreams (up to 30) so UI can expand to match summary.workstreamCount
+    const manyTasks = Array.from({ length: 12 }, (_, idx) => ({
+      workspaceUserId: 11,
+      id: `mt_${idx}`,
+      name: `独立专项任务${idx}`,
+      status: "进行中",
+      priority: "中",
+      projectId: null,
+      blocked: false,
+      deadlineMode: "none",
+      isArchived: false,
+      updatedAt: "2026-12-23T10:00:00Z"
+    }));
+    const manyDept = buildLeadershipDashboardPayload({
+      mode: "department",
+      todayKey: "2026-12-24",
+      users: users.slice(0, 1),
+      departments,
+      projects: [],
+      tasks: manyTasks,
+      dailyActions: [],
+      scopeLabel: "数智拓展",
+      departmentId: 2
+    });
+    assert.equal(manyDept.summary.workstreamCount, 12);
+    assert.equal(manyDept.workstreams.length, 12);
+
+    // Regression guard: src/sync.js must never pass a raw unstringified object literal as request body
+    const syncSrc = fs.readFileSync(path.resolve("src/sync.js"), "utf8");
+    assert.equal(/\bbody:\s*\{/.test(syncSrc), false, "src/sync.js must JSON.stringify object request bodies");
   });
 
   test("recurring task engine handles weekdays, weekly, monthly (incl. Feb clamp), skippedDays, deadline cap, and agent proposals", () => {
