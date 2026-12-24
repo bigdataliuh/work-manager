@@ -77,6 +77,7 @@ import {
   parseLeadershipBriefLlmOutput
 } from "../server/leadership-repository.js";
 import { buildUserMentionMap, resolveMentionedUsers } from "../server/notification-repository.js";
+import { mergeSingleTaskFromSnapshot } from "../server/state-repository.js";
 import {
   doesRecurrenceMatchDayServer,
   materializeRecurringPlansForTaskServer,
@@ -2006,5 +2007,53 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
       assert.equal(info.specialLabel, "", `Western holiday ${western} must not trigger special label`);
     }
     assert.equal(buildDailyCardInfo(mkDate("2026-12-25")).lines[0], "今天周五，");
+  });
+
+  test("mergeSingleTaskFromSnapshot surgically restores a deleted task without overwriting newer edits", () => {
+    const liveState = {
+      categories: ["日常任务"],
+      tasks: [
+        { id: "new_same_name", name: "南京市公共文化云", category: "日常任务", dailyActions: { "2026-12-24": [{ title: "新补的1条" }] } },
+        { id: "other_task", name: "其他后续编辑任务", category: "日常任务", dailyActions: {} }
+      ],
+      archivedTasks: []
+    };
+    const snapshotState = {
+      categories: ["日常任务", "专项"],
+      tasks: [
+        {
+          id: "deleted_orig",
+          name: "南京市公共文化云",
+          category: "专项",
+          dailyActions: {
+            "2026-12-22": [{ title: "原排期1", done: true }],
+            "2026-12-23": [{ title: "原排期2", done: false }]
+          }
+        },
+        { id: "other_task", name: "旧版内容", category: "日常任务", dailyActions: {} }
+      ],
+      archivedTasks: [
+        { id: "deleted_arch", name: "已归档旧任务", category: "日常任务", dailyActions: {} }
+      ]
+    };
+
+    const merged = mergeSingleTaskFromSnapshot(liveState, snapshotState, "deleted_orig", { preferredBucket: "tasks" });
+    assert.equal(merged.bucket, "tasks");
+    assert.equal(merged.nextState.tasks.length, 3);
+    assert.equal(merged.nextState.tasks[0].id, "deleted_orig");
+    assert.equal(Object.keys(merged.nextState.tasks[0].dailyActions).length, 2);
+    // Newer tasks & edits remain completely untouched
+    assert.equal(merged.nextState.tasks.find((t) => t.id === "new_same_name")?.name, "南京市公共文化云");
+    assert.equal(merged.nextState.tasks.find((t) => t.id === "other_task")?.name, "其他后续编辑任务");
+    assert.equal(merged.nextState.categories.includes("专项"), true);
+
+    // Restoring an archived task places it back into archivedTasks
+    const mergedArch = mergeSingleTaskFromSnapshot(liveState, snapshotState, "deleted_arch", { preferredBucket: "archivedTasks" });
+    assert.equal(mergedArch.bucket, "archivedTasks");
+    assert.equal(mergedArch.nextState.archivedTasks.length, 1);
+
+    // Guard against duplicate recovery or missing IDs
+    assert.throws(() => mergeSingleTaskFromSnapshot(liveState, snapshotState, "other_task"), /已在工作台中/);
+    assert.throws(() => mergeSingleTaskFromSnapshot(liveState, snapshotState, "nonexistent_id"), /未找到指定任务/);
   });
 });

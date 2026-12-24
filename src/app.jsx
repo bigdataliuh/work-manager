@@ -643,6 +643,7 @@ function App() {
   const [workspaceUser, setWorkspaceUser] = useState(null);
   const [impersonateEditMode, setImpersonateEditMode] = useState(false);
   const [enteredFromTeam, setEnteredFromTeam] = useState(false);
+  const [settingsDataTargetUserId, setSettingsDataTargetUserId] = useState(null);
   const [sessionNotice, setSessionNotice] = useState("");
   const [loginError, setLoginError] = useState("");
   const [loginBusy, setLoginBusy] = useState(false);
@@ -2029,6 +2030,20 @@ function App() {
                 ← 返回团队总览
               </button>
             ) : null}
+            {isSuperAdmin ? (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => {
+                  const targetId = workspaceUser?.id ? String(workspaceUser.id) : null;
+                  setSettingsDataTargetUserId(targetId);
+                  setSettingsTab("data");
+                  switchWorkspaceUser(currentUser, { targetView: "settings", silent: true });
+                }}
+              >
+                <Icon.History size={13} /> 历史快照
+              </button>
+            ) : null}
             <button
               type="button"
               className={impersonateEditMode ? "btn btn-secondary btn-sm" : "btn btn-primary btn-sm"}
@@ -2228,6 +2243,7 @@ function App() {
       tasks={data.tasks}
       archivedTasks={data.archivedTasks}
       initialTab={settingsTab}
+      initialDataTargetUserId={settingsDataTargetUserId}
       onTabChange={setSettingsTab}
       sync={sync}
       preferences={preferences}
@@ -2586,7 +2602,7 @@ function App() {
                   </div>
                 ) : null}
 
-                {canAccessTeam && adminUsers.length > 0 && view !== "team" && view !== "projects" && view !== "kb" ? (
+                {canAccessTeam && adminUsers.length > 0 && view !== "team" && view !== "projects" && view !== "kb" && view !== "settings" ? (
                   <CustomSelect
                     variant="compact"
                     value={workspaceUser?.id ? String(workspaceUser.id) : ""}

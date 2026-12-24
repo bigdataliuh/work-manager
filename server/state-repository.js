@@ -941,11 +941,100 @@ export async function getStateHistorySnapshot(userId, revision, actor = null) {
     throw Object.assign(new Error("未找到对应的历史版本"), { code: "HISTORY_NOT_FOUND" });
   }
   const row = rows[0];
+  let liveTaskIds = [];
+  try {
+    const live = await getStateRecord(userId, actor);
+    const activeIds = Array.isArray(live?.state?.tasks) ? live.state.tasks.map((t) => String(t?.id || "")).filter(Boolean) : [];
+    const archivedIds = Array.isArray(live?.state?.archivedTasks) ? live.state.archivedTasks.map((t) => String(t?.id || "")).filter(Boolean) : [];
+    liveTaskIds = [...new Set([...activeIds, ...archivedIds])];
+  } catch {
+    liveTaskIds = [];
+  }
   return {
     revision: Number(row.revision),
     createdAt: row.created_at ? new Date(row.created_at).toISOString() : null,
     actorDisplayName: row.actor_display_name || maskUsernameForActor(actor, row.actor_username || ""),
-    state: parseStoredState(row.data_json, userId)
+    state: parseStoredState(row.data_json, userId),
+    liveTaskIds
+  };
+}
+
+/**
+ * Pure helper: merge a single deleted task from a historical snapshot into current live state
+ * without overwriting any other active/archived tasks or subsequent edits.
+ */
+export function mergeSingleTaskFromSnapshot(liveState, snapshotState, taskId, { preferredBucket = "" } = {}) {
+  const cleanTaskId = String(taskId || "").trim();
+  if (!cleanTaskId) {
+    throw Object.assign(new Error("缺少要恢复的任务 ID"), { code: "INVALID_TASK" });
+  }
+  const snapTasks = Array.isArray(snapshotState?.tasks) ? snapshotState.tasks : [];
+  const snapArchived = Array.isArray(snapshotState?.archivedTasks) ? snapshotState.archivedTasks : [];
+  const liveTasks = Array.isArray(liveState?.tasks) ? liveState.tasks : [];
+  const liveArchived = Array.isArray(liveState?.archivedTasks) ? liveState.archivedTasks : [];
+
+  const searchOrder = preferredBucket === "archivedTasks"
+    ? [["archivedTasks", snapArchived], ["tasks", snapTasks]]
+    : [["tasks", snapTasks], ["archivedTasks", snapArchived]];
+
+  let foundTask = null;
+  let foundBucket = "tasks";
+  for (const [bucket, list] of searchOrder) {
+    const match = list.find((t) => String(t?.id || "") === cleanTaskId);
+    if (match) {
+      foundTask = match;
+      foundBucket = bucket;
+      break;
+    }
+  }
+  if (!foundTask) {
+    throw Object.assign(new Error("该历史快照中未找到指定任务"), { code: "TASK_NOT_FOUND_IN_HISTORY" });
+  }
+
+  const alreadyExists = [...liveTasks, ...liveArchived].some((t) => String(t?.id || "") === cleanTaskId);
+  if (alreadyExists) {
+    throw Object.assign(new Error("该任务当前已在工作台中，无需重复恢复"), { code: "TASK_ALREADY_EXISTS" });
+  }
+
+  const recoveredTask = structuredClone(foundTask);
+  const nextCategories = Array.isArray(liveState?.categories) ? [...liveState.categories] : [];
+  if (recoveredTask.category && !nextCategories.includes(recoveredTask.category)) {
+    nextCategories.push(recoveredTask.category);
+  }
+
+  const nextState = {
+    ...liveState,
+    categories: nextCategories,
+    tasks: foundBucket === "tasks" ? [recoveredTask, ...liveTasks] : [...liveTasks],
+    archivedTasks: foundBucket === "archivedTasks" ? [recoveredTask, ...liveArchived] : [...liveArchived],
+    _lastModified: Date.now()
+  };
+
+  return { nextState, recoveredTask, bucket: foundBucket };
+}
+
+export async function restoreSingleTaskFromHistory(userId, revision, taskId, { bucket = "", actorUserId = userId, actor = null } = {}) {
+  const snapshot = await getStateHistorySnapshot(userId, revision, actor);
+  const current = await getStateRecord(userId, actor);
+  const { nextState, recoveredTask, bucket: resolvedBucket } = mergeSingleTaskFromSnapshot(
+    current.state,
+    snapshot.state,
+    taskId,
+    { preferredBucket: bucket }
+  );
+
+  const saved = await saveStateRecord(userId, nextState, current.revision, {
+    actorUserId,
+    actor,
+    forceReplace: true,
+    returnHydratedState: true
+  });
+  return {
+    ...saved,
+    state: saved.state || nextState,
+    recoveredTask,
+    bucket: resolvedBucket,
+    restoredFromRevision: snapshot.revision
   };
 }
 

@@ -380,6 +380,13 @@ export async function restoreStateHistory(workspaceId, revision) {
   });
 }
 
+export async function restoreSingleTaskFromHistory(workspaceId, revision, { taskId, bucket = "" } = {}) {
+  return request(statePath(workspaceId, `/history/${encodeURIComponent(revision)}/restore-task`), {
+    method: "POST",
+    body: JSON.stringify({ taskId, bucket })
+  });
+}
+
 // ---- DingTalk Webhooks ----
 
 export async function listDingTalkWebhooks() {

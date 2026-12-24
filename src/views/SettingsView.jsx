@@ -53,6 +53,7 @@ export function SettingsView({
   tasks = [],
   archivedTasks = [],
   initialTab = null,
+  initialDataTargetUserId = null,
   onTabChange,
   sync,
   preferences,
@@ -117,8 +118,14 @@ export function SettingsView({
   const [transferKbTarget, setTransferKbTarget] = useState(null);
   const [transferToUserId, setTransferToUserId] = useState("");
   const [transferBusy, setTransferBusy] = useState(false);
-  const [dataTargetUserId, setDataTargetUserId] = useState("");
+  const [dataTargetUserId, setDataTargetUserId] = useState(() => (initialDataTargetUserId ? String(initialDataTargetUserId) : ""));
   const [exportingTargetJson, setExportingTargetJson] = useState(false);
+
+  useEffect(() => {
+    if (initialDataTargetUserId) {
+      setDataTargetUserId(String(initialDataTargetUserId));
+    }
+  }, [initialDataTargetUserId]);
 
   const tabs = useMemo(() => [
     { key: "account", label: "账号与安全", icon: <Icon.Shield size={15} /> },

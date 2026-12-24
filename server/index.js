@@ -114,6 +114,7 @@ import {
   getTeamOverview,
   listStateHistory,
   migrateLegacyStateToAdmin,
+  restoreSingleTaskFromHistory,
   restoreStateFromHistory,
   saveStateRecord,
   validateStatePayload
@@ -711,6 +712,37 @@ app.post("/api/state/history/:revision/restore", requireAuth, async (request, re
     }
     if (["INVALID_REVISION", "HISTORY_NOT_FOUND"].includes(error?.code)) {
       response.status(error.code === "HISTORY_NOT_FOUND" ? 404 : 400).json({ message: error.message });
+      return;
+    }
+    next(error);
+  }
+});
+
+app.post("/api/state/history/:revision/restore-task", requireAuth, requireSuperAdmin, async (request, response, next) => {
+  try {
+    const userId = await resolveStateUserId(request, response);
+    if (!userId) return;
+    const taskId = String(request.body?.taskId || "").trim();
+    const bucket = request.body?.bucket === "archivedTasks" ? "archivedTasks" : (request.body?.bucket === "tasks" ? "tasks" : "");
+    const restored = await restoreSingleTaskFromHistory(userId, request.params.revision, taskId, {
+      bucket,
+      actorUserId: request.user.id,
+      actor: request.user
+    });
+    const { events: _events, ...publicRestored } = restored;
+    console.warn(`[audit] user=${request.user.id} restored single task=${taskId} workspace=${userId} from revision=${request.params.revision}`);
+    response.json(publicRestored);
+  } catch (error) {
+    if (error?.code === "REVISION_CONFLICT" || error?.code === "TASK_ALREADY_EXISTS") {
+      response.status(409).json({ message: error.message, code: error.code });
+      return;
+    }
+    if (["INVALID_REVISION", "INVALID_TASK"].includes(error?.code)) {
+      response.status(400).json({ message: error.message, code: error.code });
+      return;
+    }
+    if (["HISTORY_NOT_FOUND", "TASK_NOT_FOUND_IN_HISTORY"].includes(error?.code)) {
+      response.status(404).json({ message: error.message, code: error.code });
       return;
     }
     next(error);
