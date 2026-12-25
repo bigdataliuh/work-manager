@@ -1023,8 +1023,8 @@ export function SettingsView({
               value={editOrgForm.departmentId}
               onChange={(val) => setEditOrgForm((f) => ({ ...f, departmentId: val }))}
               options={[
-                { value: "", label: "未分配部门" },
-                ...departments.map((d) => ({ value: String(d.id), label: d.name }))
+                ...(isSuperAdmin ? [{ value: "", label: "未分配部门" }] : []),
+                ...assignableDepartments.map((d) => ({ value: String(d.id), label: d.name }))
               ]}
               ariaLabel="所属部门"
             />

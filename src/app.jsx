@@ -2115,6 +2115,7 @@ function App() {
       todayKey={todayKey}
       authorName={workspaceUser?.displayName || workspaceUser?.username}
       isImpersonating={isImpersonating}
+      currentUser={currentUser}
       canAccessTeam={canAccessTeam}
       isSuperAdmin={isSuperAdmin}
       departments={departments}

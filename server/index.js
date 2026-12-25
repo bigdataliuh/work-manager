@@ -973,6 +973,11 @@ app.get("/api/team/report", requireAuth, async (request, response, next) => {
     let scopeLabel = isSuperAdmin(request.user) ? "全公司" : (request.user.departmentName || "本部门");
     const deptId = Number(request.query.departmentId || 0);
     if (Number.isInteger(deptId) && deptId > 0) {
+      const allowedDeptIds = await resolveAllowedDepartmentIds(request.user);
+      if (allowedDeptIds && !allowedDeptIds.has(deptId)) {
+        response.status(403).json({ message: "无权查看该部门的工作汇总" });
+        return;
+      }
       const subtree = await getDepartmentSubtreeIds(deptId);
       visible = visible.filter((u) => u.departmentId && subtree.has(Number(u.departmentId)));
       const depts = await listDepartments();

@@ -204,6 +204,7 @@ export function ReportView({
   todayKey,
   authorName,
   isImpersonating = false,
+  currentUser = null,
   canAccessTeam,
   isSuperAdmin,
   departments = [],
@@ -335,6 +336,31 @@ export function ReportView({
       .catch(() => {});
     return () => { active = false; };
   }, []);
+
+  const managedDepartments = useMemo(() => {
+    if (isSuperAdmin || !currentUser?.departmentId) return departments;
+    const allowed = new Set([Number(currentUser.departmentId)]);
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const d of departments || []) {
+        const id = Number(d.id);
+        const pid = d.parentId ? Number(d.parentId) : null;
+        if (pid && allowed.has(pid) && !allowed.has(id)) {
+          allowed.add(id);
+          changed = true;
+        }
+      }
+    }
+    return (departments || []).filter((d) => allowed.has(Number(d.id)));
+  }, [isSuperAdmin, currentUser?.departmentId, departments]);
+
+  useEffect(() => {
+    if (!departmentId || isSuperAdmin || !managedDepartments.length) return;
+    if (!managedDepartments.some((d) => String(d.id) === String(departmentId))) {
+      setDepartmentId("");
+    }
+  }, [departmentId, isSuperAdmin, managedDepartments]);
 
   const weekStart = selectedMonday;
   const weekEnd = useMemo(() => shiftDayKey(selectedMonday, 6), [selectedMonday]);
@@ -1022,18 +1048,24 @@ export function ReportView({
                   </div>
                 ) : null}
 
-                {scope === "department" && canAccessTeam && departments.length > 0 ? (
-                  <CustomSelect
-                    variant="compact"
-                    style={{ minWidth: 150, maxWidth: 200 }}
-                    value={departmentId}
-                    onChange={setDepartmentId}
-                    options={[
-                      { value: "", label: isSuperAdmin ? "全公司汇总" : "全部管辖部门" },
-                      ...departments.map((d) => ({ value: String(d.id), label: d.name }))
-                    ]}
-                    ariaLabel="选择部门"
-                  />
+                {scope === "department" && canAccessTeam && managedDepartments.length > 0 ? (
+                  (isSuperAdmin || managedDepartments.length > 1) ? (
+                    <CustomSelect
+                      variant="compact"
+                      style={{ minWidth: 150, maxWidth: 200 }}
+                      value={departmentId}
+                      onChange={setDepartmentId}
+                      options={[
+                        { value: "", label: isSuperAdmin ? "全公司汇总" : "全部管辖部门" },
+                        ...managedDepartments.map((d) => ({ value: String(d.id), label: d.name }))
+                      ]}
+                      ariaLabel="选择部门"
+                    />
+                  ) : (
+                    <span className="badge badge-neutral" style={{ height: 32, padding: "0 11px", fontSize: 12.5 }}>
+                      {managedDepartments[0].name}
+                    </span>
+                  )
                 ) : null}
 
                 {scope === "project" && projects.length > 0 ? (
