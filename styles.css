@@ -15190,6 +15190,13 @@ textarea:focus-visible,
     align-items: stretch;
   }
 
+  .report-doc-heading {
+    width: 100%;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 8px;
+  }
+
   .report-doc-actions {
     width: 100%;
   }
@@ -15197,6 +15204,47 @@ textarea:focus-visible,
   .report-doc-actions .report-action-btn {
     flex: 1 1 auto;
     min-height: 36px;
+  }
+
+  .report-ai-banner {
+    padding: 9px 13px;
+  }
+
+  .report-ai-banner-controls {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 1px;
+  }
+
+  .report-ai-banner-controls::-webkit-scrollbar,
+  .report-month-week-tabs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .report-ai-banner-controls > * {
+    flex-shrink: 0;
+  }
+
+  .report-month-weekbar {
+    padding: 8px 12px;
+    gap: 8px;
+  }
+
+  .report-month-week-tabs {
+    width: 100%;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .report-month-week-tab {
+    flex-shrink: 0;
+  }
+
+  .report-month-week-grid {
+    grid-template-columns: 1fr;
   }
 
   .report-subbar {
@@ -15305,6 +15353,7 @@ textarea:focus-visible,
   }
 
   .mob-report-field {
+    --row-bg: var(--surface-subtle);
     display: flex;
     flex-direction: column;
     gap: 3px;
@@ -15317,6 +15366,7 @@ textarea:focus-visible,
   }
 
   .mob-report-editable {
+    margin: 0;
     padding: 7px 9px;
     border-radius: 8px;
     background: var(--surface-subtle);
@@ -15342,6 +15392,7 @@ textarea:focus-visible,
   }
 
   .mob-report-week-pair {
+    --row-bg: var(--surface);
     display: flex;
     flex-direction: column;
     gap: 6px;

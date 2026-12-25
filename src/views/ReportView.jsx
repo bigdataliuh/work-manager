@@ -1774,6 +1774,7 @@ export function ReportView({
                                 <div className="mob-report-field-label">工作内容及结果要求</div>
                                 <EditableCell
                                   className="mob-report-editable"
+                                  collapsible
                                   placeholder="补充结果要求…"
                                   value={cellVal(row, "deliverables", row.deliverables)}
                                   onChange={(val) => handleCellChange(row.id, "deliverables", val)}
@@ -1791,6 +1792,7 @@ export function ReportView({
                                         <span className="mob-report-mini-tag">计划</span>
                                         <EditableCell
                                           className="mob-report-editable"
+                                          collapsible
                                           value={wp}
                                           onChange={(val) => handleCellChange(row.id, `w${wi}p`, val)}
                                         />
@@ -1799,6 +1801,7 @@ export function ReportView({
                                         <span className="mob-report-mini-tag">完成</span>
                                         <EditableCell
                                           className="mob-report-editable"
+                                          collapsible
                                           value={wd}
                                           onChange={(val) => handleCellChange(row.id, `w${wi}d`, val)}
                                         />
@@ -1825,6 +1828,7 @@ export function ReportView({
                                 </div>
                                 <EditableCell
                                   className="mob-report-editable"
+                                  collapsible
                                   placeholder="填写进展…"
                                   value={cellVal(row, "progress", row.progressText)}
                                   onChange={(val) => handleCellChange(row.id, "progress", val)}
@@ -1836,12 +1840,13 @@ export function ReportView({
                                 </div>
                                 <EditableCell
                                   className="mob-report-editable"
+                                  collapsible
                                   placeholder="填写下阶段计划…"
                                   value={cellVal(row, "next", row.nextText)}
                                   onChange={(val) => handleCellChange(row.id, "next", val)}
                                 />
                               </div>
-                              {(row.risk || editedCells[row.id]?.risk) ? (
+                              {(row.risk || editedCells[`${row.id}::risk`]) ? (
                                 <div className="mob-report-field">
                                   <div className="mob-report-field-label">状态 / 风险备注</div>
                                   <EditableCell
@@ -1856,7 +1861,7 @@ export function ReportView({
                         </article>
                       ))}
                     </div>
-                    <div className="report-text-footer tabular">
+                    <div className="report-excel-footer tabular">
                       <span>点文字可直接编辑，复制与导出保留修改</span>
                       <span>共 {rows.length} 项</span>
                     </div>
