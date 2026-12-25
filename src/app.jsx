@@ -1995,7 +1995,6 @@ function App() {
     );
   }
 
-  const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
   const liveTaskDrawerTask = taskDrawer.open && taskDrawer.mode === "edit" && taskDrawer.taskId
     ? (data.tasks.find((t) => t.id === taskDrawer.taskId) || taskDrawer.task)
     : taskDrawer.task;
@@ -2006,12 +2005,6 @@ function App() {
 
   const banners = (
     <>
-      {isWeChat ? (
-        <div className="context-banner wechat">
-          <div className="context-banner-left">请在外部浏览器中打开（点右上角 ··· → 在浏览器打开），确保数据同步稳定</div>
-        </div>
-      ) : null}
-
       {isImpersonating ? (
         <div className="context-banner impersonating">
           <div className="context-banner-left">

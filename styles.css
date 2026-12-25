@@ -1889,12 +1889,6 @@ textarea:focus-visible,
   color: var(--danger-text);
 }
 
-.context-banner.wechat {
-  background: #07c160;
-  color: #fff;
-  border-bottom: none;
-}
-
 .context-banner-left {
   display: flex;
   align-items: center;
