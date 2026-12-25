@@ -1008,7 +1008,7 @@ export function MobileShell({
                           {isEditing ? (
                             <input
                               className="field-input"
-                              style={{ height: 34, padding: "0 10px", fontSize: 15 }}
+                              style={{ height: 34, padding: "0 10px", fontSize: 16 }}
                               value={editingInboxText}
                               autoFocus
                               onChange={(e) => setEditingInboxText(e.target.value)}

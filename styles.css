@@ -12987,6 +12987,9 @@ textarea:focus-visible,
 }
 
 @media (max-width: 860px) {
+  .auth-input {
+    font-size: 16px;
+  }
   .auth-panel {
     padding: max(14px, env(safe-area-inset-top)) 16px calc(20px + env(safe-area-inset-bottom));
     justify-content: flex-start;
@@ -13410,6 +13413,15 @@ textarea:focus-visible,
   html,
   body {
     -webkit-tap-highlight-color: transparent;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  /* Prevent iOS Safari / WeChat WKWebView auto-zoom on focus across all editable controls */
+  input,
+  textarea,
+  select,
+  [contenteditable="true"] {
+    font-size: 16px !important;
   }
 
   .drawer-grab-handle {
