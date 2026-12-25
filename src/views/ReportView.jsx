@@ -1193,114 +1193,9 @@ export function ReportView({
                     className={`segmented-item ${viewMode === "text" ? "active" : ""}`}
                     onClick={() => setViewMode("text")}
                   >
-                    <Icon.FileText size={13} /> 纯文本 / 群发
+                    <Icon.FileText size={13} /> 纯文本
                   </button>
                 </div>
-              </div>
-            </div>
-
-            {/* Quiet Stats & Primary Output Actions Strip (never causes Row 1 wrap or jump) */}
-            <div className="report-fact-strip tabular">
-              <div className="report-fact-left">
-                {remoteLoading ? (
-                  <span className="badge badge-active">汇总加载中…</span>
-                ) : (
-                  <>
-                    <span className="report-stat-chip">
-                      输出 <strong>{rows.length}</strong> 行
-                      {mergedProjectCount > 0 ? `（含 ${mergedProjectCount} 个合并项目）` : ""}
-                    </span>
-                    <span className="report-stat-chip">
-                      已完成 <strong style={{ color: "var(--success-text)" }}>{summaryStats.doneCount}</strong>
-                    </span>
-                    <span className="report-stat-chip">
-                      推进中 <strong style={{ color: "var(--accent)" }}>{summaryStats.inProgressCount}</strong>
-                    </span>
-                    <span className="report-stat-chip">
-                      下阶段计划 <strong>{summaryStats.nextPlanCount}</strong>
-                    </span>
-                    {summaryStats.riskCount > 0 ? (
-                      <span className="report-stat-chip">
-                        需关注 <strong style={{ color: "var(--danger-text)" }}>{summaryStats.riskCount}</strong>
-                      </span>
-                    ) : null}
-                  </>
-                )}
-              </div>
-
-              <div className="report-fact-right">
-                <button
-                  type="button"
-                  className="btn btn-secondary report-action-btn"
-                  onClick={() => setSidebarOpen((v) => !v)}
-                >
-                  <Icon.PanelLeft size={13} />
-                  {sidebarOpen ? "收起事项栏" : `筛选事项 (${selectedIds.size}/${source.items.length})`}
-                </button>
-
-                <span className="report-fact-divider" aria-hidden="true" />
-
-                {viewMode === "excel" ? (
-                  <>
-                    <button
-                      type="button"
-                      className="btn btn-secondary report-action-btn"
-                      disabled={remoteLoading || aiBusy || !rows.length}
-                      onClick={handleCopyTable}
-                    >
-                      {copied ? <Icon.Check size={14} /> : <Icon.Copy size={14} />}
-                      {copied ? "已复制表格" : "复制粘贴到 WPS"}
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-primary report-action-btn"
-                      disabled={remoteLoading || aiBusy || !rows.length}
-                      onClick={handleExportXlsx}
-                    >
-                      <Icon.Download size={14} /> 导出 Excel
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    {webhooks.length > 0 ? (
-                      <div className="report-dingtalk-group">
-                        <CustomSelect
-                          variant="sm"
-                          style={{ maxWidth: 180 }}
-                          value={selectedWebhookId}
-                          onChange={(val) => {
-                            setSelectedWebhookId(val);
-                            setWebhookManualPicked(true);
-                          }}
-                          placeholder="选择目标钉钉群…"
-                          options={webhooks.map((w) => ({
-                            value: String(w.id),
-                            label: w.name,
-                            sub: WEBHOOK_SCOPE_LABEL[w.scopeType] || w.scopeType
-                          }))}
-                          ariaLabel="选择钉钉群机器人"
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-secondary report-action-btn"
-                          disabled={pushBusy || remoteLoading || aiBusy || !selectedWebhookId || !displayedText.trim()}
-                          onClick={handlePushDingTalk}
-                        >
-                          <Icon.Send size={13} /> {pushBusy ? "推送中…" : "推钉钉群"}
-                        </button>
-                      </div>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="btn btn-primary report-action-btn"
-                      disabled={remoteLoading || aiBusy || !displayedText.trim()}
-                      onClick={handleCopyText}
-                    >
-                      {copied ? <Icon.Check size={14} /> : <Icon.Copy size={14} />}
-                      {copied ? "已复制" : "一键复制"}
-                    </button>
-                  </>
-                )}
               </div>
             </div>
           </div>
@@ -1314,17 +1209,28 @@ export function ReportView({
                     <span style={{ fontSize: 13, fontWeight: 600, color: "var(--ink-primary)" }}>汇报事项</span>
                     <span className="badge badge-active tabular">{selectedIds.size}/{source.items.length}</span>
                   </div>
-                  {source.items.length > 0 ? (
-                    <div className="report-picker-actions">
-                      <button type="button" className="report-picker-link" onClick={handleSelectAll}>全选</button>
-                      {pickerGroups.inbox.length > 0 ? (
-                        <>
-                          <span style={{ color: "var(--border-strong)" }}>|</span>
-                          <button type="button" className="report-picker-link muted" onClick={handleSelectCoreOnly}>仅重点</button>
-                        </>
-                      ) : null}
-                    </div>
-                  ) : null}
+                  <div className="report-picker-actions">
+                    {source.items.length > 0 ? (
+                      <>
+                        <button type="button" className="report-picker-link" onClick={handleSelectAll}>全选</button>
+                        {pickerGroups.inbox.length > 0 ? (
+                          <>
+                            <span style={{ color: "var(--border-strong)" }}>|</span>
+                            <button type="button" className="report-picker-link muted" onClick={handleSelectCoreOnly}>仅重点</button>
+                          </>
+                        ) : null}
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-icon btn-sm report-picker-collapse-btn"
+                      data-tooltip="收起事项栏"
+                      aria-label="收起事项栏"
+                      onClick={() => setSidebarOpen(false)}
+                    >
+                      <Icon.PanelLeft size={14} />
+                    </button>
+                  </div>
                 </div>
 
                 <div className="report-picker-body">
@@ -1408,17 +1314,122 @@ export function ReportView({
 
             {/* Right Main Output Panel */}
             <div className="card report-main-card">
-              {/* Dedicated Document Title Row (never truncated, never collides with controls) */}
+              {/* Unified Document Header: Title + Quiet Stats on Left, Output Actions on Right */}
               <div className="report-doc-header">
-                <span className="report-doc-title">{reportTitle}</span>
-                {hasManualEdits ? (
-                  <button type="button" className="btn btn-ghost btn-sm" onClick={handleResetEdits}>
-                    <Icon.RotateCcw size={13} /> 还原汇总
-                  </button>
-                ) : null}
+                <div className="report-doc-heading">
+                  {!sidebarOpen ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary report-action-btn"
+                      onClick={() => setSidebarOpen(true)}
+                    >
+                      <Icon.PanelLeft size={13} />
+                      筛选事项 ({selectedIds.size}/{source.items.length})
+                    </button>
+                  ) : null}
+                  <div className="report-doc-title-block">
+                    <span className="report-doc-title">{reportTitle}</span>
+                    <div className="report-doc-stats tabular">
+                      {remoteLoading ? (
+                        <span>汇总加载中…</span>
+                      ) : (
+                        <>
+                          <span>
+                            {rows.length} 行{mergedProjectCount > 0 ? `（含 ${mergedProjectCount} 个合并项目）` : ""}
+                          </span>
+                          <span>已完成 <strong style={{ color: "var(--success-text)" }}>{summaryStats.doneCount}</strong></span>
+                          <span>推进中 <strong style={{ color: "var(--accent)" }}>{summaryStats.inProgressCount}</strong></span>
+                          {summaryStats.nextPlanCount > 0 ? (
+                            <span>下阶段 <strong>{summaryStats.nextPlanCount}</strong></span>
+                          ) : null}
+                          {summaryStats.riskCount > 0 ? (
+                            <span>需关注 <strong style={{ color: "var(--danger-text)" }}>{summaryStats.riskCount}</strong></span>
+                          ) : null}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="report-doc-actions">
+                  {!hasActiveAi ? (
+                    <button
+                      type="button"
+                      className={`btn btn-ai report-action-btn ${aiBusy ? "is-ai-working" : ""}`}
+                      disabled={aiBusy || remoteLoading || !rows.length}
+                      onClick={() => handleAiPolish("")}
+                    >
+                      {aiBusy ? <span className="report-ai-spinner sm" aria-hidden="true" /> : <Icon.Sparkles size={13} />}
+                      {aiBusy ? "提炼中…" : (viewMode === "excel" ? "AI 提炼" : "AI 润色")}
+                    </button>
+                  ) : null}
+
+                  {viewMode === "excel" ? (
+                    <>
+                      <button
+                        type="button"
+                        className="btn btn-secondary report-action-btn"
+                        data-tooltip="复制到剪贴板，打开 WPS / Excel 按 Ctrl+V 直接分列粘贴"
+                        disabled={remoteLoading || aiBusy || !rows.length}
+                        onClick={handleCopyTable}
+                      >
+                        {copied ? <Icon.Check size={13} /> : <Icon.Copy size={13} />}
+                        {copied ? "已复制" : "复制 WPS"}
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-primary report-action-btn"
+                        disabled={remoteLoading || aiBusy || !rows.length}
+                        onClick={handleExportXlsx}
+                      >
+                        <Icon.Download size={13} /> 导出 Excel
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      {webhooks.length > 0 ? (
+                        <div className="report-dingtalk-group">
+                          <CustomSelect
+                            variant="sm"
+                            style={{ maxWidth: 168 }}
+                            value={selectedWebhookId}
+                            onChange={(val) => {
+                              setSelectedWebhookId(val);
+                              setWebhookManualPicked(true);
+                            }}
+                            placeholder="选择钉钉群…"
+                            options={webhooks.map((w) => ({
+                              value: String(w.id),
+                              label: w.name,
+                              sub: WEBHOOK_SCOPE_LABEL[w.scopeType] || w.scopeType
+                            }))}
+                            ariaLabel="选择钉钉群机器人"
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-secondary report-action-btn"
+                            disabled={pushBusy || remoteLoading || aiBusy || !selectedWebhookId || !displayedText.trim()}
+                            onClick={handlePushDingTalk}
+                          >
+                            <Icon.Send size={13} /> {pushBusy ? "推送中…" : "推钉钉"}
+                          </button>
+                        </div>
+                      ) : null}
+                      <button
+                        type="button"
+                        className="btn btn-primary report-action-btn"
+                        disabled={remoteLoading || aiBusy || !displayedText.trim()}
+                        onClick={handleCopyText}
+                      >
+                        {copied ? <Icon.Check size={13} /> : <Icon.Copy size={13} />}
+                        {copied ? "已复制" : "一键复制"}
+                      </button>
+                    </>
+                  )}
+                </div>
               </div>
 
-              {/* Clean Single-Row Options & AI Controls Bar */}
+              {/* Slim View Options Strip (lightweight switches + quiet inline links only) */}
               <div className="report-subbar">
                 <div className="report-subbar-left">
                   {scope !== "project" ? (
@@ -1476,16 +1487,6 @@ export function ReportView({
                     </div>
                   ) : null}
 
-                  {viewMode === "excel" && !isMonthlyAssessment && !isMobile && hasLongStandardCells ? (
-                    <button
-                      type="button"
-                      className="btn btn-secondary report-subbar-btn"
-                      onClick={() => setExpandAllRows((v) => !v)}
-                    >
-                      {expandAllRows ? "折叠长内容" : "展开全部内容"}
-                    </button>
-                  ) : null}
-
                   {viewMode === "text" ? (
                     <div className="segmented" role="tablist" aria-label="汇报口径">
                       {[
@@ -1512,64 +1513,20 @@ export function ReportView({
                 </div>
 
                 <div className="report-subbar-right">
-                  {hasActiveAi ? (
-                    <>
-                      <div className="segmented" role="tablist" aria-label="对比原稿与 AI 版本">
-                        <button
-                          type="button"
-                          disabled={aiBusy}
-                          className={`segmented-item ${!showAiVersion ? "active" : ""}`}
-                          onClick={() => {
-                            setShowAiVersion(false);
-                            setEditedText(null);
-                          }}
-                        >
-                          原始汇总
-                        </button>
-                        <button
-                          type="button"
-                          disabled={aiBusy}
-                          className={`segmented-item ${showAiVersion ? "active" : ""}`}
-                          onClick={() => {
-                            setShowAiVersion(true);
-                            setEditedText(null);
-                          }}
-                        >
-                          AI 提炼版
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        className={`btn report-subbar-btn ${aiBusy && aiPendingRefine === "compact" ? "btn-ai is-ai-working" : (currentAiRefine === "compact" ? "btn-primary" : "btn-secondary")}`}
-                        disabled={aiBusy || remoteLoading}
-                        onClick={() => handleAiPolish(currentAiRefine === "compact" ? "" : "compact")}
-                      >
-                        {aiBusy && aiPendingRefine === "compact" ? <span className="report-ai-spinner sm" aria-hidden="true" /> : null}
-                        更精简
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn report-subbar-btn ${aiBusy && aiPendingRefine === "result" ? "btn-ai is-ai-working" : (currentAiRefine === "result" ? "btn-primary" : "btn-secondary")}`}
-                        disabled={aiBusy || remoteLoading}
-                        onClick={() => handleAiPolish(currentAiRefine === "result" ? "" : "result")}
-                      >
-                        {aiBusy && aiPendingRefine === "result" ? <span className="report-ai-spinner sm" aria-hidden="true" /> : null}
-                        突出成果
-                      </button>
-                    </>
-                  ) : (
+                  {viewMode === "excel" && !isMonthlyAssessment && !isMobile && hasLongStandardCells ? (
                     <button
                       type="button"
-                      className={`btn btn-ai report-subbar-btn ${aiBusy ? "is-ai-working" : ""}`}
-                      disabled={aiBusy || remoteLoading || !rows.length}
-                      onClick={() => handleAiPolish("")}
+                      className="report-picker-link muted"
+                      onClick={() => setExpandAllRows((v) => !v)}
                     >
-                      {aiBusy ? <span className="report-ai-spinner sm" aria-hidden="true" /> : <Icon.Sparkles size={13} />}
-                      {aiBusy
-                        ? "AI 提炼中…"
-                        : (viewMode === "excel" ? "AI 提炼填入表格" : "AI 一键润色")}
+                      {expandAllRows ? "折叠长内容" : "全部展开"}
                     </button>
-                  )}
+                  ) : null}
+                  {hasManualEdits ? (
+                    <button type="button" className="report-picker-link" onClick={handleResetEdits}>
+                      还原汇总
+                    </button>
+                  ) : null}
                 </div>
               </div>
 
@@ -1609,27 +1566,71 @@ export function ReportView({
                     <div className="report-ai-progress-bar" />
                   </div>
                 </div>
-              ) : hasActiveAi && showAiVersion ? (
+              ) : hasActiveAi ? (
                 <div className="report-ai-banner">
                   <div className="report-ai-banner-top">
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6, color: "var(--accent)", fontWeight: 600 }}>
                       <Icon.Sparkles size={13} />
-                      {viewMode === "excel"
-                        ? (aiTableResult?.summary || "AI 已完成表格提炼去重")
-                        : "AI 已完成润色与复盘提炼"}
+                      {showAiVersion
+                        ? (viewMode === "excel"
+                            ? (aiTableResult?.summary || "AI 已完成表格提炼去重")
+                            : "AI 已完成润色与复盘提炼")
+                        : "当前显示原始汇总（可切回 AI 提炼版）"}
                     </span>
-                    {viewMode === "text" && (aiTextResult?.highlights?.length || aiTextResult?.risks?.length || aiTextResult?.nextSuggestions?.length) ? (
+                    <div className="report-ai-banner-controls">
+                      <div className="segmented" role="tablist" aria-label="对比原稿与 AI 版本">
+                        <button
+                          type="button"
+                          disabled={aiBusy}
+                          className={`segmented-item ${!showAiVersion ? "active" : ""}`}
+                          onClick={() => {
+                            setShowAiVersion(false);
+                            setEditedText(null);
+                          }}
+                        >
+                          原始汇总
+                        </button>
+                        <button
+                          type="button"
+                          disabled={aiBusy}
+                          className={`segmented-item ${showAiVersion ? "active" : ""}`}
+                          onClick={() => {
+                            setShowAiVersion(true);
+                            setEditedText(null);
+                          }}
+                        >
+                          AI 提炼版
+                        </button>
+                      </div>
                       <button
                         type="button"
-                        className="report-picker-link"
-                        onClick={() => setInsightsExpanded((v) => !v)}
+                        className={`btn btn-sm report-month-action-btn ${currentAiRefine === "compact" ? "btn-primary" : "btn-secondary"}`}
+                        disabled={aiBusy || remoteLoading}
+                        onClick={() => handleAiPolish(currentAiRefine === "compact" ? "" : "compact")}
                       >
-                        {insightsExpanded ? "收起复盘要点" : "查看 AI 复盘要点"}
+                        更精简
                       </button>
-                    ) : null}
+                      <button
+                        type="button"
+                        className={`btn btn-sm report-month-action-btn ${currentAiRefine === "result" ? "btn-primary" : "btn-secondary"}`}
+                        disabled={aiBusy || remoteLoading}
+                        onClick={() => handleAiPolish(currentAiRefine === "result" ? "" : "result")}
+                      >
+                        突出成果
+                      </button>
+                      {showAiVersion && viewMode === "text" && (aiTextResult?.highlights?.length || aiTextResult?.risks?.length || aiTextResult?.nextSuggestions?.length) ? (
+                        <button
+                          type="button"
+                          className="report-picker-link"
+                          onClick={() => setInsightsExpanded((v) => !v)}
+                        >
+                          {insightsExpanded ? "收起复盘" : "复盘要点"}
+                        </button>
+                      ) : null}
+                    </div>
                   </div>
 
-                  {viewMode === "text" && insightsExpanded && aiTextResult ? (
+                  {showAiVersion && viewMode === "text" && insightsExpanded && aiTextResult ? (
                     <div className="report-ai-insights-grid">
                       {aiTextResult.highlights?.length ? (
                         <div>
@@ -1863,10 +1864,10 @@ export function ReportView({
                         {activeMonthlyWeekIdx === null ? (
                           <button
                             type="button"
-                            className="btn btn-secondary btn-sm report-month-action-btn"
+                            className="report-picker-link muted"
                             onClick={handleToggleExpandAllMonthlyRows}
                           >
-                            {allMonthlyRowsExpanded ? "全部收起明细" : "展开全部明细"}
+                            {allMonthlyRowsExpanded ? "全部收起" : "全部展开"}
                           </button>
                         ) : (
                           <>
@@ -1880,10 +1881,10 @@ export function ReportView({
                             {hasLongMonthlyWeekCells ? (
                               <button
                                 type="button"
-                                className="btn btn-secondary btn-sm report-month-action-btn"
+                                className="report-picker-link muted"
                                 onClick={() => setExpandAllRows((v) => !v)}
                               >
-                                {expandAllRows ? "折叠长内容" : "展开全部内容"}
+                                {expandAllRows ? "折叠长内容" : "全部展开"}
                               </button>
                             ) : null}
                           </>

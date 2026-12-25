@@ -3283,10 +3283,10 @@ textarea:focus-visible,
 }
 
 .report-topbar-card {
-  padding: 12px 16px;
+  padding: 10px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
 }
 
 .report-topbar-row {
@@ -3588,23 +3588,67 @@ textarea:focus-visible,
   overflow: hidden;
 }
 
+.report-picker-collapse-btn {
+  width: 24px;
+  height: 24px;
+  margin-left: 2px;
+  color: var(--ink-muted);
+}
+
 .report-doc-header {
-  padding: 11px 16px 8px;
+  padding: 12px 16px 10px;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
+  gap: 10px 14px;
+}
+
+.report-doc-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 10px;
+  min-width: 0;
+}
+
+.report-doc-title-block {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .report-doc-title {
-  font-size: 14px;
+  font-size: 14.5px;
   font-weight: 600;
   color: var(--ink-primary);
-  line-height: 1.4;
+  line-height: 1.35;
+}
+
+.report-doc-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  font-size: 12px;
+  color: var(--ink-muted);
+}
+
+.report-doc-stats strong {
+  font-weight: 600;
+}
+
+.report-doc-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
 }
 
 .report-subbar {
-  padding: 0 16px 11px;
+  padding: 0 16px 10px;
   border-bottom: 1px solid var(--border-subtle);
   display: flex;
   flex-wrap: wrap;
@@ -3618,8 +3662,15 @@ textarea:focus-visible,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   min-width: 0;
+}
+
+.report-ai-banner-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
 }
 
 .report-subbar-btn {
@@ -15129,7 +15180,17 @@ textarea:focus-visible,
   }
 
   .report-doc-header {
-    padding: 12px 13px 8px;
+    padding: 12px 13px 10px;
+    align-items: stretch;
+  }
+
+  .report-doc-actions {
+    width: 100%;
+  }
+
+  .report-doc-actions .report-action-btn {
+    flex: 1 1 auto;
+    min-height: 36px;
   }
 
   .report-subbar {
