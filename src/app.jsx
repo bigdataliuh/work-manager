@@ -2314,15 +2314,24 @@ function App() {
           currentUser={currentUser}
           workspaceUser={workspaceUser}
           isAdmin={canAccessTeam}
+          isSuperAdmin={isSuperAdmin}
+          isDeptManager={isDeptManager}
+          isImpersonating={isImpersonating}
           canAccessTeam={canAccessTeam}
           readOnly={isReadOnlyWorkspace}
           adminUsers={adminUsers}
           projects={projects}
+          collabTasks={collabTasks}
+          mentionUsers={mentionUsers}
+          notifications={notifications}
+          preferences={preferences}
           view={view}
           setView={navigateToView}
           data={data}
           filteredTasks={filteredTasks}
           todayKey={todayKey}
+          weekStart={currentWeekStart}
+          weekEnd={currentWeekEnd}
           mobileDay={mobileDay}
           setMobileDay={setMobileDay}
           filterCat={filterCat}
@@ -2337,9 +2346,16 @@ function App() {
             if (!isReadOnlyWorkspace) setTaskDrawer({ open: true, mode: "create", taskId: null, task: null });
           }}
           onOpenTask={handleOpenTask}
+          onOpenCollabTask={(target) => setCollabDrawer({ open: true, target })}
           onOpenPlanDrawer={handleOpenPlanDrawer}
           onToggleItemDone={handleToggleItemDone}
           onQuickAddPlan={handleQuickAddPlan}
+          onQuickUpdateTask={(updated, toastMsg) => {
+            if (isReadOnlyWorkspace) return;
+            dispatch({ type: "updateTask", task: updated });
+            if (toastMsg) pushToast(toastMsg, "success", { onUndo: makeBoundUndo() });
+          }}
+          onArchiveTask={handleArchiveTask}
           onAddInboxItem={(text, day) => {
             if (isReadOnlyWorkspace) return;
             dispatch({ type: "addInboxItem", text, day });
@@ -2354,6 +2370,11 @@ function App() {
             dispatch({ type: "editInboxItem", id, text });
             pushToast("今日小事已更新", "success", { onUndo: makeBoundUndo() });
           }}
+          onClearCompletedInbox={() => {
+            if (isReadOnlyWorkspace) return;
+            dispatch({ type: "clearCompletedInbox" });
+            pushToast("已清理已完成今日小事", "success", { onUndo: makeBoundUndo() });
+          }}
           onDeleteInboxItem={(id) => {
             if (isReadOnlyWorkspace) return;
             dispatch({ type: "deleteInboxItem", id });
@@ -2364,9 +2385,20 @@ function App() {
             dispatch({ type: "convertInboxToTask", id: item.id, day: todayKey });
             pushToast("已升级为正式任务并加入今日计划", "success", { onUndo: makeBoundUndo() });
           }}
+          onDeferItemToDay={handleDeferItemToDay}
+          onUpdateDeferralStatus={handleUpdateDeferralStatus}
           onCarryOverAll={handleCarryOverAll}
+          onJumpToNotification={handleJumpToNotification}
+          onCompleteNotification={handleCompleteNotification}
+          onGoToReport={() => {
+            setReportTarget({ scope: "personal", mode: "daily", departmentId: null, projectId: null });
+            setView("report");
+          }}
           onSwitchWorkspace={(u) => switchWorkspaceUser(u, { targetView: u?.id === currentUser?.id ? "today" : "week" })}
+          onReturnOwnWorkspace={() => switchWorkspaceUser(currentUser, { targetView: "today" })}
           onLoadSample={handleLoadSample}
+          onLogout={handleLogout}
+          onToast={pushToast}
           renderProjects={renderProjects}
           renderReport={renderReport}
           renderKnowledge={renderKnowledge}

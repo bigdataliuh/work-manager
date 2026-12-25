@@ -15,6 +15,7 @@ import { MentionInput } from "../components/MentionInput.jsx";
 import { MentionPicker } from "../components/MentionPicker.jsx";
 import { Avatar, DeadlineChip, EmptyState, Modal, PriorityBadge, StatusBadge } from "../components/UI.jsx";
 import { appendUserMention, findMentionedUsers, getMentionLabel, groupUsersByDepartment, rankMentionCandidates, removeUserMention } from "../mentions.js";
+import { useIsMobile } from "../useIsMobile.js";
 
 const PROJECT_COLORS = ["#2563EB", "#0F766E", "#7C3AED", "#D97706", "#DC2626", "#0284C7", "#059669", "#DB2777"];
 const KANBAN_MOVE_OPTIONS = [
@@ -57,7 +58,10 @@ export function ProjectsView({
   const [board, setBoard] = useState(null);
   const [loading, setLoading] = useState(false);
   const boardReqIdRef = useRef(0);
+  const isMobile = useIsMobile(768);
   const [boardMode, setBoardMode] = useState("kanban"); // "kanban" | "list"
+  const [mobileKanbanCol, setMobileKanbanCol] = useState("进行中");
+  const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState("all"); // all | active | blocked | done
   const [memberFilter, setMemberFilter] = useState("all");
   const [priorityFilter, setPriorityFilter] = useState("all");
@@ -422,7 +426,15 @@ export function ProjectsView({
   }, [mentionUsers, memberSearch, memberDeptFilter, memberDeptGroups, currentUser?.departmentId]);
 
   const activeMembers = activeProject?.members || [];
-  const visibleMembers = showAllMembers ? activeMembers : activeMembers.slice(0, 8);
+  const visibleMembers = showAllMembers ? activeMembers : activeMembers.slice(0, isMobile ? 4 : 8);
+  const activeBoardFilterCount = (boardSearch.trim() ? 1 : 0)
+    + (onlyOverdue ? 1 : 0)
+    + (onlyBlocked && boardMode === "kanban" ? 1 : 0)
+    + (priorityFilter !== "all" ? 1 : 0)
+    + (memberFilter !== "all" ? 1 : 0);
+  const visibleKanbanColumns = isMobile
+    ? kanbanColumns.filter((col) => col.key === mobileKanbanCol)
+    : kanbanColumns;
 
   return (
     <div className="stage-scroll">
@@ -512,20 +524,20 @@ export function ProjectsView({
                                 {m.memberRole === "lead" ? <span style={{ color: "var(--accent)", fontWeight: 700 }}>负责人</span> : null}
                               </span>
                             ))}
-                            {activeMembers.length > 8 ? (
+                            {activeMembers.length > (isMobile ? 4 : 8) ? (
                               <button
                                 type="button"
                                 className="btn btn-ghost btn-sm"
                                 style={{ height: 22, fontSize: 11.5 }}
                                 onClick={() => setShowAllMembers((v) => !v)}
                               >
-                                {showAllMembers ? "收起成员" : `+${activeMembers.length - 8} 名成员`}
+                                {showAllMembers ? "收起成员" : `+${activeMembers.length - (isMobile ? 4 : 8)} 名成员`}
                               </button>
                             ) : null}
                           </div>
                         </div>
 
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0 }}>
+                        <div className="project-head-actions" style={{ display: "flex", gap: 6, flexWrap: "wrap", flexShrink: 0, maxWidth: "100%" }}>
                           {!isArchivedProject && !readOnly ? (
                             <button
                               type="button"
@@ -621,6 +633,17 @@ export function ProjectsView({
                           </button>
                         </div>
 
+                        {isMobile ? (
+                          <button
+                            type="button"
+                            className={`filter-pill ${mobileFilterOpen || activeBoardFilterCount > 0 ? "active" : ""}`}
+                            aria-expanded={mobileFilterOpen}
+                            onClick={() => setMobileFilterOpen((v) => !v)}
+                          >
+                            <Icon.Sliders size={12} /> 筛选{activeBoardFilterCount > 0 ? ` (${activeBoardFilterCount})` : ""}
+                          </button>
+                        ) : null}
+
                         {boardMode === "list" ? (
                           <div className="segmented">
                             {[
@@ -642,6 +665,7 @@ export function ProjectsView({
                         ) : null}
                       </div>
 
+                      {(!isMobile || mobileFilterOpen) ? (
                       <div className="project-board-toolbar-right">
                         <div className="search-box">
                           <Icon.Search size={13} className="search-box-icon" />
@@ -702,13 +726,32 @@ export function ProjectsView({
                           ariaLabel="按成员筛选"
                         />
                       </div>
+                      ) : null}
                     </div>
 
                     {loading && !board ? (
                       <div style={{ padding: 36, textAlign: "center", color: "var(--ink-muted)" }}>正在汇总项目任务…</div>
                     ) : boardMode === "kanban" ? (
-                      <div className="project-kanban">
-                        {kanbanColumns.map((col) => (
+                      <>
+                        {isMobile ? (
+                          <div className="mob-kanban-tabs" role="tablist" aria-label="看板状态列">
+                            {kanbanColumns.map((col) => (
+                              <button
+                                key={col.key}
+                                type="button"
+                                role="tab"
+                                aria-selected={mobileKanbanCol === col.key}
+                                className={`mob-kanban-tab tone-${col.tone} ${mobileKanbanCol === col.key ? "active" : ""}`}
+                                onClick={() => setMobileKanbanCol(col.key)}
+                              >
+                                <span>{col.label}</span>
+                                <span className="mob-kanban-tab-count tabular">{col.tasks.length}</span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : null}
+                        <div className="project-kanban">
+                        {visibleKanbanColumns.map((col) => (
                           <div
                             key={col.key}
                             className={`kanban-col ${dragOverCol === col.key ? "drag-over" : ""}`}
@@ -812,6 +855,7 @@ export function ProjectsView({
                           </div>
                         ))}
                       </div>
+                      </>
                     ) : !filteredTasks.length ? (
                       <EmptyState
                         icon={<Icon.Briefcase size={22} />}

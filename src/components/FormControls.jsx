@@ -1,7 +1,56 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { dateKey, dayLabel, getIsoWeekInfo, getMonday, shiftDayKey } from "../data.js";
+import { useIsMobile } from "../useIsMobile.js";
 import { Icon } from "./Icons.jsx";
+
+export function MobilePickerSheet({ open, title, onClose, panelRef, role = "dialog", ariaLabel, children }) {
+  useEffect(() => {
+    if (!open) return undefined;
+    function onKeyDown(event) {
+      if (event.key === "Escape" && !event.isComposing && event.keyCode !== 229) {
+        event.preventDefault();
+        event.stopPropagation();
+        event.stopImmediatePropagation?.();
+        onClose?.();
+      }
+    }
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [open, onClose]);
+
+  if (!open || typeof document === "undefined") return null;
+
+  return createPortal(
+    <div
+      className="mobile-sheet-backdrop"
+      onPointerDown={(e) => e.stopPropagation()}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose?.();
+      }}
+    >
+      <div
+        ref={panelRef}
+        className="mobile-sheet-panel"
+        role={role}
+        aria-modal="true"
+        aria-label={ariaLabel || title}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="drawer-grab-handle" aria-hidden="true" />
+        <div className="mobile-sheet-header">
+          <span className="mobile-sheet-title">{title || ariaLabel || "请选择"}</span>
+          <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="关闭" onClick={onClose}>
+            <Icon.X size={16} />
+          </button>
+        </div>
+        <div className="mobile-sheet-body">{children}</div>
+      </div>
+    </div>,
+    document.body
+  );
+}
 
 // Shared fixed-position portal popover with smart viewport collision & upward flip.
 export function useAnchoredPopover(triggerRef, popoverRef, open, { minWidth = 140, matchTriggerWidth = true, maxHeight = 280, zIndex = 1100 } = {}) {
@@ -133,6 +182,7 @@ export function CustomSelect({
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
   const searchRef = useRef(null);
+  const isMobile = useIsMobile(768);
 
   const normalizedOptions = useMemo(
     () =>
@@ -165,8 +215,8 @@ export function CustomSelect({
     setQuery("");
   }, []);
 
-  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
-  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+  useDismissOnOutsideAndEsc(open && !isMobile, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open && !isMobile, {
     minWidth: variant === "sm" ? 116 : 156,
     matchTriggerWidth: true,
     maxHeight: 290
@@ -176,10 +226,10 @@ export function CustomSelect({
   filteredRef.current = filtered;
 
   useEffect(() => {
-    if (!open || !showSearch) return undefined;
+    if (!open || !showSearch || isMobile) return undefined;
     const timer = window.setTimeout(() => searchRef.current?.focus(), 10);
     return () => window.clearTimeout(timer);
-  }, [open, showSearch]);
+  }, [open, showSearch, isMobile]);
 
   useEffect(() => {
     if (!open) return;
@@ -261,52 +311,104 @@ export function CustomSelect({
       </button>
 
       {open && typeof document !== "undefined"
-        ? createPortal(
-            <div ref={popoverRef} className="cselect-menu" style={popoverStyle} role="listbox" aria-label={ariaLabel || placeholder} onClick={(e) => e.stopPropagation()}>
-              {showSearch ? (
-                <div className="cselect-search">
-                  <Icon.Search size={13} className="cselect-search-icon" />
-                  <input
-                    ref={searchRef}
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    onKeyDown={handleKeyDown}
-                    placeholder="搜索选项…"
-                    aria-label="搜索选项"
-                  />
+        ? isMobile
+          ? (
+              <MobilePickerSheet
+                open={open}
+                title={ariaLabel || placeholder}
+                ariaLabel={ariaLabel || placeholder}
+                role="listbox"
+                panelRef={popoverRef}
+                onClose={close}
+              >
+                {showSearch ? (
+                  <div className="cselect-search mobile-sheet-search">
+                    <Icon.Search size={14} className="cselect-search-icon" />
+                    <input
+                      ref={searchRef}
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      onKeyDown={handleKeyDown}
+                      placeholder="搜索选项…"
+                      aria-label="搜索选项"
+                    />
+                  </div>
+                ) : null}
+                <div className="cselect-list mobile-sheet-list">
+                  {!filtered.length ? (
+                    <div className="cselect-empty">无匹配选项</div>
+                  ) : (
+                    filtered.map((opt, idx) => {
+                      const isSelected = opt.value === currentValue;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          disabled={opt.disabled}
+                          className={`cselect-option mobile-sheet-option ${isSelected ? "selected" : ""} ${idx === activeIdx ? "active" : ""}`}
+                          onClick={() => selectOption(opt)}
+                        >
+                          <span className="cselect-option-main">
+                            {opt.color ? <span className="pill-dot" style={{ background: opt.color }} /> : null}
+                            <span className="cselect-option-label">{opt.label}</span>
+                            {opt.sub ? <span className="cselect-option-sub">{opt.sub}</span> : null}
+                          </span>
+                          {isSelected ? <Icon.Check size={16} className="cselect-check" /> : null}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
-              ) : null}
-              <div className="cselect-list">
-                {!filtered.length ? (
-                  <div className="cselect-empty">无匹配选项</div>
-                ) : (
-                  filtered.map((opt, idx) => {
-                    const isSelected = opt.value === currentValue;
-                    return (
-                      <button
-                        key={opt.value}
-                        type="button"
-                        role="option"
-                        aria-selected={isSelected}
-                        disabled={opt.disabled}
-                        className={`cselect-option ${isSelected ? "selected" : ""} ${idx === activeIdx ? "active" : ""}`}
-                        onMouseEnter={() => setActiveIdx(idx)}
-                        onClick={() => selectOption(opt)}
-                      >
-                        <span className="cselect-option-main">
-                          {opt.color ? <span className="pill-dot" style={{ background: opt.color }} /> : null}
-                          <span className="cselect-option-label">{opt.label}</span>
-                          {opt.sub ? <span className="cselect-option-sub">{opt.sub}</span> : null}
-                        </span>
-                        {isSelected ? <Icon.Check size={14} className="cselect-check" /> : null}
-                      </button>
-                    );
-                  })
-                )}
-              </div>
-            </div>,
-            document.body
-          )
+              </MobilePickerSheet>
+            )
+          : createPortal(
+              <div ref={popoverRef} className="cselect-menu" style={popoverStyle} role="listbox" aria-label={ariaLabel || placeholder} onClick={(e) => e.stopPropagation()}>
+                {showSearch ? (
+                  <div className="cselect-search">
+                    <Icon.Search size={13} className="cselect-search-icon" />
+                    <input
+                      ref={searchRef}
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      onKeyDown={handleKeyDown}
+                      placeholder="搜索选项…"
+                      aria-label="搜索选项"
+                    />
+                  </div>
+                ) : null}
+                <div className="cselect-list">
+                  {!filtered.length ? (
+                    <div className="cselect-empty">无匹配选项</div>
+                  ) : (
+                    filtered.map((opt, idx) => {
+                      const isSelected = opt.value === currentValue;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="option"
+                          aria-selected={isSelected}
+                          disabled={opt.disabled}
+                          className={`cselect-option ${isSelected ? "selected" : ""} ${idx === activeIdx ? "active" : ""}`}
+                          onMouseEnter={() => setActiveIdx(idx)}
+                          onClick={() => selectOption(opt)}
+                        >
+                          <span className="cselect-option-main">
+                            {opt.color ? <span className="pill-dot" style={{ background: opt.color }} /> : null}
+                            <span className="cselect-option-label">{opt.label}</span>
+                            {opt.sub ? <span className="cselect-option-sub">{opt.sub}</span> : null}
+                          </span>
+                          {isSelected ? <Icon.Check size={14} className="cselect-check" /> : null}
+                        </button>
+                      );
+                    })
+                  )}
+                </div>
+              </div>,
+              document.body
+            )
         : null}
     </>
   );
@@ -330,6 +432,7 @@ export function CustomDatePicker({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
+  const isMobile = useIsMobile(768);
 
   // Recompute `today` whenever picker opens so overnight tabs never show yesterday as "今天"
   const today = useMemo(() => (open ? new Date() : new Date()), [open]);
@@ -350,8 +453,8 @@ export function CustomDatePicker({
   }, [open, initialCursor]);
 
   const close = useCallback(() => setOpen(false), []);
-  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
-  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+  useDismissOnOutsideAndEsc(open && !isMobile, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open && !isMobile, {
     minWidth: 272,
     matchTriggerWidth: false,
     maxHeight: 350
@@ -443,51 +546,62 @@ export function CustomDatePicker({
       </div>
 
       {open && typeof document !== "undefined"
-        ? createPortal(
-            <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择日期" onClick={(e) => e.stopPropagation()}>
-              <div className="cdate-presets">
-                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(todayStr)}>今天</button>
-                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(shiftDayKey(todayStr, 1))}>明天</button>
-                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(thisFriday)}>{fridayLabel}</button>
-                <button type="button" className="cdate-preset-btn" onClick={() => pickDay(nextMonday)}>下周一</button>
-              </div>
-              <div className="cdate-head">
-                <div style={{ display: "flex", gap: 2 }}>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" data-tooltip="上一年" onClick={() => stepMonth(-12)}>
-                    <Icon.ChevronLeft size={13} />
-                  </button>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" data-tooltip="上个月" onClick={() => stepMonth(-1)}>
-                    <Icon.ChevronLeft size={15} />
-                  </button>
+        ? (() => {
+            const content = (
+              <>
+                <div className="cdate-presets">
+                  <button type="button" className="cdate-preset-btn" onClick={() => pickDay(todayStr)}>今天</button>
+                  <button type="button" className="cdate-preset-btn" onClick={() => pickDay(shiftDayKey(todayStr, 1))}>明天</button>
+                  <button type="button" className="cdate-preset-btn" onClick={() => pickDay(thisFriday)}>{fridayLabel}</button>
+                  <button type="button" className="cdate-preset-btn" onClick={() => pickDay(nextMonday)}>下周一</button>
                 </div>
-                <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
-                <div style={{ display: "flex", gap: 2 }}>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" data-tooltip="下个月" onClick={() => stepMonth(1)}>
-                    <Icon.ChevronRight size={15} />
-                  </button>
-                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" data-tooltip="下一年" onClick={() => stepMonth(12)}>
-                    <Icon.ChevronRight size={13} />
-                  </button>
+                <div className="cdate-head">
+                  <div style={{ display: "flex", gap: 2 }}>
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" data-tooltip="上一年" onClick={() => stepMonth(-12)}>
+                      <Icon.ChevronLeft size={13} />
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" data-tooltip="上个月" onClick={() => stepMonth(-1)}>
+                      <Icon.ChevronLeft size={15} />
+                    </button>
+                  </div>
+                  <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
+                  <div style={{ display: "flex", gap: 2 }}>
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" data-tooltip="下个月" onClick={() => stepMonth(1)}>
+                      <Icon.ChevronRight size={15} />
+                    </button>
+                    <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" data-tooltip="下一年" onClick={() => stepMonth(12)}>
+                      <Icon.ChevronRight size={13} />
+                    </button>
+                  </div>
                 </div>
-              </div>
-              <div className="cdate-weekdays">
-                {["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}
-              </div>
-              <div className="cdate-grid">
-                {gridDays.map(({ date, key, inMonth }) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={`cdate-day tabular ${inMonth ? "" : "outside"} ${key === todayStr ? "today" : ""} ${key === value ? "selected" : ""}`}
-                    onClick={() => pickDay(key)}
-                  >
-                    {date.getDate()}
-                  </button>
-                ))}
-              </div>
-            </div>,
-            document.body
-          )
+                <div className="cdate-weekdays">
+                  {["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}
+                </div>
+                <div className="cdate-grid">
+                  {gridDays.map(({ date, key, inMonth }) => (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`cdate-day tabular ${inMonth ? "" : "outside"} ${key === todayStr ? "today" : ""} ${key === value ? "selected" : ""}`}
+                      onClick={() => pickDay(key)}
+                    >
+                      {date.getDate()}
+                    </button>
+                  ))}
+                </div>
+              </>
+            );
+            return isMobile ? (
+              <MobilePickerSheet open={open} title={ariaLabel || placeholder} ariaLabel="选择日期" panelRef={popoverRef} onClose={close}>
+                <div className="mobile-sheet-cal">{content}</div>
+              </MobilePickerSheet>
+            ) : createPortal(
+              <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择日期" onClick={(e) => e.stopPropagation()}>
+                {content}
+              </div>,
+              document.body
+            );
+          })()
         : null}
     </>
   );
@@ -513,6 +627,7 @@ export function CustomTimePicker({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
+  const isMobile = useIsMobile(768);
 
   const [curHour, curMin] = useMemo(() => {
     const match = String(value || "09:00").match(/^(\d{2}):(\d{2})$/);
@@ -520,8 +635,8 @@ export function CustomTimePicker({
   }, [value]);
 
   const close = useCallback(() => setOpen(false), []);
-  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
-  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+  useDismissOnOutsideAndEsc(open && !isMobile, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open && !isMobile, {
     minWidth: 210,
     matchTriggerWidth: false,
     maxHeight: 280
@@ -569,58 +684,69 @@ export function CustomTimePicker({
       </button>
 
       {open && typeof document !== "undefined"
-        ? createPortal(
-            <div ref={popoverRef} className="ctime-popover" style={popoverStyle} role="dialog" aria-label="选择时间" onClick={(e) => e.stopPropagation()}>
-              <div className="cdate-presets" style={{ marginBottom: 8 }}>
-                {TIME_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    className={`cdate-preset-btn tabular ${value === preset ? "active" : ""}`}
-                    onClick={() => {
-                      onChange?.(preset);
-                      close();
-                    }}
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-              <div className="ctime-cols">
-                <div className="ctime-col">
-                  <div className="ctime-col-head">时</div>
-                  <div className="ctime-col-list">
-                    {HOURS.map((h) => (
-                      <button
-                        key={h}
-                        type="button"
-                        className={`ctime-cell tabular ${h === curHour ? "selected" : ""}`}
-                        onClick={() => setHour(h)}
-                      >
-                        {h}
-                      </button>
-                    ))}
+        ? (() => {
+            const content = (
+              <>
+                <div className="cdate-presets" style={{ marginBottom: 8 }}>
+                  {TIME_PRESETS.map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      className={`cdate-preset-btn tabular ${value === preset ? "active" : ""}`}
+                      onClick={() => {
+                        onChange?.(preset);
+                        close();
+                      }}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <div className="ctime-cols">
+                  <div className="ctime-col">
+                    <div className="ctime-col-head">时</div>
+                    <div className="ctime-col-list">
+                      {HOURS.map((h) => (
+                        <button
+                          key={h}
+                          type="button"
+                          className={`ctime-cell tabular ${h === curHour ? "selected" : ""}`}
+                          onClick={() => setHour(h)}
+                        >
+                          {h}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="ctime-col">
+                    <div className="ctime-col-head">分</div>
+                    <div className="ctime-col-list">
+                      {MINUTES.map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          className={`ctime-cell tabular ${m === curMin ? "selected" : ""}`}
+                          onClick={() => setMinute(m)}
+                        >
+                          {m}
+                        </button>
+                      ))}
+                    </div>
                   </div>
                 </div>
-                <div className="ctime-col">
-                  <div className="ctime-col-head">分</div>
-                  <div className="ctime-col-list">
-                    {MINUTES.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        className={`ctime-cell tabular ${m === curMin ? "selected" : ""}`}
-                        onClick={() => setMinute(m)}
-                      >
-                        {m}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            </div>,
-            document.body
-          )
+              </>
+            );
+            return isMobile ? (
+              <MobilePickerSheet open={open} title={ariaLabel || "选择时间"} ariaLabel="选择时间" panelRef={popoverRef} onClose={close}>
+                <div className="mobile-sheet-cal">{content}</div>
+              </MobilePickerSheet>
+            ) : createPortal(
+              <div ref={popoverRef} className="ctime-popover" style={popoverStyle} role="dialog" aria-label="选择时间" onClick={(e) => e.stopPropagation()}>
+                {content}
+              </div>,
+              document.body
+            );
+          })()
         : null}
     </>
   );
@@ -695,6 +821,7 @@ export function CustomWeekPicker({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
+  const isMobile = useIsMobile(768);
 
   const today = useMemo(() => (open ? new Date() : new Date()), [open]);
   const thisMondayStr = useMemo(() => dateKey(getMonday(today)), [today]);
@@ -722,8 +849,8 @@ export function CustomWeekPicker({
   }, [open, initialCursor]);
 
   const close = useCallback(() => setOpen(false), []);
-  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
-  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+  useDismissOnOutsideAndEsc(open && !isMobile, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open && !isMobile, {
     minWidth: 308,
     matchTriggerWidth: false,
     maxHeight: 370
@@ -786,51 +913,62 @@ export function CustomWeekPicker({
       </button>
 
       {open && typeof document !== "undefined"
-        ? createPortal(
-            <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择统计周次" onClick={(e) => e.stopPropagation()}>
-              <div className="cdate-presets">
-                <button type="button" className={`cdate-preset-btn ${selectedMonday === thisMondayStr ? "active" : ""}`} onClick={() => pickWeek(thisMondayStr)}>本周</button>
-                <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, -7) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, -7))}>上周</button>
-                <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, -14) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, -14))}>上上周</button>
-                <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, 7) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, 7))}>下周</button>
-              </div>
-              <div className="cdate-head">
-                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" onClick={() => stepMonth(-1)}>
-                  <Icon.ChevronLeft size={15} />
-                </button>
-                <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
-                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" onClick={() => stepMonth(1)}>
-                  <Icon.ChevronRight size={15} />
-                </button>
-              </div>
-              <div className="cweek-header">
-                <span>周次</span>
-                {["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}
-              </div>
-              <div className="cweek-rows">
-                {weekRows.map(({ mondayKey, iso, days }) => {
-                  const isSelected = mondayKey === selectedMonday;
-                  const isCurrentWeek = mondayKey === thisMondayStr;
-                  return (
-                    <button
-                      key={mondayKey}
-                      type="button"
-                      className={`cweek-row tabular ${isSelected ? "selected" : ""} ${isCurrentWeek ? "current" : ""}`}
-                      onClick={() => pickWeek(mondayKey)}
-                    >
-                      <span className="cweek-num">W{iso.week}</span>
-                      {days.map((d) => (
-                        <span key={d.key} className={`cweek-day ${d.inMonth ? "" : "outside"}`}>
-                          {d.date.getDate()}
-                        </span>
-                      ))}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>,
-            document.body
-          )
+        ? (() => {
+            const content = (
+              <>
+                <div className="cdate-presets">
+                  <button type="button" className={`cdate-preset-btn ${selectedMonday === thisMondayStr ? "active" : ""}`} onClick={() => pickWeek(thisMondayStr)}>本周</button>
+                  <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, -7) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, -7))}>上周</button>
+                  <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, -14) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, -14))}>上上周</button>
+                  <button type="button" className={`cdate-preset-btn ${selectedMonday === shiftDayKey(thisMondayStr, 7) ? "active" : ""}`} onClick={() => pickWeek(shiftDayKey(thisMondayStr, 7))}>下周</button>
+                </div>
+                <div className="cdate-head">
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上个月" onClick={() => stepMonth(-1)}>
+                    <Icon.ChevronLeft size={15} />
+                  </button>
+                  <span className="cdate-month-label tabular">{cursor.year} 年 {cursor.month + 1} 月</span>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下个月" onClick={() => stepMonth(1)}>
+                    <Icon.ChevronRight size={15} />
+                  </button>
+                </div>
+                <div className="cweek-header">
+                  <span>周次</span>
+                  {["一", "二", "三", "四", "五", "六", "日"].map((d) => <span key={d}>{d}</span>)}
+                </div>
+                <div className="cweek-rows">
+                  {weekRows.map(({ mondayKey, iso, days }) => {
+                    const isSelected = mondayKey === selectedMonday;
+                    const isCurrentWeek = mondayKey === thisMondayStr;
+                    return (
+                      <button
+                        key={mondayKey}
+                        type="button"
+                        className={`cweek-row tabular ${isSelected ? "selected" : ""} ${isCurrentWeek ? "current" : ""}`}
+                        onClick={() => pickWeek(mondayKey)}
+                      >
+                        <span className="cweek-num">W{iso.week}</span>
+                        {days.map((d) => (
+                          <span key={d.key} className={`cweek-day ${d.inMonth ? "" : "outside"}`}>
+                            {d.date.getDate()}
+                          </span>
+                        ))}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            );
+            return isMobile ? (
+              <MobilePickerSheet open={open} title={ariaLabel || "选择统计周次"} ariaLabel="选择统计周次" panelRef={popoverRef} onClose={close}>
+                <div className="mobile-sheet-cal">{content}</div>
+              </MobilePickerSheet>
+            ) : createPortal(
+              <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择统计周次" onClick={(e) => e.stopPropagation()}>
+                {content}
+              </div>,
+              document.body
+            );
+          })()
         : null}
     </>
   );
@@ -853,6 +991,7 @@ export function CustomMonthPicker({
   const [open, setOpen] = useState(false);
   const triggerRef = useRef(null);
   const popoverRef = useRef(null);
+  const isMobile = useIsMobile(768);
 
   const today = useMemo(() => (open ? new Date() : new Date()), [open]);
   const thisMonthKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}`;
@@ -871,8 +1010,8 @@ export function CustomMonthPicker({
   }, [open, selYear]);
 
   const close = useCallback(() => setOpen(false), []);
-  useDismissOnOutsideAndEsc(open, [triggerRef, popoverRef], close);
-  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+  useDismissOnOutsideAndEsc(open && !isMobile, [triggerRef, popoverRef], close);
+  const popoverStyle = useAnchoredPopover(triggerRef, popoverRef, open && !isMobile, {
     minWidth: 256,
     matchTriggerWidth: false,
     maxHeight: 280
@@ -904,42 +1043,53 @@ export function CustomMonthPicker({
       </button>
 
       {open && typeof document !== "undefined"
-        ? createPortal(
-            <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择统计月份" onClick={(e) => e.stopPropagation()}>
-              <div className="cdate-presets">
-                <button type="button" className={`cdate-preset-btn ${value === thisMonthKey ? "active" : ""}`} onClick={() => pickMonth(today.getFullYear(), today.getMonth() + 1)}>本月</button>
-                <button type="button" className={`cdate-preset-btn ${value === prevMonthKey ? "active" : ""}`} onClick={() => pickMonth(prevMonthDate.getFullYear(), prevMonthDate.getMonth() + 1)}>上月</button>
-              </div>
-              <div className="cdate-head">
-                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" onClick={() => setViewYear((y) => y - 1)}>
-                  <Icon.ChevronLeft size={15} />
-                </button>
-                <span className="cdate-month-label tabular">{viewYear} 年</span>
-                <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" onClick={() => setViewYear((y) => y + 1)}>
-                  <Icon.ChevronRight size={15} />
-                </button>
-              </div>
-              <div className="cmonth-grid">
-                {Array.from({ length: 12 }, (_, idx) => {
-                  const m = idx + 1;
-                  const key = `${viewYear}-${String(m).padStart(2, "0")}`;
-                  const isSelected = viewYear === selYear && m === selMonth;
-                  const isCurrent = key === thisMonthKey;
-                  return (
-                    <button
-                      key={m}
-                      type="button"
-                      className={`cmonth-cell tabular ${isSelected ? "selected" : ""} ${isCurrent ? "today" : ""}`}
-                      onClick={() => pickMonth(viewYear, m)}
-                    >
-                      {m}月
-                    </button>
-                  );
-                })}
-              </div>
-            </div>,
-            document.body
-          )
+        ? (() => {
+            const content = (
+              <>
+                <div className="cdate-presets">
+                  <button type="button" className={`cdate-preset-btn ${value === thisMonthKey ? "active" : ""}`} onClick={() => pickMonth(today.getFullYear(), today.getMonth() + 1)}>本月</button>
+                  <button type="button" className={`cdate-preset-btn ${value === prevMonthKey ? "active" : ""}`} onClick={() => pickMonth(prevMonthDate.getFullYear(), prevMonthDate.getMonth() + 1)}>上月</button>
+                </div>
+                <div className="cdate-head">
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="上一年" onClick={() => setViewYear((y) => y - 1)}>
+                    <Icon.ChevronLeft size={15} />
+                  </button>
+                  <span className="cdate-month-label tabular">{viewYear} 年</span>
+                  <button type="button" className="btn btn-ghost btn-icon btn-sm" aria-label="下一年" onClick={() => setViewYear((y) => y + 1)}>
+                    <Icon.ChevronRight size={15} />
+                  </button>
+                </div>
+                <div className="cmonth-grid">
+                  {Array.from({ length: 12 }, (_, idx) => {
+                    const m = idx + 1;
+                    const key = `${viewYear}-${String(m).padStart(2, "0")}`;
+                    const isSelected = viewYear === selYear && m === selMonth;
+                    const isCurrent = key === thisMonthKey;
+                    return (
+                      <button
+                        key={m}
+                        type="button"
+                        className={`cmonth-cell tabular ${isSelected ? "selected" : ""} ${isCurrent ? "today" : ""}`}
+                        onClick={() => pickMonth(viewYear, m)}
+                      >
+                        {m}月
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            );
+            return isMobile ? (
+              <MobilePickerSheet open={open} title={ariaLabel || "选择统计月份"} ariaLabel="选择统计月份" panelRef={popoverRef} onClose={close}>
+                <div className="mobile-sheet-cal">{content}</div>
+              </MobilePickerSheet>
+            ) : createPortal(
+              <div ref={popoverRef} className="cdate-popover" style={popoverStyle} role="dialog" aria-label="选择统计月份" onClick={(e) => e.stopPropagation()}>
+                {content}
+              </div>,
+              document.body
+            );
+          })()
         : null}
     </>
   );

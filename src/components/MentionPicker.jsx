@@ -7,7 +7,8 @@ import {
   rankMentionCandidates,
   recordRecentMention
 } from "../mentions.js";
-import { Checkbox, useAnchoredPopover, useDismissOnOutsideAndEsc } from "./FormControls.jsx";
+import { Checkbox, MobilePickerSheet, useAnchoredPopover, useDismissOnOutsideAndEsc } from "./FormControls.jsx";
+import { useIsMobile } from "../useIsMobile.js";
 import { Icon } from "./Icons.jsx";
 import { Avatar } from "./UI.jsx";
 
@@ -92,10 +93,11 @@ export function MentionPicker({
     setOpen(false);
   }, []);
 
+  const isMobile = useIsMobile(768);
   const popRefs = useMemo(() => [triggerRef, popoverRef], []);
-  useDismissOnOutsideAndEsc(open, popRefs, closePopoverSilent);
+  useDismissOnOutsideAndEsc(open && !isMobile, popRefs, closePopoverSilent);
 
-  const popStyle = useAnchoredPopover(triggerRef, popoverRef, open, {
+  const popStyle = useAnchoredPopover(triggerRef, popoverRef, open && !isMobile, {
     minWidth: 344,
     matchTriggerWidth: false,
     maxHeight: 410,
@@ -108,8 +110,10 @@ export function MentionPicker({
     setDeptFilter("all");
     setActiveSearchIdx(0);
     setRecentIds(loadRecentMentionIds());
-    window.setTimeout(() => searchRef.current?.focus(), 20);
-  }, [open]);
+    if (!isMobile) {
+      window.setTimeout(() => searchRef.current?.focus(), 20);
+    }
+  }, [open, isMobile]);
 
   useEffect(() => {
     setActiveSearchIdx(0);
@@ -218,139 +222,157 @@ export function MentionPicker({
       </button>
 
       {open && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              ref={popoverRef}
-              className="mention-picker-pop"
-              style={popStyle}
-              role="dialog"
-              aria-label="选择要提及的同事"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {/* Search Bar */}
-              <div className="mention-picker-search">
-                <Icon.Search size={13} className="mention-picker-search-icon" />
-                <input
-                  ref={searchRef}
-                  type="text"
-                  className="mention-picker-search-input"
-                  value={query}
-                  onChange={(e) => setQuery(e.target.value)}
-                  onKeyDown={handleSearchKeyDown}
-                  placeholder="搜索姓名、拼音、职位或部门…"
-                />
-                {query ? (
-                  <button
-                    type="button"
-                    className="mention-picker-search-clear"
-                    aria-label="清空搜索"
-                    onClick={() => {
-                      setQuery("");
-                      searchRef.current?.focus();
+        ? (() => {
+            const innerContent = (
+              <>
+                {/* Search Bar */}
+                <div className="mention-picker-search">
+                  <Icon.Search size={13} className="mention-picker-search-icon" />
+                  <input
+                    ref={searchRef}
+                    type="text"
+                    className="mention-picker-search-input"
+                    value={query}
+                    onChange={(e) => setQuery(e.target.value)}
+                    onKeyDown={handleSearchKeyDown}
+                    placeholder="搜索姓名、拼音、职位或部门…"
+                  />
+                  {query ? (
+                    <button
+                      type="button"
+                      className="mention-picker-search-clear"
+                      aria-label="清空搜索"
+                      onClick={() => {
+                        setQuery("");
+                        searchRef.current?.focus();
+                      }}
+                    >
+                      <Icon.X size={12} />
+                    </button>
+                  ) : null}
+                </div>
+
+                {/* Department Filter Tabs */}
+                {!query.trim() && deptGroups.length > 1 ? (
+                  <div
+                    className="mention-dept-tabs"
+                    role="tablist"
+                    aria-label="按部门筛选"
+                    onWheel={(e) => {
+                      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+                        e.preventDefault();
+                        e.currentTarget.scrollLeft += e.deltaY;
+                      }
                     }}
                   >
-                    <Icon.X size={12} />
-                  </button>
-                ) : null}
-              </div>
-
-              {/* Department Filter Tabs */}
-              {!query.trim() && deptGroups.length > 1 ? (
-                <div
-                  className="mention-dept-tabs"
-                  role="tablist"
-                  aria-label="按部门筛选"
-                  onWheel={(e) => {
-                    if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                      e.preventDefault();
-                      e.currentTarget.scrollLeft += e.deltaY;
-                    }
-                  }}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={deptFilter === "all"}
-                    className={`mention-dept-tab ${deptFilter === "all" ? "active" : ""}`}
-                    onClick={() => setDeptFilter("all")}
-                  >
-                    全部 ({validUsers.length})
-                  </button>
-                  {deptGroups.map((group) => (
                     <button
-                      key={group.key}
                       type="button"
                       role="tab"
-                      aria-selected={deptFilter === group.key}
-                      className={`mention-dept-tab ${deptFilter === group.key ? "active" : ""}`}
-                      onClick={() => setDeptFilter(group.key)}
+                      aria-selected={deptFilter === "all"}
+                      className={`mention-dept-tab ${deptFilter === "all" ? "active" : ""}`}
+                      onClick={() => setDeptFilter("all")}
                     >
-                      {group.isOwnDept ? `本部门 · ${group.name}` : group.name}
+                      全部 ({validUsers.length})
                     </button>
-                  ))}
-                </div>
-              ) : null}
-
-              {/* People List */}
-              <div className="mention-picker-list" role="listbox" aria-multiselectable="true">
-                {query.trim() ? (
-                  searchResults.length > 0 ? (
-                    searchResults.map((u, idx) => renderUserRow(u, true, idx === activeSearchIdx))
-                  ) : (
-                    <div className="mention-picker-empty">未找到匹配「{query.trim()}」的同事</div>
-                  )
-                ) : (
-                  <>
-                    {deptFilter === "all" && recentUsers.length > 0 ? (
-                      <div className="mention-recent-section">
-                        <div className="mention-group-label">最近提及</div>
-                        <div className="mention-recent-chips">
-                          {recentUsers.map((u) => {
-                            const label = getMentionLabel(u);
-                            const checked = selectedIdSet.has(u.id);
-                            return (
-                              <button
-                                key={u.id}
-                                type="button"
-                                className={`mention-recent-chip ${checked ? "selected" : ""}`}
-                                onClick={() => handleToggleUser(u)}
-                              >
-                                <Avatar name={label} seed={u.username || label} size={18} />
-                                <span>{label}</span>
-                                {checked ? <Icon.Check size={11} /> : null}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    ) : null}
-
-                    {visibleGroups.map((group) => (
-                      <div key={group.key} className="mention-dept-group">
-                        <div className="mention-group-label">
-                          <span>{group.name}</span>
-                          {group.isOwnDept ? <span className="mention-own-dept-tag">本部门</span> : null}
-                          <span className="mention-group-count tabular">{group.users.length}</span>
-                        </div>
-                        {group.users.map((u) => renderUserRow(u, false))}
-                      </div>
+                    {deptGroups.map((group) => (
+                      <button
+                        key={group.key}
+                        type="button"
+                        role="tab"
+                        aria-selected={deptFilter === group.key}
+                        className={`mention-dept-tab ${deptFilter === group.key ? "active" : ""}`}
+                        onClick={() => setDeptFilter(group.key)}
+                      >
+                        {group.isOwnDept ? `本部门 · ${group.name}` : group.name}
+                      </button>
                     ))}
-                  </>
-                )}
-              </div>
+                  </div>
+                ) : null}
 
-              {/* Footer */}
-              <div className="mention-picker-footer">
-                <span className="mention-picker-summary">
-                  {safeMentionedUsers.length > 0 ? `已提及 ${safeMentionedUsers.length} 人` : "支持多选，点击即可切换"}
-                </span>
-                <button type="button" className="btn btn-primary btn-sm" style={{ height: 26, padding: "0 10px" }} onClick={closePopoverWithFocus}>
-                  完成
-                </button>
-              </div>
-            </div>,
-            document.body
-          )
+                {/* People List */}
+                <div className="mention-picker-list" role="listbox" aria-multiselectable="true">
+                  {query.trim() ? (
+                    searchResults.length > 0 ? (
+                      searchResults.map((u, idx) => renderUserRow(u, true, idx === activeSearchIdx))
+                    ) : (
+                      <div className="mention-picker-empty">未找到匹配「{query.trim()}」的同事</div>
+                    )
+                  ) : (
+                    <>
+                      {deptFilter === "all" && recentUsers.length > 0 ? (
+                        <div className="mention-recent-section">
+                          <div className="mention-group-label">最近提及</div>
+                          <div className="mention-recent-chips">
+                            {recentUsers.map((u) => {
+                              const label = getMentionLabel(u);
+                              const checked = selectedIdSet.has(u.id);
+                              return (
+                                <button
+                                  key={u.id}
+                                  type="button"
+                                  className={`mention-recent-chip ${checked ? "selected" : ""}`}
+                                  onClick={() => handleToggleUser(u)}
+                                >
+                                  <Avatar name={label} seed={u.username || label} size={18} />
+                                  <span>{label}</span>
+                                  {checked ? <Icon.Check size={11} /> : null}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {visibleGroups.map((group) => (
+                        <div key={group.key} className="mention-dept-group">
+                          <div className="mention-group-label">
+                            <span>{group.name}</span>
+                            {group.isOwnDept ? <span className="mention-own-dept-tag">本部门</span> : null}
+                            <span className="mention-group-count tabular">{group.users.length}</span>
+                          </div>
+                          {group.users.map((u) => renderUserRow(u, false))}
+                        </div>
+                      ))}
+                    </>
+                  )}
+                </div>
+
+                {/* Footer */}
+                <div className="mention-picker-footer">
+                  <span className="mention-picker-summary">
+                    {safeMentionedUsers.length > 0 ? `已提及 ${safeMentionedUsers.length} 人` : "支持多选，点击即可切换"}
+                  </span>
+                  <button type="button" className="btn btn-primary btn-sm" style={{ height: 30, padding: "0 12px" }} onClick={closePopoverWithFocus}>
+                    完成
+                  </button>
+                </div>
+              </>
+            );
+
+            return isMobile ? (
+              <MobilePickerSheet
+                open={open}
+                title="选择要提及的同事"
+                ariaLabel="选择要提及的同事"
+                panelRef={popoverRef}
+                onClose={closePopoverSilent}
+              >
+                <div className="mention-picker-mobile-wrap">{innerContent}</div>
+              </MobilePickerSheet>
+            ) : createPortal(
+              <div
+                ref={popoverRef}
+                className="mention-picker-pop"
+                style={popStyle}
+                role="dialog"
+                aria-label="选择要提及的同事"
+                onClick={(e) => e.stopPropagation()}
+              >
+                {innerContent}
+              </div>,
+              document.body
+            );
+          })()
         : null}
     </div>
   );

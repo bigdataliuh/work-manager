@@ -24,6 +24,7 @@ import { Checkbox, CustomSelect } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { KbPreviewModal } from "../components/KbPreviewModal.jsx";
 import { EmptyState, Modal } from "../components/UI.jsx";
+import { useIsMobile } from "../useIsMobile.js";
 
 const MAX_UPLOAD_BYTES = 50 * 1024 * 1024;
 const MAX_BATCH_FILES = 20;
@@ -1519,8 +1520,12 @@ export function KnowledgeView({
   const [showAnalytics, setShowAnalytics] = useState(false);
   const [analytics, setAnalytics] = useState(null);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const isMobile = useIsMobile(768);
+  const [mobileDirOpen, setMobileDirOpen] = useState(false);
+  const [mobileViewMode, setMobileViewMode] = useState(null);
   const [sortBy, setSortBy] = useState("updated_desc");
   const [viewMode, setViewMode] = useState(loadSavedViewMode);
+  const effectiveViewMode = isMobile ? (mobileViewMode || "card") : viewMode;
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(loadSavedPageSize);
 
@@ -1727,6 +1732,10 @@ export function KnowledgeView({
   }, [hasIndexingDocs, loadDocuments]);
 
   function handleChangeViewMode(mode) {
+    if (isMobile) {
+      setMobileViewMode(mode);
+      return;
+    }
     setViewMode(mode);
     try { window.localStorage.setItem(VIEW_MODE_KEY, mode); } catch { /* ignore */ }
   }
@@ -1995,7 +2004,8 @@ export function KnowledgeView({
 
         {/* 2-Column Split: Left Directory Tree + Right Document Stage */}
         <div className="kb-split-layout">
-          {/* Left Light Directory Tree Sidebar */}
+          {/* Left Light Directory Tree Sidebar (collapsible on mobile) */}
+          {(!isMobile || mobileDirOpen) ? (
           <aside className="card kb-dir-sidebar" aria-label="知识库目录树">
             <div className="kb-dir-head">
               <div className="kb-dir-head-title">
@@ -2476,6 +2486,7 @@ export function KnowledgeView({
               </button>
             </div>
           </aside>
+          ) : null}
 
           {/* Right Main Document Stage */}
           <div className="kb-main-pane">
@@ -2495,6 +2506,16 @@ export function KnowledgeView({
             {/* Toolbar Row 1: Breadcrumb + Search (Filter / Full-Text) + Primary Actions */}
             <div className="kb-toolbar">
               <div className="kb-toolbar-left">
+                {isMobile ? (
+                  <button
+                    type="button"
+                    className={`btn btn-secondary btn-sm mob-kb-dir-btn ${mobileDirOpen ? "is-open" : ""}`}
+                    aria-expanded={mobileDirOpen}
+                    onClick={() => setMobileDirOpen((v) => !v)}
+                  >
+                    <Icon.Folder size={13} /> {mobileDirOpen ? "收起目录" : "目录"}
+                  </button>
+                ) : null}
                 <span className="kb-breadcrumb" data-tooltip={currentBreadcrumb}>{currentBreadcrumb}</span>
                 <span className="kb-total-chip tabular">共 {pagination.total} 篇</span>
               </div>
@@ -2538,7 +2559,7 @@ export function KnowledgeView({
                           runFulltextSearch(query);
                         }
                       }}
-                      placeholder={searchMode === "fulltext" ? "输入问题或正文关键词，按回车搜全文…" : "搜索标题、文件名、标签或上传人…"}
+                      placeholder={searchMode === "fulltext" ? "输入正文关键词，回车搜全文…" : "搜索标题、文件名或标签…"}
                       aria-label="搜索知识库文档"
                     />
                     {query ? (
@@ -2633,7 +2654,7 @@ export function KnowledgeView({
                 <div className="segmented" role="group" aria-label="切换视图">
                   <button
                     type="button"
-                    className={`segmented-item ${viewMode === "table" ? "active" : ""}`}
+                    className={`segmented-item ${effectiveViewMode === "table" ? "active" : ""}`}
                     data-tooltip="紧凑表格视图（适合大量文档）"
                     onClick={() => handleChangeViewMode("table")}
                   >
@@ -2641,7 +2662,7 @@ export function KnowledgeView({
                   </button>
                   <button
                     type="button"
-                    className={`segmented-item ${viewMode === "card" ? "active" : ""}`}
+                    className={`segmented-item ${effectiveViewMode === "card" ? "active" : ""}`}
                     data-tooltip="详情卡片视图"
                     onClick={() => handleChangeViewMode("card")}
                   >
@@ -2875,7 +2896,7 @@ export function KnowledgeView({
                   )}
                 />
               </div>
-            ) : viewMode === "table" ? (
+            ) : effectiveViewMode === "table" ? (
               /* COMPACT TABLE VIEW */
               <div className="card kb-table-card">
                 <div className="kb-table-wrap">

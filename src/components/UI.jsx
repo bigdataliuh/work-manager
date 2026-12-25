@@ -72,9 +72,10 @@ export function Modal({ open, onClose, title, subtitle, width, elevated = false,
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        style={width ? { width } : undefined}
+        style={width ? { "--modal-w": typeof width === "number" ? `${width}px` : width } : undefined}
         onClick={(event) => event.stopPropagation()}
       >
+        {!elevated ? <div className="drawer-grab-handle" aria-hidden="true" /> : null}
         <div className="panel-header">
           <div>
             <div id={titleId} className="panel-title">{title}</div>
@@ -105,9 +106,10 @@ export function Drawer({ open, onClose, title, subtitle, width, footer, headerEx
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
-        style={width ? { width } : undefined}
+        style={width ? { "--drawer-w": typeof width === "number" ? `${width}px` : width } : undefined}
         onClick={(event) => event.stopPropagation()}
       >
+        <div className="drawer-grab-handle" aria-hidden="true" />
         <div className="panel-header">
           <div style={{ minWidth: 0, flex: 1 }}>
             <div id={titleId} className="panel-title">{title}</div>

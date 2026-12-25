@@ -193,6 +193,72 @@ function AuthSplitShell({ themeMode, onChangeTheme, footerText, children }) {
 
       {/* Right Clean Auth Stage */}
       <main className="auth-panel">
+        {/* Mobile-only Rich Daily Calendar Card (preserves lunar/solar/memorial craft on <=860px) */}
+        <section className={`auth-mobile-daily ${stageToneClass}`.trim()} aria-label="江苏文创工作台日签">
+          <div className="auth-mobile-daily-grid" aria-hidden="true" />
+          <img
+            src="./assets/jiangsu-wenchuang-mark.png"
+            alt=""
+            aria-hidden="true"
+            className="auth-mobile-daily-watermark"
+          />
+
+          <div className="auth-mobile-daily-top">
+            <div className="auth-mobile-daily-brand">
+              <div className="auth-mobile-daily-logo">
+                <img src="./assets/jiangsu-wenchuang-mark.png" alt="江苏文创" />
+              </div>
+              <span className="auth-mobile-daily-brand-name">江苏文创 · 工作台</span>
+            </div>
+            <div className="auth-mobile-daily-top-right">
+              {daily.topMeta ? (
+                <span className="auth-mobile-daily-meta tabular">{daily.topMeta}</span>
+              ) : null}
+              {onChangeTheme ? (
+                <button
+                  type="button"
+                  className="auth-mobile-theme-btn"
+                  onClick={handleToggleTheme}
+                  aria-label={isDark ? "切换为浅色模式" : "切换为深色模式"}
+                >
+                  {isDark ? <Icon.Sun size={14} /> : <Icon.Moon size={14} />}
+                </button>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="auth-mobile-daily-main">
+            <div className="auth-mobile-daily-date">
+              <div className="auth-mobile-daily-num tabular">{daily.dayNum}</div>
+              <div className="auth-mobile-daily-sub">
+                <span className="auth-mobile-daily-ym">{daily.yearMonth}</span>
+                <span className="auth-mobile-daily-wk">{daily.weekdayLabel} · {daily.cardMetaSub}</span>
+              </div>
+            </div>
+
+            <div className="auth-mobile-daily-quote">
+              {daily.specialLabel ? (
+                <span className="auth-mobile-daily-badge">{daily.specialLabel}</span>
+              ) : null}
+              <div className="auth-mobile-daily-lines">
+                <span>{daily.lines[0]}</span>
+                <span className="auth-mobile-daily-line-sub">{daily.lines[1]}</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="auth-mobile-daily-foot tabular">
+            <div className="auth-mobile-daily-upcoming">
+              {daily.upcoming.slice(0, 2).map((item) => (
+                <span key={`${item.month}-${item.day}-${item.label}`} className="auth-mobile-daily-chip">
+                  <strong>{item.daysLabel}</strong> {item.label}
+                </span>
+              ))}
+            </div>
+            <span className="auth-mobile-daily-clock">{greeting} {clock}</span>
+          </div>
+        </section>
+
         <div className="auth-panel-top">
           <div className="auth-mobile-brand">
             <div className="auth-mobile-logo">

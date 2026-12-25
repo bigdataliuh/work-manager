@@ -4,6 +4,7 @@ import { CustomSelect } from "../components/FormControls.jsx";
 import { AnalyticsPanel } from "../components/AnalyticsPanel.jsx";
 import { Icon } from "../components/Icons.jsx";
 import { Avatar, EmptyState, PriorityBadge } from "../components/UI.jsx";
+import { useIsMobile } from "../useIsMobile.js";
 
 const TEAM_VIEW_MODE_KEY = "wm_team_view_mode_v2";
 
@@ -619,6 +620,7 @@ export function TeamView({
     return opts;
   }, [fullOrg, isSuperAdmin, currentUser]);
 
+  const isMobile = useIsMobile(768);
   const analyticsDeptParam = selectedNode === "unassigned" || selectedNode === "exec"
     ? "unassigned"
     : selectedDeptId;
@@ -702,7 +704,7 @@ export function TeamView({
               </div>
             ) : null}
 
-            {viewMode !== "tree" && (hasOrgTree || fullOrg.executives.length > 0 || fullOrg.unassigned.length > 0) ? (
+            {(viewMode !== "tree" || isMobile) && (hasOrgTree || fullOrg.executives.length > 0 || fullOrg.unassigned.length > 0) ? (
               <CustomSelect
                 variant="compact"
                 value={selectedNode}
@@ -779,8 +781,8 @@ export function TeamView({
           </div>
         ) : (
           /* ===================== Mode 2: Interactive Org Tree + Grouped List ===================== */
-          <div className={`org-split-layout ${hasOrgTree ? "" : "single-col"}`}>
-            {hasOrgTree ? (
+          <div className={`org-split-layout ${hasOrgTree && !isMobile ? "" : "single-col"}`}>
+            {hasOrgTree && !isMobile ? (
               <aside className="card org-tree-sidebar" aria-label="公司组织架构树">
                 <div className="org-tree-header">
                   <div className="org-tree-header-title">

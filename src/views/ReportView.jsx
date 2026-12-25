@@ -23,6 +23,7 @@ import {
 } from "../sync.js";
 import { Checkbox, CustomDatePicker, CustomMonthPicker, CustomSelect, CustomWeekPicker } from "../components/FormControls.jsx";
 import { Icon } from "../components/Icons.jsx";
+import { useIsMobile } from "../useIsMobile.js";
 
 const WEBHOOK_SCOPE_LABEL = {
   personal: "个人专属群",
@@ -159,12 +160,14 @@ export function ReportView({
   const [selectedMonday, setSelectedMonday] = useState(() => dateKey(getMonday(new Date(`${todayKey}T00:00:00`))));
   const [monthKey, setMonthKey] = useState(() => todayKey.slice(0, 7));
 
-  // Primary view: Excel table first (matches company workflow), with 1-click switch to clean text
-  const [viewMode, setViewMode] = useState("excel"); // "excel" | "text"
+  const isMobile = useIsMobile(768);
+  // Primary view: Excel table first on desktop (matches company workflow), clean text first on mobile
+  const [viewMode, setViewMode] = useState(() => (typeof window !== "undefined" && window.innerWidth <= 768 ? "text" : "excel")); // "excel" | "text"
+  const [mobileWideTable, setMobileWideTable] = useState(false);
   const [groupByProject, setGroupByProject] = useState(() => initialScope !== "project");
   const [excelLayout, setExcelLayout] = useState("assessment"); // "assessment" | "standard" (monthly only)
   const [tone, setTone] = useState("chat"); // "chat" | "formal" | "exec"
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !(typeof window !== "undefined" && window.innerWidth <= 768));
 
   // Selection & inline edit overrides (automatically reset when scope/period changes)
   const [excludedIds, setExcludedIds] = useState(() => new Set());
@@ -1434,18 +1437,171 @@ export function ReportView({
                 </div>
               ) : null}
 
-              {/* Body: Excel Table OR Clean Text Editor */}
+              {/* Body: Excel Table (with Mobile Card Editor) OR Clean Text Editor */}
               {remoteLoading ? (
                 <div className="report-empty-pane">正在汇总当前周期的工作记录，请稍候…</div>
               ) : viewMode === "excel" ? (
                 !rows.length ? (
                   <div className="report-empty-pane">
                     {source.items.length
-                      ? "当前未勾选任何汇报事项，请在左侧勾选需要纳入表格的工作项。"
+                      ? "当前未勾选任何汇报事项，请先点击上方「筛选事项」勾选需要纳入的内容。"
                       : "当前时间范围内暂无任务排期或今日小事，可切换上方周期或范围查看。"}
                   </div>
+                ) : isMobile && !mobileWideTable ? (
+                  <div className={`mob-report-cards-wrap ${aiBusy ? "report-body-busy" : ""}`}>
+                    <div className="mob-report-mode-bar">
+                      <span>移动卡片模式 · 修改实时同步导出</span>
+                      <button
+                        type="button"
+                        className="btn btn-ghost btn-sm"
+                        style={{ height: 26, fontSize: 11.5, padding: "0 8px" }}
+                        onClick={() => setMobileWideTable(true)}
+                      >
+                        <Icon.Table size={12} /> 切横表
+                      </button>
+                    </div>
+                    <div className="mob-report-cards">
+                      {rows.map((row, idx) => (
+                        <article key={row.id} className="mob-report-card">
+                          <div className="mob-report-card-head">
+                            <span className="mob-report-idx tabular">{idx + 1}</span>
+                            <div style={{ flex: 1, minWidth: 0 }}>
+                              <EditableCell
+                                className="mob-report-card-title"
+                                value={cellVal(row, "name", row.name)}
+                                onChange={(val) => handleCellChange(row.id, "name", val)}
+                              />
+                              <div className="mob-report-card-badges">
+                                <span className={`badge ${row.isProjectGroup ? "badge-done" : "badge-neutral"}`}>
+                                  {row.isProjectGroup ? `项目 · ${row.subTaskCount}项` : row.category}
+                                </span>
+                                {!row.isProjectGroup && row.tag ? (
+                                  <span className="badge badge-active">{row.tag}</span>
+                                ) : null}
+                                <span className={`badge ${row.status === "已完成" ? "badge-done" : row.status === "推进中" ? "badge-active" : "badge-neutral"}`}>
+                                  {row.status}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="mob-report-meta tabular">
+                            <span>责任人：{row.owner}{row.members && row.members !== "—" ? ` · ${row.members}` : ""}</span>
+                            <span>
+                              {row.startLabel}
+                              {row.endLabel && row.endLabel !== row.startLabel ? ` ~ ${row.endLabel}` : ""}
+                            </span>
+                          </div>
+
+                          {isMonthlyAssessment ? (
+                            <div className="mob-report-fields">
+                              <div className="mob-report-field">
+                                <div className="mob-report-field-label">工作内容及结果要求</div>
+                                <EditableCell
+                                  className="mob-report-editable"
+                                  placeholder="补充结果要求…"
+                                  value={cellVal(row, "deliverables", row.deliverables)}
+                                  onChange={(val) => handleCellChange(row.id, "deliverables", val)}
+                                />
+                              </div>
+                              {source.weekBuckets.map((b, wi) => {
+                                const wp = cellVal(row, `w${wi}p`, row.weeks?.[wi]?.plan || "");
+                                const wd = cellVal(row, `w${wi}d`, row.weeks?.[wi]?.done || "");
+                                if (!wp && !wd) return null;
+                                return (
+                                  <div key={b.index} className="mob-report-week-box">
+                                    <div className="mob-report-field-label tabular">{b.label}（{b.shortRange}）</div>
+                                    <div className="mob-report-week-pair">
+                                      <div>
+                                        <span className="mob-report-mini-tag">计划</span>
+                                        <EditableCell
+                                          className="mob-report-editable"
+                                          value={wp}
+                                          onChange={(val) => handleCellChange(row.id, `w${wi}p`, val)}
+                                        />
+                                      </div>
+                                      <div>
+                                        <span className="mob-report-mini-tag">完成</span>
+                                        <EditableCell
+                                          className="mob-report-editable"
+                                          value={wd}
+                                          onChange={(val) => handleCellChange(row.id, `w${wi}d`, val)}
+                                        />
+                                      </div>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                              <div className="mob-report-field">
+                                <div className="mob-report-field-label">自评 / 备注</div>
+                                <EditableCell
+                                  className="mob-report-editable"
+                                  placeholder="补充自评或备注…"
+                                  value={cellVal(row, "risk", row.risk)}
+                                  onChange={(val) => handleCellChange(row.id, "risk", val)}
+                                />
+                              </div>
+                            </div>
+                          ) : (
+                            <div className="mob-report-fields">
+                              <div className="mob-report-field">
+                                <div className="mob-report-field-label">
+                                  {mode === "daily" ? "今日进展与完成情况" : mode === "monthly" ? "本月进展与完成情况" : "本周进展与完成情况"}
+                                </div>
+                                <EditableCell
+                                  className="mob-report-editable"
+                                  placeholder="填写进展…"
+                                  value={cellVal(row, "progress", row.progressText)}
+                                  onChange={(val) => handleCellChange(row.id, "progress", val)}
+                                />
+                              </div>
+                              <div className="mob-report-field">
+                                <div className="mob-report-field-label">
+                                  {mode === "daily" ? "明日计划" : mode === "monthly" ? "下月计划" : "下周计划"}
+                                </div>
+                                <EditableCell
+                                  className="mob-report-editable"
+                                  placeholder="填写下阶段计划…"
+                                  value={cellVal(row, "next", row.nextText)}
+                                  onChange={(val) => handleCellChange(row.id, "next", val)}
+                                />
+                              </div>
+                              {(row.risk || editedCells[row.id]?.risk) ? (
+                                <div className="mob-report-field">
+                                  <div className="mob-report-field-label">状态 / 风险备注</div>
+                                  <EditableCell
+                                    className="mob-report-editable report-excel-risk"
+                                    value={cellVal(row, "risk", row.risk)}
+                                    onChange={(val) => handleCellChange(row.id, "risk", val)}
+                                  />
+                                </div>
+                              ) : null}
+                            </div>
+                          )}
+                        </article>
+                      ))}
+                    </div>
+                    <div className="report-text-footer tabular">
+                      <span>点文字可直接编辑，复制与导出保留修改</span>
+                      <span>共 {rows.length} 项</span>
+                    </div>
+                  </div>
                 ) : isMonthlyAssessment ? (
-                  <div className={`report-excel-wrap ${aiBusy ? "report-body-busy" : ""}`}>
+                  <>
+                    {isMobile ? (
+                      <div className="mob-report-mode-bar">
+                        <span>横表预览（可左右滑动）</span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 26, fontSize: 11.5, padding: "0 8px" }}
+                          onClick={() => setMobileWideTable(false)}
+                        >
+                          切回卡片
+                        </button>
+                      </div>
+                    ) : null}
+                    <div className={`report-excel-wrap ${aiBusy ? "report-body-busy" : ""}`}>
                     <table className="report-excel-table monthly-assessment">
                       <thead>
                         <tr>
@@ -1540,8 +1696,22 @@ export function ReportView({
                       </tfoot>
                     </table>
                   </div>
+                  </>
                 ) : (
                   <>
+                    {isMobile ? (
+                      <div className="mob-report-mode-bar">
+                        <span>横表预览（可左右滑动）</span>
+                        <button
+                          type="button"
+                          className="btn btn-ghost btn-sm"
+                          style={{ height: 26, fontSize: 11.5, padding: "0 8px" }}
+                          onClick={() => setMobileWideTable(false)}
+                        >
+                          切回卡片
+                        </button>
+                      </div>
+                    ) : null}
                     <div className={`report-excel-wrap ${aiBusy ? "report-body-busy" : ""}`}>
                       <table className="report-excel-table standard-table">
                       <thead>
