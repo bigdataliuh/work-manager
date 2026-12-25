@@ -157,20 +157,23 @@ function EditableCell({
 
   return (
     <div className="report-excel-collapsible">
+      {overflows && !forceExpanded ? (
+        <div className="report-excel-cell-toolbar">
+          <button
+            type="button"
+            className="report-excel-expand-btn"
+            onClick={() => setExpanded((v) => !v)}
+          >
+            {isExpanded ? "收起" : "展开全部"}
+          </button>
+          {lineCount > 1 ? (
+            <span className="report-excel-cell-count tabular">共 {lineCount} 条</span>
+          ) : null}
+        </div>
+      ) : null}
       <div className={`report-excel-clip-wrap ${overflows && !isExpanded ? "is-clamped" : ""}`}>
         {editableNode}
       </div>
-      {overflows && !forceExpanded ? (
-        <button
-          type="button"
-          className="report-excel-expand-btn"
-          onClick={() => setExpanded((v) => !v)}
-        >
-          {isExpanded
-            ? "收起"
-            : (lineCount > 1 ? `展开全部（共 ${lineCount} 条）` : "展开全部")}
-        </button>
-      ) : null}
     </div>
   );
 }
