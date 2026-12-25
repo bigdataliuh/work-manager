@@ -93,7 +93,6 @@ export function MobileShell({
   onAddInboxItem,
   onEditInboxItem,
   onToggleInboxItem,
-  onClearCompletedInbox,
   onDeleteInboxItem,
   onConvertInboxToTask,
   onDeferItemToDay,
@@ -125,7 +124,6 @@ export function MobileShell({
   const [editingInboxText, setEditingInboxText] = useState("");
   const [showCarryOverDetail, setShowCarryOverDetail] = useState(false);
   const [showAllCarryOver, setShowAllCarryOver] = useState(false);
-  const [showOldCompletedInbox, setShowOldCompletedInbox] = useState(false);
   const [listening, setListening] = useState(false);
 
   // Tasks filter/sort state
@@ -303,30 +301,14 @@ export function MobileShell({
   const activeInbox = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return (data.inbox || []).filter((item) => {
-      if (isSelectedToday) {
-        if (item.done && item.doneDay !== safeTodayKey && (item.doneDay || item.day !== safeTodayKey)) return false;
-      } else {
-        const matchesDay = item.done
-          ? (item.doneDay === safeMobileDay || (!item.doneDay && item.day === safeMobileDay))
-          : item.day === safeMobileDay;
-        if (!matchesDay) return false;
-      }
+      const matchesDay = item.done
+        ? (item.doneDay === safeMobileDay || (!item.doneDay && item.day === safeMobileDay))
+        : (item.day === safeMobileDay || (isSelectedToday && !item.day));
+      if (!matchesDay) return false;
       if (q && !String(item.text || "").toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [data.inbox, isSelectedToday, safeTodayKey, safeMobileDay, searchQuery]);
-
-  const olderCompletedInbox = useMemo(
-    () => (isSelectedToday
-      ? (data.inbox || []).filter((item) => item.done && item.doneDay !== safeTodayKey && (item.doneDay || item.day !== safeTodayKey))
-      : []),
-    [data.inbox, isSelectedToday, safeTodayKey]
-  );
-
-  const totalCompletedInboxCount = useMemo(
-    () => (data.inbox || []).filter((item) => item.done).length,
-    [data.inbox]
-  );
+  }, [data.inbox, isSelectedToday, safeMobileDay, searchQuery]);
 
   const dayStat = useMemo(() => {
     let total = 0;
@@ -350,7 +332,7 @@ export function MobileShell({
       if (items?.length) count += items.filter((i) => !i.done).length;
     }
     for (const item of data.inbox || []) {
-      if (!item.done) count += 1;
+      if (!item.done && (item.day === safeTodayKey || !item.day)) count += 1;
     }
     return count;
   }, [data.tasks, data.inbox, safeTodayKey]);
@@ -956,41 +938,19 @@ export function MobileShell({
               </form>
             ) : null}
 
-            {/* Small Things / Inbox Card */}
-            {(activeInbox.length > 0 || olderCompletedInbox.length > 0) ? (
+            {/* Small Things / Inbox Card (Selected Day Only) */}
+            {activeInbox.length > 0 ? (
               <div className="card mob-section-card">
                 <div className="mob-section-head">
                   <div className="mob-section-title">
                     <Icon.Zap size={14} style={{ color: "var(--warning)" }} />
-                    <span>今日小事</span>
+                    <span>{isSelectedToday ? "今日小事" : "当日小事"}</span>
                     <span className="badge badge-neutral tabular">{activeInbox.filter((i) => !i.done).length} 待办</span>
-                  </div>
-                  <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
-                    {olderCompletedInbox.length > 0 ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ height: 26, fontSize: 11.5, padding: "0 7px" }}
-                        onClick={() => setShowOldCompletedInbox((v) => !v)}
-                      >
-                        {showOldCompletedInbox ? "收起历史" : `历史(${olderCompletedInbox.length})`}
-                      </button>
-                    ) : null}
-                    {!readOnly && totalCompletedInboxCount > 0 ? (
-                      <button
-                        type="button"
-                        className="btn btn-ghost btn-sm"
-                        style={{ height: 26, fontSize: 11.5, padding: "0 7px" }}
-                        onClick={() => onClearCompletedInbox?.()}
-                      >
-                        清理已完成
-                      </button>
-                    ) : null}
                   </div>
                 </div>
 
                 <div className="mob-plan-list">
-                  {[...activeInbox, ...(showOldCompletedInbox ? olderCompletedInbox : [])].map((item) => {
+                  {activeInbox.map((item) => {
                     const isEditing = editingInboxId === item.id;
                     const dayBadge = formatInboxDayBadge(item.day, safeTodayKey);
                     return (

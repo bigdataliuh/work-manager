@@ -70,7 +70,6 @@ export function TodayView({
   onAddInboxItem,
   onToggleInboxItem,
   onEditInboxItem,
-  onClearCompletedInbox,
   onDeleteInboxItem,
   onConvertInboxToTask,
   onDeferItemToDay,
@@ -93,7 +92,6 @@ export function TodayView({
   const [quickTitle, setQuickTitle] = useState("");
   const [showCarryOver, setShowCarryOver] = useState(true);
   const [showAllCarryOver, setShowAllCarryOver] = useState(false);
-  const [showOldCompletedInbox, setShowOldCompletedInbox] = useState(false);
   const [editingInboxId, setEditingInboxId] = useState(null);
   const [editingInboxText, setEditingInboxText] = useState("");
   const [guideDismissed, setGuideDismissed] = useState(() => loadOnboardingDismissed(user?.id));
@@ -171,19 +169,14 @@ export function TodayView({
     });
   }, [tasks, todayKey]);
 
+  // Today view only shows today's small things (future & past days remain visible in WeekView & reports)
   const activeInbox = useMemo(
-    () => inbox.filter((item) => !item.done || item.doneDay === todayKey || (!item.doneDay && item.day === todayKey)),
+    () => inbox.filter((item) => (
+      item.done
+        ? (item.doneDay === todayKey || (!item.doneDay && item.day === todayKey))
+        : (item.day === todayKey || !item.day)
+    )),
     [inbox, todayKey]
-  );
-
-  const olderCompletedInbox = useMemo(
-    () => inbox.filter((item) => item.done && item.doneDay !== todayKey && (item.doneDay || item.day !== todayKey)),
-    [inbox, todayKey]
-  );
-
-  const totalCompletedInboxCount = useMemo(
-    () => inbox.filter((item) => item.done).length,
-    [inbox]
   );
 
   const stats = useMemo(() => {
@@ -524,38 +517,16 @@ export function TodayView({
                 </form>
               ) : null}
 
-              {/* Quick Temporary Todos Section */}
-              {(activeInbox.length > 0 || olderCompletedInbox.length > 0) ? (
+              {/* Quick Temporary Todos Section (Today Only) */}
+              {activeInbox.length > 0 ? (
                 <div style={{ borderBottom: todayGroups.length ? "1px solid var(--border)" : "none" }}>
                   <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 14px 6px", fontSize: 12, fontWeight: 700, color: "var(--ink-muted)", flexWrap: "wrap", gap: 6 }}>
                     <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                       <Icon.Zap size={13} style={{ color: "#d97706" }} /> 今日小事 ({activeInbox.filter((i) => !i.done).length} 待完成)
                       <span className="badge badge-neutral" style={{ fontWeight: 500, fontSize: 10.5 }}>勾完自动进汇报</span>
                     </span>
-                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                      {olderCompletedInbox.length > 0 ? (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          style={{ height: 22, fontSize: 11.5 }}
-                          onClick={() => setShowOldCompletedInbox((v) => !v)}
-                        >
-                          {showOldCompletedInbox ? "隐藏历史已完成" : `历史已完成 (${olderCompletedInbox.length})`}
-                        </button>
-                      ) : null}
-                      {!readOnly && totalCompletedInboxCount > 0 ? (
-                        <button
-                          type="button"
-                          className="btn btn-ghost btn-sm"
-                          style={{ height: 22, fontSize: 11.5 }}
-                          onClick={() => onClearCompletedInbox?.()}
-                        >
-                          清理已完成 ({totalCompletedInboxCount})
-                        </button>
-                      ) : null}
-                    </div>
                   </div>
-                  {[...activeInbox, ...(showOldCompletedInbox ? olderCompletedInbox : [])].map((item) => {
+                  {activeInbox.map((item) => {
                     const isEditing = editingInboxId === item.id;
                     const dayBadge = formatInboxDayBadge(item.day, todayKey);
                     return (

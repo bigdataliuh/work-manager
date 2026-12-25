@@ -2364,11 +2364,6 @@ function App() {
             dispatch({ type: "editInboxItem", id, text });
             pushToast("今日小事已更新", "success", { onUndo: makeBoundUndo() });
           }}
-          onClearCompletedInbox={() => {
-            if (isReadOnlyWorkspace) return;
-            dispatch({ type: "clearCompletedInbox" });
-            pushToast("已清理已完成今日小事", "success", { onUndo: makeBoundUndo() });
-          }}
           onDeleteInboxItem={(id) => {
             if (isReadOnlyWorkspace) return;
             dispatch({ type: "deleteInboxItem", id });
@@ -2697,11 +2692,6 @@ function App() {
                   if (isReadOnlyWorkspace) return;
                   dispatch({ type: "editInboxItem", id, text });
                   pushToast("今日小事已更新", "success", { onUndo: makeBoundUndo() });
-                }}
-                onClearCompletedInbox={() => {
-                  if (isReadOnlyWorkspace) return;
-                  dispatch({ type: "clearCompletedInbox" });
-                  pushToast("已清理已完成今日小事", "success", { onUndo: makeBoundUndo() });
                 }}
                 onDeleteInboxItem={(id) => {
                   if (isReadOnlyWorkspace) return;
