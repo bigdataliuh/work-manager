@@ -1228,6 +1228,389 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
   };
 }
 
+const REPORT_INSIGHTS_MARKER = "<<<复盘要点>>>";
+
+export function buildReportPolishStreamSystemPrompt({ mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人", refine = "" } = {}) {
+  const safeScopeLabel = String(scopeLabel || "个人").replace(/[\r\n]+/g, " ").trim().slice(0, 40) || "个人";
+  const isAggregate = scope === "department" || scope === "project" || (!scope && /部门|团队|项目/.test(safeScopeLabel));
+
+  const styleMap = {
+    executive: "向管理层/老板汇报：结论先行、突出核心交付成果与量化结果、风险与需要协调的事项清晰置顶，语言精炼专业。",
+    team: "团队内部同步：结构清晰、分模块列出已完成/推进中/下阶段计划与配合节点，方便跨部门对齐。",
+    dingtalk: "钉钉/微信群快报：言简意赅、每条控制在 1~2 行内，手机端一眼扫完重点，不啰嗦。"
+  };
+  const styleDesc = Object.hasOwn(styleMap, style) ? styleMap[style] : "结构清晰、语言精炼专业。";
+
+  const refineNote = refine === "compact"
+    ? "额外精简指令：在原稿基础上进一步压缩篇幅约 40%，去掉重复铺垫与过程细节，每项工作尽量用 1 句凝练表达。"
+    : refine === "result"
+      ? "额外成果强化指令：优先把已完成的交付结果、关键进展与数据节点往前放，弱化日常琐碎动作，凸显实际产出。"
+      : "";
+
+  const formatRule = format === "formal"
+    ? "排版要求：使用正式中文汇报结构（一、核心成果 / 二、推进中事项 / 三、下阶段计划 / 四、风险与需协调，子项用 1. 2. 编号），严禁出现 ###、##、** 等任何 Markdown 源码符号！"
+    : format === "compact"
+      ? "排版要求：使用精简清单体（用【模块名】+ 1. 2. 一行一条），严禁出现 ###、##、** 等任何 Markdown 源码符号！"
+      : "排版要求：使用适合直接发钉钉/微信群聊的纯中文清爽排版（使用【模块名】、1. 2. 编号与 · 子项），严禁出现 ###、##、** 等任何 Markdown 源码符号！";
+
+  const scopeGuidance = isAggregate
+    ? `汇总专项要求（当前为多人/跨团队汇总，务必执行）：
+1. 跨人合并去重：多位成员围绕同一项目或同一事项的零散进度，必须合并成一条主线进展（可在句尾括号简注主要参与人），绝不按人头机械罗列流水账。
+2. 核心交付与卡点置顶：优先提炼整体交付结果；把所有阻塞卡点、逾期风险以及需要管理层拍板/跨部门协调的事项单独集中写清（注明涉及事项、责任人与卡点）。
+3. 便于管理层 30 秒速览：高度浓缩合并同类常规事务，正文控制在 800~1600 字以内。`
+    : `个人汇报专项要求：
+1. 零散待办成果化：将零碎的今日小事与日常推进按项目或业务主题归类合并，提炼为清晰的阶段成果与推进结果，避免机械照抄流水账。
+2. 严守事实边界：严格基于原文记录润色，绝不虚构未完成的指标、数据或结论。`;
+
+  const modeLabel = mode === "monthly" ? "月报" : mode === "weekly" ? "周报" : "日报";
+  return `你是资深企业运营与汇报顾问。
+请基于用户提供的原始${safeScopeLabel}${modeLabel}素材，在不编造任何不存在事实的前提下，提炼润色为高质量工作汇报，并在正文结束后附简明复盘要点。
+风格要求：${styleDesc}
+${refineNote ? `${refineNote}\n` : ""}${scopeGuidance}
+${formatRule}
+输出格式要求（严格遵守，不要输出 JSON，不要加任何开场白或解释）：
+1. 直接从第一行开始输出完整可直接复制或发群聊的纯中文汇报正文（禁止 Markdown 源码符号如 ###、**、\`\`\`）。
+2. 正文全部写完后，另起一行输出独立分隔符 ${REPORT_INSIGHTS_MARKER}，并在其后按以下结构列出精炼复盘要点（每类 1~3 条，无风险则省略该类）：
+${REPORT_INSIGHTS_MARKER}
+【核心亮点】
+- 亮点1
+【需关注风险】
+- 风险1
+【下阶段建议】
+- 建议1`;
+}
+
+export function splitStreamedPolishedReport(rawOutput) {
+  const cleaned = String(rawOutput || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .trim();
+  if (!cleaned) {
+    return { polishedText: "", highlights: [], risks: [], nextSuggestions: [] };
+  }
+
+  const markerIdx = cleaned.indexOf(REPORT_INSIGHTS_MARKER);
+  const rawBody = markerIdx >= 0 ? cleaned.slice(0, markerIdx) : cleaned;
+  const rawInsights = markerIdx >= 0 ? cleaned.slice(markerIdx + REPORT_INSIGHTS_MARKER.length) : "";
+
+  const polishedText = normalizeAiText(rawBody, { stripMarkdown: true });
+  const highlights = [];
+  const risks = [];
+  const nextSuggestions = [];
+
+  if (rawInsights.trim()) {
+    let bucket = null;
+    for (const rawLine of rawInsights.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      if (/^[【[]?\s*(?:核心亮点|亮点)/.test(line)) { bucket = highlights; continue; }
+      if (/^[【[]?\s*(?:需关注风险|风险|卡点)/.test(line)) { bucket = risks; continue; }
+      if (/^[【[]?\s*(?:下阶段建议|建议|下周建议|下月建议)/.test(line)) { bucket = nextSuggestions; continue; }
+      if (!bucket) continue;
+      const item = normalizeAiText(
+        line.replace(/^[-·•*]\s*/, "").replace(/^\d+[.、)）]\s*/, ""),
+        { stripMarkdown: true }
+      );
+      if (!item || /^(?:无|暂无|暂无风险|无明显风险)[。.]?$/.test(item)) continue;
+      if (bucket.length < 5) bucket.push(item);
+    }
+  }
+
+  return { polishedText, highlights, risks, nextSuggestions };
+}
+
+export async function aiPolishReportStream(
+  user,
+  { rawReport, mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人", refine = "" } = {},
+  { signal = null, emit = () => {} } = {}
+) {
+  const cleanRaw = String(rawReport || "").trim();
+  if (!cleanRaw || cleanRaw.length > 30000) {
+    throw Object.assign(new Error("汇报原文不能为空且不超过 30000 字"), { code: "INVALID_INPUT" });
+  }
+  if (signal?.aborted) {
+    throw Object.assign(new Error("请求已取消"), { code: "CLIENT_ABORTED" });
+  }
+
+  const cfg = await loadAiRuntimeConfig();
+  if (!cfg.configured || !cfg.enabled) {
+    throw Object.assign(new Error("AI 服务尚未配置或已关闭，请联系超级管理员在设置中心配置模型 API Key"), { code: "AI_NOT_CONFIGURED" });
+  }
+
+  const safeBaseUrl = await validateSafeAiBaseUrl(cfg.baseUrl, { resolveDns: cfg.provider === "custom" });
+  const inFlight = activeAiCallsByUser.get(user.id) || 0;
+  if (inFlight >= MAX_CONCURRENT_AI_PER_USER) {
+    throw Object.assign(new Error("你有多个 AI 请求正在处理中，请稍候完成后再试"), { code: "AI_RATE_LIMITED" });
+  }
+
+  activeAiCallsByUser.set(user.id, inFlight + 1);
+  const started = Date.now();
+  const systemPrompt = buildReportPolishStreamSystemPrompt({ mode, style, format, scope, scopeLabel, refine });
+  const maxTokens = cleanRaw.length > 4000 ? 4800 : 3400;
+  const routed = resolveModelForTier(cfg, "primary");
+  const initialModel = routed.model;
+  const fallbackModel = routed.fallbackModel;
+  const isDashScope = /dashscope\.aliyuncs\.com/i.test(safeBaseUrl);
+  const totalBudgetMs = 115000;
+  const deadlineAt = started + totalBudgetMs;
+
+  const streamSingleModel = async (targetModel, attemptDeadlineAt) => {
+    const buildBody = (withDisableThinking) => {
+      const body = {
+        model: targetModel,
+        temperature: 0.25,
+        max_tokens: maxTokens,
+        stream: true,
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: cleanRaw }
+        ]
+      };
+      if (withDisableThinking) body.enable_thinking = false;
+      return body;
+    };
+
+    const doFetch = (withDisableThinking) => {
+      const remaining = Math.max(10000, attemptDeadlineAt - Date.now());
+      return fetch(`${safeBaseUrl}/chat/completions`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfg.apiKey}`
+        },
+        body: JSON.stringify(buildBody(withDisableThinking)),
+        redirect: "error",
+        signal: buildCombinedSignal(remaining, signal)
+      });
+    };
+
+    let response;
+    let usedDisableThinking = isDashScope;
+    try {
+      response = await doFetch(usedDisableThinking);
+      if (response.status === 400 && usedDisableThinking) {
+        const probe = await response.clone().text().catch(() => "");
+        if (/enable_thinking|thinking|unknown|unsupported/i.test(probe)) {
+          usedDisableThinking = false;
+          response = await doFetch(false);
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { code: "CLIENT_ABORTED" });
+      const isTimeout = error?.name === "TimeoutError" || /timed out|timeout|aborted/i.test(String(error?.message || ""));
+      return {
+        ok: false,
+        retryable: true,
+        statusTag: isTimeout ? "timeout" : "network_error",
+        clientHint: isTimeout ? "AI 响应超时，请稍后重试" : "AI 服务连接异常，请稍后重试"
+      };
+    }
+
+    if (!response.ok) {
+      const errData = await response.json().catch(() => ({}));
+      const rawMsg = errData?.error?.message || errData?.message || `HTTP ${response.status}`;
+      console.warn(`[ai] stream polish HTTP ${response.status} model=${targetModel}:`, rawMsg);
+      const clientHint = response.status === 401 || response.status === 403
+        ? "模型 API Key 无效或权限不足，请在设置中心核对"
+        : response.status === 429
+          ? "上游模型调用频率受限，请稍后重试"
+          : `AI 模型服务暂时不可用（HTTP ${response.status}）`;
+      return {
+        ok: false,
+        retryable: response.status === 429 || response.status >= 500 || (response.status === 404 && targetModel !== cfg.model),
+        statusTag: `http_${response.status}`,
+        clientHint
+      };
+    }
+
+    if (!response.body) {
+      return { ok: false, retryable: true, statusTag: "no_stream_body", clientHint: "模型响应流异常，请稍后重试" };
+    }
+
+    emit("start", { model: targetModel });
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let sseBuffer = "";
+    let rawAcc = "";
+    let emittedLen = 0;
+    let emittedAnyDelta = false;
+    let reachedInsights = false;
+    let insideThink = false;
+    let promptTokens = 0;
+    let completionTokens = 0;
+    const guardLen = REPORT_INSIGHTS_MARKER.length;
+
+    const pushDelta = (deltaText) => {
+      if (!deltaText) return;
+      rawAcc += deltaText;
+
+      if (rawAcc.includes("<think>")) {
+        const endIdx = rawAcc.indexOf("</think>");
+        if (endIdx < 0) {
+          insideThink = true;
+          return;
+        }
+        rawAcc = rawAcc.replace(/<think>[\s\S]*?<\/think>/gi, "").replace(/^\s+/, "");
+        insideThink = false;
+      }
+      if (insideThink || reachedInsights) return;
+
+      const markerIdx = rawAcc.indexOf(REPORT_INSIGHTS_MARKER);
+      if (markerIdx >= 0) {
+        const safeDelta = rawAcc.slice(emittedLen, markerIdx);
+        if (safeDelta) {
+          emittedLen = markerIdx;
+          emittedAnyDelta = true;
+          emit("delta", { text: safeDelta });
+        }
+        reachedInsights = true;
+        emit("stage", { stage: "insights" });
+        return;
+      }
+
+      const safeEnd = Math.max(emittedLen, rawAcc.length - guardLen);
+      if (safeEnd > emittedLen) {
+        const safeDelta = rawAcc.slice(emittedLen, safeEnd);
+        emittedLen = safeEnd;
+        emittedAnyDelta = true;
+        emit("delta", { text: safeDelta });
+      }
+    };
+
+    const consumeDataLine = (rawPayload) => {
+      const payload = rawPayload.trim();
+      if (!payload || payload === "[DONE]") return;
+      let parsed;
+      try { parsed = JSON.parse(payload); } catch { return; }
+      if (parsed?.usage) {
+        if (parsed.usage.prompt_tokens) promptTokens = Number(parsed.usage.prompt_tokens) || promptTokens;
+        if (parsed.usage.completion_tokens) completionTokens = Number(parsed.usage.completion_tokens) || completionTokens;
+      }
+      const delta = parsed?.choices?.[0]?.delta;
+      if (typeof delta?.content === "string" && delta.content) {
+        pushDelta(delta.content);
+      } else if (Array.isArray(delta?.content)) {
+        for (const part of delta.content) {
+          if (typeof part === "string" && part) pushDelta(part);
+          else if (part && typeof part.text === "string" && part.text) pushDelta(part.text);
+        }
+      }
+    };
+
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        sseBuffer += decoder.decode(value, { stream: true });
+        const lines = sseBuffer.split(/\r?\n/);
+        sseBuffer = lines.pop() || "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed.startsWith("data:")) continue;
+          consumeDataLine(trimmed.slice(5));
+        }
+      }
+      if (sseBuffer.trim().startsWith("data:")) {
+        consumeDataLine(sseBuffer.trim().slice(5));
+      }
+    } catch (error) {
+      if (signal?.aborted) throw Object.assign(new Error("请求已取消"), { code: "CLIENT_ABORTED" });
+      console.warn(`[ai] stream polish interrupted model=${targetModel} emitted=${emittedAnyDelta}:`, error?.message || error);
+      return {
+        ok: false,
+        retryable: !emittedAnyDelta,
+        statusTag: "stream_error",
+        clientHint: "AI 流式生成中断，请稍后重试"
+      };
+    } finally {
+      try { reader.releaseLock(); } catch { /* ignore */ }
+    }
+
+    // Flush any tail text left in the guard buffer if marker never appeared
+    if (!reachedInsights && !insideThink && rawAcc.length > emittedLen) {
+      const tail = rawAcc.slice(emittedLen);
+      if (tail) {
+        emittedLen = rawAcc.length;
+        emit("delta", { text: tail });
+      }
+    }
+
+    const finalParsed = splitStreamedPolishedReport(rawAcc);
+    if (!finalParsed.polishedText) {
+      return {
+        ok: false,
+        retryable: !emittedAnyDelta,
+        statusTag: "empty_stream",
+        clientHint: "AI 未返回有效润色内容，请稍后重试"
+      };
+    }
+
+    return {
+      ok: true,
+      model: targetModel,
+      promptTokens,
+      completionTokens,
+      ...finalParsed
+    };
+  };
+
+  try {
+    const firstDeadlineAt = fallbackModel
+      ? started + Math.min(totalBudgetMs, Math.max(25000, Math.floor(totalBudgetMs * 0.65)))
+      : deadlineAt;
+
+    let attempt = await streamSingleModel(initialModel, firstDeadlineAt);
+    let usedFallback = false;
+
+    if (!attempt.ok && attempt.retryable && fallbackModel && !signal?.aborted && (deadlineAt - Date.now()) > 12000) {
+      console.warn(`[ai] stream polish fallback from=${initialModel} to=${fallbackModel} reason=${attempt.statusTag}`);
+      const second = await streamSingleModel(fallbackModel, deadlineAt);
+      attempt = second;
+      if (second.ok) usedFallback = true;
+    }
+
+    const durationMs = Date.now() - started;
+    if (!attempt.ok) {
+      await recordAiUsage({
+        userId: user.id,
+        feature: "polish_report",
+        model: usedFallback ? fallbackModel : initialModel,
+        durationMs,
+        status: attempt.statusTag || "error"
+      });
+      throw Object.assign(
+        new Error(attempt.clientHint || "AI 润色失败，请稍后重试"),
+        { code: "AI_UPSTREAM_ERROR" }
+      );
+    }
+
+    await recordAiUsage({
+      userId: user.id,
+      feature: "polish_report",
+      model: attempt.model,
+      promptTokens: attempt.promptTokens,
+      completionTokens: attempt.completionTokens,
+      durationMs,
+      status: usedFallback ? "fallback_ok" : "ok"
+    });
+
+    const payload = {
+      model: attempt.model,
+      polishedText: attempt.polishedText,
+      highlights: attempt.highlights,
+      risks: attempt.risks,
+      nextSuggestions: attempt.nextSuggestions
+    };
+    emit("done", payload);
+    return payload;
+  } finally {
+    const cur = activeAiCallsByUser.get(user.id) || 1;
+    if (cur <= 1) activeAiCallsByUser.delete(user.id);
+    else activeAiCallsByUser.set(user.id, cur - 1);
+  }
+}
+
 /**
  * Slim table rows before sending to the LLM:
  * - In monthly assessment mode, keep ONLY non-empty week entries as `{ i, p, d }` and omit redundant progress/next fields.

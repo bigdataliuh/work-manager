@@ -4473,6 +4473,12 @@ textarea:focus-visible,
   background: var(--surface);
 }
 
+.report-textarea.is-streaming {
+  background: var(--surface);
+  border-color: rgba(109, 40, 217, 0.42);
+  box-shadow: 0 0 0 3px rgba(109, 40, 217, 0.08);
+}
+
 .report-text-footer {
   display: flex;
   align-items: center;

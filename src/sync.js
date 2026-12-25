@@ -893,6 +893,103 @@ export async function aiPolishReport(payload, { signal } = {}) {
   return request("/ai/polish-report", { method: "POST", body: JSON.stringify(payload), signal });
 }
 
+export async function aiPolishReportStream(payload, { signal, onEvent } = {}) {
+  let response;
+  try {
+    response = await fetch(`${getApiBase()}/ai/polish-report/stream`, {
+      method: "POST",
+      credentials: "include",
+      signal,
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "X-Requested-With": "fetch"
+      },
+      body: JSON.stringify(payload || {})
+    });
+  } catch (err) {
+    if (err?.name === "AbortError" || signal?.aborted) {
+      const abortErr = new Error("请求已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      throw abortErr;
+    }
+    throw err;
+  }
+
+  if (!response.ok) {
+    let errPayload = null;
+    try { errPayload = await response.json(); } catch { errPayload = null; }
+    const error = new Error(errPayload?.message || `请求失败 (${response.status})`);
+    error.status = response.status;
+    error.payload = errPayload;
+    if (response.status === 401) unauthorizedHandler?.(error);
+    throw error;
+  }
+
+  if (!response.body) {
+    throw new Error("浏览器不支持流式响应");
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder("utf-8");
+  let buffer = "";
+  let donePayload = null;
+  let streamError = null;
+
+  function dispatchBlock(block) {
+    if (!block.trim()) return;
+    let eventName = "message";
+    const dataLines = [];
+    for (const rawLine of block.split(/\r?\n/)) {
+      if (rawLine.startsWith("event:")) {
+        eventName = rawLine.slice(6).trim();
+      } else if (rawLine.startsWith("data:")) {
+        dataLines.push(rawLine.slice(5).trim());
+      }
+    }
+    if (!dataLines.length) return;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(dataLines.join("\n"));
+    } catch {
+      parsed = { raw: dataLines.join("\n") };
+    }
+    if (eventName === "done") donePayload = parsed;
+    if (eventName === "error") streamError = parsed;
+    onEvent?.(eventName, parsed);
+  }
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const blocks = buffer.split(/\r?\n\r?\n/);
+      buffer = blocks.pop() || "";
+      for (const block of blocks) {
+        dispatchBlock(block);
+      }
+    }
+    if (buffer.trim()) dispatchBlock(buffer);
+  } catch (err) {
+    if (err?.name === "AbortError" || signal?.aborted) {
+      const abortErr = new Error("请求已取消");
+      abortErr.name = "AbortError";
+      abortErr.code = "ABORTED";
+      throw abortErr;
+    }
+    throw err;
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+
+  if (streamError) {
+    throw Object.assign(new Error(streamError.message || "AI 润色失败，请重试"), { code: streamError.code || "AI_ERROR" });
+  }
+  return donePayload;
+}
+
 export async function aiPolishReportTable(payload, { signal } = {}) {
   return request("/ai/polish-report-table", { method: "POST", body: JSON.stringify(payload), signal });
 }

@@ -18,6 +18,7 @@ import {
   extractJsonFromText,
   extractPolishedReportPayload,
   resolveModelForTier,
+  splitStreamedPolishedReport,
   validateSafeAiBaseUrl
 } from "../server/ai-service.js";
 import {
@@ -2084,5 +2085,40 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     const plainRecovered = extractPolishedReportPayload(plainReport, { allowPlainText: true });
     assert.ok(plainRecovered);
     assert.match(plainRecovered.polishedText, /AI视听平台完成合同归档与验收/);
+  });
+
+  test("splitStreamedPolishedReport separates body and insights cleanly and strips markdown/think tags", () => {
+    const streamed = `<think>先整理一下要点</think>
+数智拓展工作周报（第52周）
+
+【本周已完成】
+1. **AI视听平台**：完成多份合同归档与验收。
+2. "大报恩寺"智能馆长：完成20个点位采集。
+<<<复盘要点>>>
+【核心亮点】
+- 完成 AI视听平台 重点合同归档与开票
+- 推进大报恩寺智能馆长首批采集
+【需关注风险】
+- 无
+【下阶段建议】
+1. 跟进 71w 验收单回寄进度`;
+
+    const parsed = splitStreamedPolishedReport(streamed);
+    assert.equal(parsed.polishedText.includes("<think>"), false);
+    assert.equal(parsed.polishedText.includes("**"), false);
+    assert.equal(parsed.polishedText.includes("<<<复盘要点>>>"), false);
+    assert.match(parsed.polishedText, /AI视听平台：完成多份合同归档与验收/);
+    assert.match(parsed.polishedText, /"大报恩寺"智能馆长/);
+    assert.deepEqual(parsed.highlights, [
+      "完成 AI视听平台 重点合同归档与开票",
+      "推进大报恩寺智能馆长首批采集"
+    ]);
+    assert.deepEqual(parsed.risks, []);
+    assert.deepEqual(parsed.nextSuggestions, ["跟进 71w 验收单回寄进度"]);
+
+    // Gracefully handles output where model omitted the insights marker
+    const bodyOnly = splitStreamedPolishedReport("个人工作日报\n【今日完成】\n1. 完成评审");
+    assert.match(bodyOnly.polishedText, /完成评审/);
+    assert.deepEqual(bodyOnly.highlights, []);
   });
 });

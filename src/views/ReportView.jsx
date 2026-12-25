@@ -15,7 +15,7 @@ import {
   resolveReportCellValue
 } from "../reportXlsx.js";
 import {
-  aiPolishReport,
+  aiPolishReportStream,
   aiPolishReportTable,
   getTeamReport,
   listDingTalkWebhooks,
@@ -256,12 +256,15 @@ export function ReportView({
   const [aiBusy, setAiBusy] = useState(false);
   const [aiPendingRefine, setAiPendingRefine] = useState(null); // null | "" | "compact" | "result"
   const [aiElapsedSec, setAiElapsedSec] = useState(0);
+  const [aiStreamText, setAiStreamText] = useState("");
+  const [aiStreamStage, setAiStreamStage] = useState(""); // "" | "writing" | "insights"
   const [aiTextResult, setAiTextResult] = useState(null); // { text, model, highlights, risks, nextSuggestions, refine }
   const [aiTableResult, setAiTableResult] = useState(null); // { rowsById, model, summary, layout, refine }
   const [showAiVersion, setShowAiVersion] = useState(true);
   const [insightsExpanded, setInsightsExpanded] = useState(false);
   const aiSeqRef = useRef(0);
   const aiAbortRef = useRef(null);
+  const reportTextareaRef = useRef(null);
 
   // DingTalk Push state
   const [webhooks, setWebhooks] = useState([]);
@@ -278,6 +281,8 @@ export function ReportView({
     }
     setAiBusy(false);
     setAiPendingRefine(null);
+    setAiStreamText("");
+    setAiStreamStage("");
   }, []);
 
   useEffect(() => {
@@ -531,11 +536,24 @@ export function ReportView({
     ? aiTableResult.rowsById
     : null;
 
+  const isStreamingText = aiBusy && viewMode === "text" && aiStreamText.length > 0;
+
   const displayedText = useMemo(() => {
+    if (isStreamingText) return aiStreamText;
     if (editedText !== null) return editedText;
     if (showAiVersion && aiTextResult?.text) return aiTextResult.text;
     return rawTextReport;
-  }, [editedText, showAiVersion, aiTextResult, rawTextReport]);
+  }, [isStreamingText, aiStreamText, editedText, showAiVersion, aiTextResult, rawTextReport]);
+
+  useEffect(() => {
+    if (!isStreamingText) return;
+    const el = reportTextareaRef.current;
+    if (!el) return;
+    const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    if (distFromBottom < 120) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [isStreamingText, aiStreamText]);
 
   const workbookData = useMemo(() => buildReportWorkbookData({
     title: reportTitle,
@@ -764,7 +782,11 @@ export function ReportView({
         );
       } else {
         const aiCfg = TONE_TO_AI_PARAMS[tone] || TONE_TO_AI_PARAMS.chat;
-        const res = await aiPolishReport({
+        setAiStreamText("");
+        setAiStreamStage("");
+        let streamedAcc = "";
+
+        const res = await aiPolishReportStream({
           rawReport: rawTextReport,
           mode,
           style: aiCfg.style,
@@ -772,19 +794,35 @@ export function ReportView({
           scope,
           scopeLabel,
           refine: refineDirective
-        }, { signal: controller.signal });
+        }, {
+          signal: controller.signal,
+          onEvent: (eventName, payload) => {
+            if (seq !== aiSeqRef.current) return;
+            if (eventName === "delta" && payload?.text) {
+              streamedAcc += payload.text;
+              setAiStreamStage("writing");
+              setAiStreamText(streamedAcc);
+            } else if (eventName === "stage" && payload?.stage) {
+              setAiStreamStage(payload.stage);
+            }
+          }
+        });
 
         if (seq !== aiSeqRef.current) return;
+        const finalText = res?.polishedText || streamedAcc.trim();
+        if (!finalText) throw new Error("AI 未返回有效润色内容，请重试");
         setAiTextResult({
-          text: res.polishedText,
-          model: res.model,
-          highlights: res.highlights || [],
-          risks: res.risks || [],
-          nextSuggestions: res.nextSuggestions || [],
+          text: finalText,
+          model: res?.model || "",
+          highlights: res?.highlights || [],
+          risks: res?.risks || [],
+          nextSuggestions: res?.nextSuggestions || [],
           refine: refineDirective
         });
         setShowAiVersion(true);
         setEditedText(null);
+        setAiStreamText("");
+        setAiStreamStage("");
         onToast?.("AI 已完成汇报润色，可随时切回「原始汇总」对照");
       }
     } catch (err) {
@@ -795,6 +833,8 @@ export function ReportView({
       if (seq === aiSeqRef.current) {
         setAiBusy(false);
         setAiPendingRefine(null);
+        setAiStreamText("");
+        setAiStreamStage("");
       }
       onRefreshAiStatus?.();
     }
@@ -1538,16 +1578,26 @@ export function ReportView({
                       <span className="report-ai-spinner" aria-hidden="true" />
                       <div className="report-ai-loading-copy">
                         <strong>
-                          {aiPendingRefine === "compact"
-                            ? "AI 正在按「更精简」口径重新提炼…"
-                            : aiPendingRefine === "result"
-                              ? "AI 正在按「突出成果」口径重新提炼…"
-                              : viewMode === "excel"
-                                ? `AI 正在提炼并去重 ${Math.min(rows.length, 80)} 行表格内容…`
-                                : "AI 正在润色汇报正文并提炼核心亮点…"}
+                          {viewMode === "text" && aiStreamStage === "insights"
+                            ? "正文已生成，正在整理复盘要点…"
+                            : viewMode === "text" && isStreamingText
+                              ? (aiPendingRefine === "compact"
+                                  ? "AI 正在实时生成「更精简」版本…"
+                                  : aiPendingRefine === "result"
+                                    ? "AI 正在实时生成「突出成果」版本…"
+                                    : "AI 正在实时流式撰写汇报正文…")
+                              : aiPendingRefine === "compact"
+                                ? "AI 正在按「更精简」口径重新提炼…"
+                                : aiPendingRefine === "result"
+                                  ? "AI 正在按「突出成果」口径重新提炼…"
+                                  : viewMode === "excel"
+                                    ? `AI 正在提炼并去重 ${Math.min(rows.length, 80)} 行表格内容…`
+                                    : "AI 正在阅读原文并准备流式润色…"}
                         </strong>
                         <span className="report-ai-elapsed tabular">
-                          已进行 {aiElapsedSec}s · 完成后将自动更新下方内容
+                          {viewMode === "text" && isStreamingText
+                            ? `已生成 ${aiStreamText.length} 字 · ${aiElapsedSec}s`
+                            : `已进行 ${aiElapsedSec}s · ${viewMode === "text" ? "即将实时输出到下方正文" : "完成后将自动更新下方内容"}`}
                         </span>
                       </div>
                     </div>
@@ -2352,17 +2402,24 @@ export function ReportView({
                   </>
                 )
               ) : (
-                <div className={`report-text-wrap ${aiBusy ? "report-body-busy" : ""}`}>
+                <div className={`report-text-wrap ${aiBusy && !isStreamingText ? "report-body-busy" : ""}`}>
                   <textarea
-                    className="report-textarea"
+                    ref={reportTextareaRef}
+                    className={`report-textarea ${isStreamingText ? "is-streaming" : ""}`}
                     aria-label="汇报内容"
+                    readOnly={aiBusy}
                     placeholder="当前时间范围内暂无勾选的汇报事项，可直接输入或切换周期…"
                     value={displayedText}
-                    onChange={(event) => setEditedText(event.target.value)}
+                    onChange={(event) => {
+                      if (aiBusy) return;
+                      setEditedText(event.target.value);
+                    }}
                   />
                   <div className="report-text-footer tabular">
                     <span>
-                      {effectiveGroupByProject ? "已按项目归类" : "按任务明细展示"} · 自动隐藏空板块 · 可直接编辑微调
+                      {isStreamingText
+                        ? "AI 正在实时撰写，完成后可直接编辑微调"
+                        : `${effectiveGroupByProject ? "已按项目归类" : "按任务明细展示"} · 自动隐藏空板块 · 可直接编辑微调`}
                     </span>
                     <span>共 {displayedText.length} 字</span>
                   </div>

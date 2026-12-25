@@ -37,6 +37,7 @@ import { diffIsoDays, isValidIsoDay } from "./date-utils.js";
 import {
   aiBreakdownTask,
   aiPolishReport,
+  aiPolishReportStream,
   aiPolishReportTable,
   ensureAiSchema,
   getAdminAiConfigView,
@@ -1975,6 +1976,54 @@ app.post("/api/ai/polish-report", requireAuth, async (request, response, next) =
     handleAiError(error, response, next);
   } finally {
     cleanup();
+  }
+});
+
+app.post("/api/ai/polish-report/stream", requireAuth, async (request, response, next) => {
+  const controller = new AbortController();
+  let responseFinished = false;
+  response.on("finish", () => { responseFinished = true; });
+  response.on("close", () => {
+    if (!responseFinished) controller.abort();
+  });
+
+  let heartbeatTimer = null;
+  const emit = (eventName, payload) => {
+    if (response.writableEnded || responseFinished) return;
+    if (!response.headersSent) {
+      response.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+      response.setHeader("Cache-Control", "no-cache, no-transform");
+      response.setHeader("Connection", "keep-alive");
+      response.setHeader("X-Accel-Buffering", "no");
+      response.flushHeaders?.();
+      heartbeatTimer = setInterval(() => {
+        if (!response.writableEnded && !responseFinished) {
+          response.write(": ping\n\n");
+        }
+      }, 12000);
+    }
+    response.write(`event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`);
+  };
+
+  try {
+    await aiPolishReportStream(request.user, request.body || {}, {
+      signal: controller.signal,
+      emit
+    });
+    if (!response.writableEnded) response.end();
+  } catch (error) {
+    if (error?.code === "CLIENT_ABORTED" || controller.signal.aborted) {
+      if (!response.writableEnded) response.end();
+      return;
+    }
+    if (response.headersSent) {
+      emit("error", { message: error?.message || "AI 润色失败，请重试", code: error?.code || "AI_ERROR" });
+      if (!response.writableEnded) response.end();
+      return;
+    }
+    handleAiError(error, response, next);
+  } finally {
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
   }
 });
 
