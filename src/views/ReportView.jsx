@@ -61,6 +61,12 @@ function pickSmartWebhookId(list, { scope, departmentId, projectId }) {
   return personal ? String(personal.id) : "";
 }
 
+function countWeekCellLines(text) {
+  const s = String(text || "").trim();
+  if (!s || s === "—" || s === "推进中") return 0;
+  return s.split("\n").filter((l) => l.trim()).length;
+}
+
 /**
  * Inline editable table cell with zero cursor-jump (Chinese IME safe),
  * optional vertical clamping for long multi-line cells, and clean SSR rendering.
@@ -227,6 +233,11 @@ export function ReportView({
   const [tone, setTone] = useState("chat"); // "chat" | "formal" | "exec"
   const [sidebarOpen, setSidebarOpen] = useState(() => !(typeof window !== "undefined" && window.innerWidth <= 768));
   const [expandAllRows, setExpandAllRows] = useState(false);
+  const [monthlyWeekTab, setMonthlyWeekTab] = useState("overview"); // "overview" | 0..5
+  const [expandedMonthlyRowIds, setExpandedMonthlyRowIds] = useState(() => new Set());
+  const [showEmptyWeeksByRow, setShowEmptyWeeksByRow] = useState({});
+  const [focusedWeekByRow, setFocusedWeekByRow] = useState({});
+  const [monthlyOnlyActiveWeek, setMonthlyOnlyActiveWeek] = useState(false);
 
   // Selection & inline edit overrides (automatically reset when scope/period changes)
   const [excludedIds, setExcludedIds] = useState(() => new Set());
@@ -288,6 +299,11 @@ export function ReportView({
     setInsightsExpanded(false);
     setEditedCells({});
     setEditedText(null);
+    setMonthlyWeekTab("overview");
+    setExpandedMonthlyRowIds(new Set());
+    setShowEmptyWeeksByRow({});
+    setFocusedWeekByRow({});
+    setMonthlyOnlyActiveWeek(false);
   }, [cancelActiveAi]);
 
   useEffect(() => () => {
@@ -855,6 +871,81 @@ export function ReportView({
     }) || "");
     return prog.length > 220 || prog.split("\n").length > 6 || next.length > 220 || next.split("\n").length > 6;
   }), [rows, editedCells, activeAiTableRows]);
+
+  // Safe active week index for Monthly Assessment single-week tab
+  const activeMonthlyWeekIdx = (
+    typeof monthlyWeekTab === "number" &&
+    monthlyWeekTab >= 0 &&
+    monthlyWeekTab < source.weekBuckets.length
+  ) ? monthlyWeekTab : null;
+
+  const activeMonthlyBucket = activeMonthlyWeekIdx !== null
+    ? source.weekBuckets[activeMonthlyWeekIdx]
+    : null;
+
+  // Per-week active row counts for the top week switcher tabs
+  const monthlyWeekRowCounts = useMemo(() => {
+    if (!isMonthlyAssessment) return [];
+    return source.weekBuckets.map((_, wi) => {
+      let count = 0;
+      for (const row of rows) {
+        const p = String(resolveReportCellValue(row, `w${wi}p`, { editedCells, aiRows: activeAiTableRows, fallback: row.weeks?.[wi]?.plan || "" }) || "").trim();
+        const d = String(resolveReportCellValue(row, `w${wi}d`, { editedCells, aiRows: activeAiTableRows, fallback: row.weeks?.[wi]?.done || "" }) || "").trim();
+        if (p || d) count += 1;
+      }
+      return count;
+    });
+  }, [isMonthlyAssessment, source.weekBuckets, rows, editedCells, activeAiTableRows]);
+
+  const monthlyVisibleSingleWeekRows = useMemo(() => {
+    if (!isMonthlyAssessment || activeMonthlyWeekIdx === null) return rows;
+    if (!monthlyOnlyActiveWeek) return rows;
+    return rows.filter((row) => {
+      const p = String(resolveReportCellValue(row, `w${activeMonthlyWeekIdx}p`, { editedCells, aiRows: activeAiTableRows, fallback: row.weeks?.[activeMonthlyWeekIdx]?.plan || "" }) || "").trim();
+      const d = String(resolveReportCellValue(row, `w${activeMonthlyWeekIdx}d`, { editedCells, aiRows: activeAiTableRows, fallback: row.weeks?.[activeMonthlyWeekIdx]?.done || "" }) || "").trim();
+      return Boolean(p || d);
+    });
+  }, [isMonthlyAssessment, activeMonthlyWeekIdx, monthlyOnlyActiveWeek, rows, editedCells, activeAiTableRows]);
+
+  const hasLongMonthlyWeekCells = useMemo(() => {
+    if (!isMonthlyAssessment || activeMonthlyWeekIdx === null) return false;
+    return monthlyVisibleSingleWeekRows.some((row) => {
+      const p = String(resolveReportCellValue(row, `w${activeMonthlyWeekIdx}p`, { editedCells, aiRows: activeAiTableRows, fallback: row.weeks?.[activeMonthlyWeekIdx]?.plan || "" }) || "");
+      const d = String(resolveReportCellValue(row, `w${activeMonthlyWeekIdx}d`, { editedCells, aiRows: activeAiTableRows, fallback: row.weeks?.[activeMonthlyWeekIdx]?.done || "" }) || "");
+      return p.length > 200 || p.split("\n").length > 6 || d.length > 200 || d.split("\n").length > 6;
+    });
+  }, [isMonthlyAssessment, activeMonthlyWeekIdx, monthlyVisibleSingleWeekRows, editedCells, activeAiTableRows]);
+
+  const allMonthlyRowsExpanded = rows.length > 0 && rows.every((r) => expandedMonthlyRowIds.has(r.id));
+
+  function toggleMonthlyRowExpand(rowId) {
+    setExpandedMonthlyRowIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowId)) next.delete(rowId);
+      else next.add(rowId);
+      return next;
+    });
+  }
+
+  function handleClickMonthlyWeekPill(rowId, weekIndex, isEmptyWeek) {
+    setExpandedMonthlyRowIds((prev) => {
+      const next = new Set(prev);
+      next.add(rowId);
+      return next;
+    });
+    setFocusedWeekByRow((prev) => ({ ...prev, [rowId]: weekIndex }));
+    if (isEmptyWeek) {
+      setShowEmptyWeeksByRow((prev) => ({ ...prev, [rowId]: true }));
+    }
+  }
+
+  function handleToggleExpandAllMonthlyRows() {
+    if (allMonthlyRowsExpanded) {
+      setExpandedMonthlyRowIds(new Set());
+    } else {
+      setExpandedMonthlyRowIds(new Set(rows.map((r) => r.id)));
+    }
+  }
 
   const renderPickerItem = (item, inProject) => {
     const checked = selectedIds.has(item.id);
@@ -1691,7 +1782,7 @@ export function ReportView({
                   <>
                     {isMobile ? (
                       <div className="mob-report-mode-bar">
-                        <span>横表预览（可左右滑动）</span>
+                        <span>表格预览</span>
                         <button
                           type="button"
                           className="btn btn-ghost btn-sm"
@@ -1702,101 +1793,420 @@ export function ReportView({
                         </button>
                       </div>
                     ) : null}
+
+                    {/* Monthly Week Switcher Bar: Overview + W1..W5 focused single-week tabs */}
+                    <div className="report-month-weekbar">
+                      <div className="report-month-week-tabs" role="tablist" aria-label="月报周次视图">
+                        <button
+                          type="button"
+                          role="tab"
+                          aria-selected={activeMonthlyWeekIdx === null}
+                          className={`report-month-week-tab ${activeMonthlyWeekIdx === null ? "active" : ""}`}
+                          onClick={() => setMonthlyWeekTab("overview")}
+                        >
+                          <span>整月概览</span>
+                          <span className="report-month-tab-badge tabular">{rows.length}</span>
+                        </button>
+                        {source.weekBuckets.map((b, wi) => {
+                          const cnt = monthlyWeekRowCounts[wi] || 0;
+                          const isActive = activeMonthlyWeekIdx === wi;
+                          return (
+                            <button
+                              key={b.index}
+                              type="button"
+                              role="tab"
+                              aria-selected={isActive}
+                              className={`report-month-week-tab ${isActive ? "active" : ""} ${cnt === 0 ? "is-empty" : ""}`}
+                              onClick={() => setMonthlyWeekTab(wi)}
+                            >
+                              <span>{b.label}</span>
+                              <span className="report-month-tab-range tabular">{b.shortRange}</span>
+                              <span className="report-month-tab-badge tabular">{cnt}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      <div className="report-month-week-actions">
+                        {activeMonthlyWeekIdx === null ? (
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm report-month-action-btn"
+                            onClick={handleToggleExpandAllMonthlyRows}
+                          >
+                            {allMonthlyRowsExpanded ? "全部收起明细" : "展开全部明细"}
+                          </button>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className={`btn btn-sm report-month-action-btn ${monthlyOnlyActiveWeek ? "btn-primary" : "btn-secondary"}`}
+                              onClick={() => setMonthlyOnlyActiveWeek((v) => !v)}
+                            >
+                              仅看本周有记录 ({monthlyWeekRowCounts[activeMonthlyWeekIdx] || 0}/{rows.length})
+                            </button>
+                            {hasLongMonthlyWeekCells ? (
+                              <button
+                                type="button"
+                                className="btn btn-secondary btn-sm report-month-action-btn"
+                                onClick={() => setExpandAllRows((v) => !v)}
+                              >
+                                {expandAllRows ? "折叠长内容" : "展开全部内容"}
+                              </button>
+                            ) : null}
+                          </>
+                        )}
+                      </div>
+                    </div>
+
                     <div className={`report-excel-wrap ${aiBusy ? "report-body-busy" : ""}`}>
-                    <table className="report-excel-table monthly-assessment">
-                      <thead>
-                        <tr>
-                          <th rowSpan={2} style={{ width: 44 }}>序号</th>
-                          <th rowSpan={2} style={{ width: 250 }}>工作内容及结果要求</th>
-                          <th rowSpan={2} style={{ width: 78 }}>开始时间</th>
-                          <th rowSpan={2} style={{ width: 78 }}>完成时间</th>
-                          <th rowSpan={2} style={{ width: 76 }}>责任人</th>
-                          <th rowSpan={2} style={{ width: 94 }}>组员</th>
-                          <th rowSpan={2} style={{ width: 54 }}>分值</th>
-                          {source.weekBuckets.map((b) => (
-                            <th key={b.index} colSpan={2} className="week-group">
-                              {b.label}（{b.shortRange}）
-                            </th>
-                          ))}
-                          <th rowSpan={2} className="score-col" style={{ width: 84 }}>自评 / 备注</th>
-                        </tr>
-                        <tr>
-                          {source.weekBuckets.map((b) => (
-                            <React.Fragment key={b.index}>
-                              <th style={{ width: 132 }}>工作计划</th>
-                              <th style={{ width: 132 }}>完成情况</th>
-                            </React.Fragment>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {rows.map((row, idx) => (
-                          <tr key={row.id}>
-                            <td className="report-excel-center tabular" style={{ color: "var(--ink-muted)" }}>{idx + 1}</td>
-                            <td>
-                              <div className="report-excel-cell-title">
-                                <span>{row.name}</span>
-                                {row.isProjectGroup ? (
-                                  <span className="badge badge-done">项目 · {row.subTaskCount}项</span>
-                                ) : row.tag ? (
-                                  <span className="badge badge-active">{row.tag}</span>
-                                ) : null}
-                              </div>
-                              <EditableCell
-                                className="report-excel-subtext"
-                                value={cellVal(row, "deliverables", row.deliverables)}
-                                onChange={(val) => handleCellChange(row.id, "deliverables", val)}
-                              />
-                            </td>
-                            <td className="report-excel-center tabular" style={{ whiteSpace: "nowrap" }}>{row.startLabel}</td>
-                            <td className="report-excel-center tabular" style={{ whiteSpace: "nowrap" }}>{row.endLabel}</td>
-                            <td className="report-excel-center" style={{ fontWeight: 500 }}>{row.owner}</td>
-                            <td className="report-excel-center report-excel-muted">{row.members}</td>
-                            <td className="report-excel-center tabular">
-                              <EditableCell
-                                value={cellVal(row, "score", row.score)}
-                                onChange={(val) => handleCellChange(row.id, "score", val)}
-                              />
-                            </td>
-                            {source.weekBuckets.map((b, wi) => (
-                              <React.Fragment key={b.index}>
-                                <td>
-                                  <EditableCell
-                                    value={cellVal(row, `w${wi}p`, row.weeks?.[wi]?.plan || "")}
-                                    onChange={(val) => handleCellChange(row.id, `w${wi}p`, val)}
-                                  />
+                      {activeMonthlyWeekIdx === null ? (
+                        <table className="report-excel-table monthly-overview-table">
+                          <colgroup>
+                            <col style={{ width: 46 }} />
+                            <col />
+                            <col style={{ width: 96 }} />
+                            <col style={{ width: 108 }} />
+                            <col style={{ width: 60 }} />
+                            <col style={{ width: 332 }} />
+                            <col style={{ width: 132 }} />
+                          </colgroup>
+                          <thead>
+                            <tr>
+                              <th>序号</th>
+                              <th className="col-left">工作内容及结果要求</th>
+                              <th>起止时间</th>
+                              <th>责任人 / 组员</th>
+                              <th>分值</th>
+                              <th className="col-left week-group">各周进展（点击展开明细）</th>
+                              <th className="score-col">自评 / 备注</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {rows.map((row, idx) => {
+                              const isExpanded = expandedMonthlyRowIds.has(row.id);
+                              const showEmptyWeeks = Boolean(showEmptyWeeksByRow[row.id]);
+                              const focusedWeekIdx = focusedWeekByRow[row.id];
+                              const weekSummaries = source.weekBuckets.map((b, wi) => {
+                                const plan = cellVal(row, `w${wi}p`, row.weeks?.[wi]?.plan || "");
+                                const done = cellVal(row, `w${wi}d`, row.weeks?.[wi]?.done || "");
+                                const hasPlan = Boolean(String(plan || "").trim());
+                                const hasDone = Boolean(String(done || "").trim());
+                                const hasData = hasPlan || hasDone;
+                                const count = Math.max(countWeekCellLines(plan), countWeekCellLines(done));
+                                const doneLooksFinished = hasDone && String(done).trim() !== "推进中";
+                                return { bucket: b, wi, plan, done, hasData, count, doneLooksFinished };
+                              });
+                              const activeWeeks = weekSummaries.filter((w) => w.hasData);
+                              const cardsToRender = (showEmptyWeeks || activeWeeks.length === 0) ? weekSummaries : activeWeeks;
+
+                              return (
+                                <React.Fragment key={row.id}>
+                                  <tr className={isExpanded ? "report-month-row-expanded" : ""}>
+                                    <td className="report-excel-center tabular" style={{ color: "var(--ink-muted)" }}>{idx + 1}</td>
+                                    <td>
+                                      <div className="report-excel-cell-title">
+                                        <span>{row.name}</span>
+                                        {row.isProjectGroup ? (
+                                          <span className="badge badge-done">项目 · {row.subTaskCount}项</span>
+                                        ) : row.tag ? (
+                                          <span className="badge badge-active">{row.tag}</span>
+                                        ) : null}
+                                      </div>
+                                      <EditableCell
+                                        className="report-excel-subtext"
+                                        collapsible
+                                        placeholder="补充结果要求…"
+                                        value={cellVal(row, "deliverables", row.deliverables)}
+                                        onChange={(val) => handleCellChange(row.id, "deliverables", val)}
+                                      />
+                                    </td>
+                                    <td className="report-excel-center report-excel-muted tabular">
+                                      <div className="report-excel-dates">
+                                        <span>{row.startLabel}</span>
+                                        {row.endLabel && row.endLabel !== row.startLabel ? (
+                                          <span className="report-excel-date-end">至 {row.endLabel}</span>
+                                        ) : null}
+                                      </div>
+                                    </td>
+                                    <td className="report-excel-people">
+                                      <div style={{ fontWeight: 500 }}>{row.owner}</div>
+                                      {row.members && row.members !== "—" ? (
+                                        <div className="report-excel-muted" style={{ marginTop: 3 }}>{row.members}</div>
+                                      ) : null}
+                                    </td>
+                                    <td className="report-excel-center tabular">
+                                      <EditableCell
+                                        placeholder="—"
+                                        value={cellVal(row, "score", row.score)}
+                                        onChange={(val) => handleCellChange(row.id, "score", val)}
+                                      />
+                                    </td>
+                                    <td>
+                                      <div className="report-month-pills-wrap">
+                                        <div className="report-month-pills">
+                                          {weekSummaries.map((w) => (
+                                            <button
+                                              key={w.wi}
+                                              type="button"
+                                              className={`report-month-pill ${w.hasData ? (w.doneLooksFinished ? "is-done" : "is-active") : "is-empty"} ${isExpanded && focusedWeekIdx === w.wi ? "is-selected" : ""}`}
+                                              onClick={() => handleClickMonthlyWeekPill(row.id, w.wi, !w.hasData)}
+                                            >
+                                              <span className="report-month-pill-wk">第{w.wi + 1}周</span>
+                                              <span className="report-month-pill-meta tabular">
+                                                {w.hasData ? (w.count > 0 ? `${w.count}条` : "有记录") : "空"}
+                                              </span>
+                                            </button>
+                                          ))}
+                                        </div>
+                                        <button
+                                          type="button"
+                                          className="report-month-row-toggle"
+                                          onClick={() => toggleMonthlyRowExpand(row.id)}
+                                        >
+                                          {isExpanded ? (
+                                            <>
+                                              <Icon.ChevronDown size={13} /> 收起周明细
+                                            </>
+                                          ) : (
+                                            <>
+                                              <Icon.ChevronRight size={13} />
+                                              {activeWeeks.length > 0
+                                                ? `展开 ${activeWeeks.length} 周明细`
+                                                : "展开补充周计划"}
+                                            </>
+                                          )}
+                                        </button>
+                                      </div>
+                                    </td>
+                                    <td>
+                                      <EditableCell
+                                        className={row.risk ? "report-excel-risk" : "report-excel-muted"}
+                                        placeholder="补充自评/备注…"
+                                        value={cellVal(row, "risk", row.risk)}
+                                        onChange={(val) => handleCellChange(row.id, "risk", val)}
+                                      />
+                                    </td>
+                                  </tr>
+
+                                  {isExpanded ? (
+                                    <tr className="report-month-expand-row">
+                                      <td colSpan={7}>
+                                        <div className="report-month-expand-panel">
+                                          <div className="report-month-expand-head">
+                                            <div className="report-month-expand-title">
+                                              <strong>{row.name}</strong>
+                                              <span className="report-excel-muted tabular">
+                                                本月 {activeWeeks.length}/{source.weekBuckets.length} 周有记录 · 点卡片内文字可直接微调
+                                              </span>
+                                            </div>
+                                            <div className="report-month-expand-actions">
+                                              {activeWeeks.length < source.weekBuckets.length && activeWeeks.length > 0 ? (
+                                                <button
+                                                  type="button"
+                                                  className="report-picker-link muted"
+                                                  onClick={() => setShowEmptyWeeksByRow((prev) => ({
+                                                    ...prev,
+                                                    [row.id]: !prev[row.id]
+                                                  }))}
+                                                >
+                                                  {showEmptyWeeks ? "隐藏空周" : `显示全部 ${source.weekBuckets.length} 周`}
+                                                </button>
+                                              ) : null}
+                                              <button
+                                                type="button"
+                                                className="report-picker-link"
+                                                onClick={() => toggleMonthlyRowExpand(row.id)}
+                                              >
+                                                收起
+                                              </button>
+                                            </div>
+                                          </div>
+
+                                          <div className="report-month-week-grid">
+                                            {cardsToRender.map((w) => (
+                                              <div
+                                                key={w.wi}
+                                                className={`report-month-week-card ${focusedWeekIdx === w.wi ? "is-focused" : ""} ${!w.hasData ? "is-empty" : ""}`}
+                                              >
+                                                <div className="report-month-week-card-head">
+                                                  <span className="report-month-week-card-title tabular">
+                                                    {w.bucket.label}
+                                                    <span className="report-month-week-card-range">（{w.bucket.shortRange}）</span>
+                                                  </span>
+                                                  <button
+                                                    type="button"
+                                                    className="report-month-jump-btn"
+                                                    onClick={() => setMonthlyWeekTab(w.wi)}
+                                                  >
+                                                    看本周全员 <Icon.ArrowRight size={11} />
+                                                  </button>
+                                                </div>
+                                                <div className="report-month-week-card-body">
+                                                  <div className="report-month-week-field">
+                                                    <div className="report-month-field-label plan">工作计划</div>
+                                                    <EditableCell
+                                                      className="report-excel-progress"
+                                                      collapsible
+                                                      placeholder="点击补充本周计划…"
+                                                      value={w.plan}
+                                                      onChange={(val) => handleCellChange(row.id, `w${w.wi}p`, val)}
+                                                    />
+                                                  </div>
+                                                  <div className="report-month-week-field">
+                                                    <div className="report-month-field-label done">完成情况</div>
+                                                    <EditableCell
+                                                      className="report-excel-progress"
+                                                      collapsible
+                                                      placeholder="点击补充完成情况…"
+                                                      value={w.done}
+                                                      onChange={(val) => handleCellChange(row.id, `w${w.wi}d`, val)}
+                                                    />
+                                                  </div>
+                                                </div>
+                                              </div>
+                                            ))}
+                                          </div>
+                                        </div>
+                                      </td>
+                                    </tr>
+                                  ) : null}
+                                </React.Fragment>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      ) : (
+                        <table className="report-excel-table monthly-single-week-table">
+                          <colgroup>
+                            <col style={{ width: 44 }} />
+                            <col style={{ width: 196 }} />
+                            <col style={{ width: 92 }} />
+                            <col style={{ width: 102 }} />
+                            <col style={{ width: 56 }} />
+                            <col />
+                            <col />
+                            <col style={{ width: 128 }} />
+                          </colgroup>
+                          <thead>
+                            <tr>
+                              <th>序号</th>
+                              <th className="col-left">工作内容及结果要求</th>
+                              <th>起止时间</th>
+                              <th>责任人 / 组员</th>
+                              <th>分值</th>
+                              <th className="col-left week-group">
+                                {activeMonthlyBucket.label}（{activeMonthlyBucket.shortRange}）· 工作计划
+                              </th>
+                              <th className="col-left week-group">
+                                {activeMonthlyBucket.label} · 完成情况
+                              </th>
+                              <th className="score-col">自评 / 备注</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {monthlyVisibleSingleWeekRows.length === 0 ? (
+                              <tr>
+                                <td colSpan={8} className="report-excel-center" style={{ padding: "32px 16px", color: "var(--ink-muted)" }}>
+                                  <div>{activeMonthlyBucket.label}暂无任务记录。</div>
+                                  <button
+                                    type="button"
+                                    className="btn btn-secondary btn-sm"
+                                    style={{ marginTop: 10 }}
+                                    onClick={() => setMonthlyOnlyActiveWeek(false)}
+                                  >
+                                    显示全部 {rows.length} 行（可直接补充本周计划）
+                                  </button>
                                 </td>
-                                <td>
-                                  <EditableCell
-                                    value={cellVal(row, `w${wi}d`, row.weeks?.[wi]?.done || "")}
-                                    onChange={(val) => handleCellChange(row.id, `w${wi}d`, val)}
-                                  />
-                                </td>
-                              </React.Fragment>
-                            ))}
-                            <td>
-                              <EditableCell
-                                className="report-excel-muted"
-                                value={cellVal(row, "risk", row.risk)}
-                                onChange={(val) => handleCellChange(row.id, "risk", val)}
-                              />
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                      <tfoot>
-                        <tr>
-                          <td colSpan={6} style={{ textAlign: "right" }}>合计</td>
-                          <td className="report-excel-center tabular">
-                            {monthlyTotalScore.hasValue ? monthlyTotalScore.total : "—"}
-                          </td>
-                          <td colSpan={source.weekBuckets.length * 2 + 1} style={{ fontWeight: 400, color: "var(--ink-muted)" }}>
-                            共 {rows.length} 项工作 · 导出 Excel (.xlsx) 后可直接补充考核分值与领导评语
-                          </td>
-                        </tr>
-                      </tfoot>
-                    </table>
-                  </div>
+                              </tr>
+                            ) : monthlyVisibleSingleWeekRows.map((row) => {
+                              const origIdx = rows.indexOf(row);
+                              const wp = cellVal(row, `w${activeMonthlyWeekIdx}p`, row.weeks?.[activeMonthlyWeekIdx]?.plan || "");
+                              const wd = cellVal(row, `w${activeMonthlyWeekIdx}d`, row.weeks?.[activeMonthlyWeekIdx]?.done || "");
+                              return (
+                                <tr key={row.id}>
+                                  <td className="report-excel-center tabular" style={{ color: "var(--ink-muted)" }}>{origIdx + 1}</td>
+                                  <td>
+                                    <div className="report-excel-cell-title">
+                                      <span>{row.name}</span>
+                                      {row.isProjectGroup ? (
+                                        <span className="badge badge-done">项目 · {row.subTaskCount}项</span>
+                                      ) : row.tag ? (
+                                        <span className="badge badge-active">{row.tag}</span>
+                                      ) : null}
+                                    </div>
+                                    <EditableCell
+                                      className="report-excel-subtext"
+                                      collapsible
+                                      forceExpanded={expandAllRows}
+                                      placeholder="补充结果要求…"
+                                      value={cellVal(row, "deliverables", row.deliverables)}
+                                      onChange={(val) => handleCellChange(row.id, "deliverables", val)}
+                                    />
+                                  </td>
+                                  <td className="report-excel-center report-excel-muted tabular">
+                                    <div className="report-excel-dates">
+                                      <span>{row.startLabel}</span>
+                                      {row.endLabel && row.endLabel !== row.startLabel ? (
+                                        <span className="report-excel-date-end">至 {row.endLabel}</span>
+                                      ) : null}
+                                    </div>
+                                  </td>
+                                  <td className="report-excel-people">
+                                    <div style={{ fontWeight: 500 }}>{row.owner}</div>
+                                    {row.members && row.members !== "—" ? (
+                                      <div className="report-excel-muted" style={{ marginTop: 3 }}>{row.members}</div>
+                                    ) : null}
+                                  </td>
+                                  <td className="report-excel-center tabular">
+                                    <EditableCell
+                                      placeholder="—"
+                                      value={cellVal(row, "score", row.score)}
+                                      onChange={(val) => handleCellChange(row.id, "score", val)}
+                                    />
+                                  </td>
+                                  <td>
+                                    <EditableCell
+                                      className="report-excel-progress"
+                                      collapsible
+                                      forceExpanded={expandAllRows}
+                                      placeholder="点击补充本周计划…"
+                                      value={wp}
+                                      onChange={(val) => handleCellChange(row.id, `w${activeMonthlyWeekIdx}p`, val)}
+                                    />
+                                  </td>
+                                  <td>
+                                    <EditableCell
+                                      className="report-excel-progress"
+                                      collapsible
+                                      forceExpanded={expandAllRows}
+                                      placeholder="点击补充完成情况…"
+                                      value={wd}
+                                      onChange={(val) => handleCellChange(row.id, `w${activeMonthlyWeekIdx}d`, val)}
+                                    />
+                                  </td>
+                                  <td>
+                                    <EditableCell
+                                      className={row.risk ? "report-excel-risk" : "report-excel-muted"}
+                                      placeholder="补充自评/备注…"
+                                      value={cellVal(row, "risk", row.risk)}
+                                      onChange={(val) => handleCellChange(row.id, "risk", val)}
+                                    />
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+                    <div className="report-excel-footer tabular">
+                      <span>
+                        合计分值：<strong>{monthlyTotalScore.hasValue ? monthlyTotalScore.total : "—"}</strong>
+                        {" · "}共 {rows.length} 项工作 · 导出 Excel / 复制到 WPS 自动输出完整 {7 + source.weekBuckets.length * 2 + 1} 列月报考核表
+                      </span>
+                      <span>点击文字可直接微调</span>
+                    </div>
                   </>
                 ) : (
                   <>

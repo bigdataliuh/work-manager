@@ -3790,6 +3790,357 @@ textarea:focus-visible,
   min-width: 1040px;
 }
 
+.report-excel-table.monthly-overview-table {
+  table-layout: fixed;
+  min-width: 920px;
+}
+
+.report-excel-table.monthly-single-week-table {
+  table-layout: fixed;
+  min-width: 1020px;
+}
+
+.report-month-weekbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  padding: 9px 16px;
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.report-month-week-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.report-month-week-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.report-month-week-tab:hover {
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.report-month-week-tab.is-empty {
+  opacity: 0.68;
+}
+
+.report-month-week-tab.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+  opacity: 1;
+}
+
+.report-month-tab-range {
+  font-size: 11px;
+  color: var(--ink-muted);
+  font-weight: 400;
+}
+
+.report-month-week-tab.active .report-month-tab-range {
+  color: var(--accent);
+  opacity: 0.85;
+}
+
+.report-month-tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--surface-subtle);
+  color: var(--ink-muted);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.report-month-week-tab.active .report-month-tab-badge {
+  background: var(--accent);
+  color: #fff;
+}
+
+.report-month-week-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.report-month-action-btn {
+  height: 28px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.report-month-pills-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 7px;
+}
+
+.report-month-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.report-month-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  line-height: 1.4;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.report-month-pill:hover {
+  border-color: var(--accent);
+}
+
+.report-month-pill.is-done {
+  background: var(--success-soft);
+  border-color: transparent;
+  color: var(--success-text);
+}
+
+.report-month-pill.is-active {
+  background: var(--accent-soft);
+  border-color: transparent;
+  color: var(--accent);
+}
+
+.report-month-pill.is-empty {
+  background: transparent;
+  border-style: dashed;
+  border-color: var(--border);
+  color: var(--ink-muted);
+  opacity: 0.72;
+}
+
+.report-month-pill.is-empty:hover {
+  opacity: 1;
+}
+
+.report-month-pill.is-selected {
+  border-style: solid;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1.5px var(--accent-soft);
+}
+
+.report-month-pill-wk {
+  font-weight: 600;
+}
+
+.report-month-pill-meta {
+  font-size: 11px;
+  opacity: 0.88;
+}
+
+.report-month-row-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.report-month-row-toggle:hover {
+  text-decoration: underline;
+}
+
+.report-excel-table tbody tr.report-month-row-expanded {
+  --row-bg: var(--today-col);
+}
+
+.report-excel-table tbody tr.report-month-expand-row,
+.report-excel-table tbody tr.report-month-expand-row:hover {
+  --row-bg: var(--surface-subtle);
+}
+
+.report-excel-table tbody tr.report-month-expand-row td {
+  padding: 0;
+  border-top: 1px dashed var(--border);
+}
+
+.report-month-expand-panel {
+  padding: 12px 16px 14px;
+  background: var(--surface-subtle);
+  border-left: 3px solid var(--accent);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.report-month-expand-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 14px;
+}
+
+.report-month-expand-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  font-size: 13px;
+  color: var(--ink-primary);
+}
+
+.report-month-expand-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.report-month-week-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 12px;
+}
+
+.report-month-week-card {
+  --row-bg: var(--surface);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.report-month-week-card.is-focused {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+.report-month-week-card.is-empty {
+  border-style: dashed;
+}
+
+.report-month-week-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.report-month-week-card.is-empty .report-month-week-card-head {
+  background: var(--surface-subtle);
+}
+
+.report-month-week-card-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--accent);
+}
+
+.report-month-week-card.is-empty .report-month-week-card-title {
+  color: var(--ink-secondary);
+}
+
+.report-month-week-card-range {
+  font-weight: 400;
+  font-size: 11.5px;
+  opacity: 0.85;
+}
+
+.report-month-jump-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.report-month-jump-btn:hover {
+  background: var(--surface);
+  border-color: var(--border);
+}
+
+.report-month-week-card-body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.report-month-week-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.report-month-week-field + .report-month-week-field {
+  padding-top: 9px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.report-month-field-label {
+  display: inline-flex;
+  align-self: flex-start;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.report-month-field-label.plan {
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
+}
+
+.report-month-field-label.done {
+  background: var(--success-soft);
+  color: var(--success-text);
+}
+
 .report-excel-table th,
 .report-excel-table td {
   border-top: 1px solid var(--border);
@@ -3968,6 +4319,11 @@ textarea:focus-visible,
 .report-excel-editable:empty:hover::before,
 .report-excel-editable:empty:focus::before {
   opacity: 0.72;
+}
+
+.report-month-week-field .report-excel-editable:empty::before,
+.monthly-single-week-table .report-excel-progress:empty::before {
+  opacity: 0.55;
 }
 
 .report-excel-cell-toolbar {
