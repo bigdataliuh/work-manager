@@ -1062,7 +1062,8 @@ ${refineNote ? `${refineNote}\n` : ""}${scopeGuidance}
 ${formatRule}
 JSON 格式要求：
 1. 严格输出合法 JSON 对象，字符串内的换行使用单个标准 JSON 换行转义，绝对不要双重转义成 "\\\\n"。
-2. JSON 结构如下：
+2. 篇幅控制：${isAggregate ? "多人/部门汇总请高度浓缩合并同类项，正文控制在 800~1500 字以内，切忌逐条流水账照搬导致输出被截断；" : ""}文中引用名称请优先使用中文引号「」或『』，避免在 JSON 字符串内直接输出未转义的英文双引号 "。
+3. JSON 结构如下：
 {
   "polishedText": "完整可直接复制或发群聊的纯中文汇报文本（不含任何 Markdown 符号）",
   "highlights": ["核心亮点1", "核心亮点2"],
@@ -1071,15 +1072,106 @@ JSON 格式要求：
 }`;
 }
 
+function unescapeLooseJsonString(raw) {
+  return String(raw || "")
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\\r/g, "\n")
+    .replace(/\\t/g, "  ")
+    .replace(/\\"/g, "\"")
+    .replace(/\\\\/g, "\\")
+    .trim();
+}
+
+function tryExtractStringArray(text, key) {
+  const re = new RegExp(`"${key}"\\s*:\\s*(\\[[\\s\\S]*?\\])`);
+  const m = re.exec(text);
+  if (!m) return [];
+  try {
+    const arr = JSON.parse(m[1]);
+    return Array.isArray(arr) ? arr.map((s) => String(s || "").trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Tolerant extractor for aiPolishReport LLM output:
+ * 1. Standard strict JSON via extractJsonFromText
+ * 2. Resilient field recovery when JSON fails due to unescaped ASCII quotes (e.g. "大报恩寺"智能馆长)
+ *    or literal newlines inside polishedText
+ * 3. Optional plain-text fallback when the model returns clean prose without a JSON wrapper
+ */
+export function extractPolishedReportPayload(rawContent, { allowPlainText = false } = {}) {
+  const stripped = String(rawContent || "")
+    .replace(/^\uFEFF/, "")
+    .replace(/<think>[\s\S]*?<\/think>/gi, "")
+    .replace(/^```(?:json|text|markdown)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!stripped) return null;
+
+  const strict = extractJsonFromText(stripped);
+  if (strict && typeof strict.polishedText === "string" && strict.polishedText.trim()) {
+    return {
+      polishedText: strict.polishedText,
+      highlights: Array.isArray(strict.highlights) ? strict.highlights : [],
+      risks: Array.isArray(strict.risks) ? strict.risks : [],
+      nextSuggestions: Array.isArray(strict.nextSuggestions) ? strict.nextSuggestions : []
+    };
+  }
+
+  const keyMatch = /"polishedText"\s*:\s*"/.exec(stripped);
+  if (keyMatch) {
+    const bodyStart = keyMatch.index + keyMatch[0].length;
+    const afterStart = stripped.slice(bodyStart);
+    const nextFieldMatch = /"\s*,\s*"(?:highlights|risks|nextSuggestions)"\s*:/.exec(afterStart);
+    let rawBody = "";
+    if (nextFieldMatch) {
+      rawBody = afterStart.slice(0, nextFieldMatch.index);
+    } else {
+      const endBrace = /"\s*\}\s*$/.exec(afterStart);
+      if (endBrace) rawBody = afterStart.slice(0, endBrace.index);
+    }
+    const recovered = unescapeLooseJsonString(rawBody);
+    if (recovered) {
+      return {
+        polishedText: recovered,
+        highlights: tryExtractStringArray(stripped, "highlights"),
+        risks: tryExtractStringArray(stripped, "risks"),
+        nextSuggestions: tryExtractStringArray(stripped, "nextSuggestions")
+      };
+    }
+  }
+
+  if (
+    allowPlainText &&
+    !stripped.startsWith("{") &&
+    !stripped.startsWith("[") &&
+    !/"polishedText"/.test(stripped) &&
+    stripped.length >= 20
+  ) {
+    return {
+      polishedText: stripped,
+      highlights: [],
+      risks: [],
+      nextSuggestions: []
+    };
+  }
+
+  return null;
+}
+
 export async function aiPolishReport(user, { rawReport, mode = "weekly", style = "executive", format = "chat", scope = "", scopeLabel = "个人", refine = "" }, { signal = null } = {}) {
   const cleanRaw = String(rawReport || "").trim();
-  if (!cleanRaw || cleanRaw.length > 16000) {
-    throw Object.assign(new Error("汇报原文不能为空且不超过 16000 字"), { code: "INVALID_INPUT" });
+  if (!cleanRaw || cleanRaw.length > 30000) {
+    throw Object.assign(new Error("汇报原文不能为空且不超过 30000 字"), { code: "INVALID_INPUT" });
   }
 
   const systemPrompt = buildReportPolishSystemPrompt({ mode, style, format, scope, scopeLabel, refine });
   const started = Date.now();
   const totalBudgetMs = 105000;
+  const maxTokens = cleanRaw.length > 4000 ? 4500 : 3200;
 
   let result = await callChatCompletion({
     userId: user.id,
@@ -1087,28 +1179,45 @@ export async function aiPolishReport(user, { rawReport, mode = "weekly", style =
     systemPrompt,
     userPrompt: cleanRaw,
     expectJson: true,
-    maxTokens: 2500,
+    maxTokens,
     timeoutMs: AI_REPORT_TIMEOUT_MS,
     signal
   });
 
-  let parsed = extractJsonFromText(result.content);
+  let parsed = result.finishReason === "length"
+    ? null
+    : extractPolishedReportPayload(result.content, { allowPlainText: false });
+
   const remaining = totalBudgetMs - (Date.now() - started);
   if (!parsed?.polishedText && remaining > 15000 && !signal?.aborted) {
+    const retryHint = result.finishReason === "length"
+      ? "\n\n重要补充：原稿条目较多，请务必进一步高度浓缩合并，将 polishedText 正文严格控制在 1000 字以内，确保 JSON 完整闭合，且正文内用「」代替英文双引号。"
+      : "\n\n重要补充：请严格输出完整闭合的 JSON 对象，正文内用「」代替英文双引号。";
+    console.warn(
+      `[ai] polish_report retry model=${result.model} finish=${result.finishReason || "unknown"} rawLen=${cleanRaw.length} outLen=${String(result.content || "").length}`
+    );
     result = await callChatCompletion({
       userId: user.id,
       feature: "polish_report",
-      systemPrompt,
+      systemPrompt: `${systemPrompt}${retryHint}`,
       userPrompt: cleanRaw,
       expectJson: false,
       temperature: 0.1,
-      maxTokens: 2500,
+      maxTokens: 4500,
       timeoutMs: remaining,
       signal
     });
-    parsed = extractJsonFromText(result.content);
+    parsed = extractPolishedReportPayload(result.content, { allowPlainText: result.finishReason !== "length" });
   }
-  if (!parsed?.polishedText) throw Object.assign(new Error("AI 润色结果格式异常，请重试"), { code: "AI_PARSE_ERROR" });
+  if (!parsed?.polishedText) {
+    console.warn(
+      `[ai] polish_report parse failed model=${result.model} finish=${result.finishReason || "unknown"} rawLen=${cleanRaw.length} outLen=${String(result.content || "").length}`
+    );
+    const msg = result.finishReason === "length"
+      ? "汇报内容过长导致 AI 输出被截断，建议取消勾选部分事项或先点「更精简」后重试"
+      : "AI 润色结果格式异常，请重试";
+    throw Object.assign(new Error(msg), { code: "AI_PARSE_ERROR" });
+  }
 
   return {
     model: result.model,
@@ -1290,7 +1399,7 @@ export async function aiPolishReportTable(user, {
           userPrompt,
           expectJson,
           temperature,
-          maxTokens: 2200,
+          maxTokens: 3600,
           bypassLimit: true,
           timeoutMs: Math.min(AI_TABLE_BATCH_TIMEOUT_MS, remaining),
           modelTier: "fast",

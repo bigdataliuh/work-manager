@@ -16,6 +16,7 @@ import {
   buildReportPolishSystemPrompt,
   compactTableRowsForAi,
   extractJsonFromText,
+  extractPolishedReportPayload,
   resolveModelForTier,
   validateSafeAiBaseUrl
 } from "../server/ai-service.js";
@@ -2055,5 +2056,33 @@ describe("V3.1 audit regression suite — security, sync, dates, mentions, and N
     // Guard against duplicate recovery or missing IDs
     assert.throws(() => mergeSingleTaskFromSnapshot(liveState, snapshotState, "other_task"), /已在工作台中/);
     assert.throws(() => mergeSingleTaskFromSnapshot(liveState, snapshotState, "nonexistent_id"), /未找到指定任务/);
+  });
+
+  test("extractPolishedReportPayload recovers unescaped quotes, raw newlines, and plain-text fallbacks while rejecting truncated JSON", () => {
+    // 1. Unescaped ASCII quotes inside polishedText (e.g. "大报恩寺"智能馆长) + raw newlines
+    const brokenQuotes = `{
+  "polishedText": "数智拓展工作周报
+1. "大报恩寺"智能馆长：完成20点位采集
+2. AI视听平台：完成合同归档",
+  "highlights": ["完成20点位采集"],
+  "risks": [],
+  "nextSuggestions": ["推进下周验收"]
+}`;
+    const recovered = extractPolishedReportPayload(brokenQuotes);
+    assert.ok(recovered);
+    assert.match(recovered.polishedText, /"大报恩寺"智能馆长/);
+    assert.deepEqual(recovered.highlights, ["完成20点位采集"]);
+    assert.deepEqual(recovered.nextSuggestions, ["推进下周验收"]);
+
+    // 2. Truncated JSON mid-string must return null (so retry triggers instead of returning half-cut text)
+    const truncated = `{"polishedText": "数智拓展工作周报\\n1. 正在输出到一半就被截断`;
+    assert.equal(extractPolishedReportPayload(truncated, { allowPlainText: true }), null);
+
+    // 3. Clean plain-text report without JSON wrapper is accepted when allowPlainText=true
+    const plainReport = "数智拓展工作周报（第52周）\n【本周已完成】\n1. AI视听平台完成合同归档与验收。";
+    assert.equal(extractPolishedReportPayload(plainReport, { allowPlainText: false }), null);
+    const plainRecovered = extractPolishedReportPayload(plainReport, { allowPlainText: true });
+    assert.ok(plainRecovered);
+    assert.match(plainRecovered.polishedText, /AI视听平台完成合同归档与验收/);
   });
 });
