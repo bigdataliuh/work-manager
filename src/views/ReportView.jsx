@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { dateKey, getMonday, getMonthBounds, shiftDayKey } from "../data.js";
 import {
   buildPersonalReportSource,
@@ -62,32 +62,66 @@ function pickSmartWebhookId(list, { scope, departmentId, projectId }) {
 }
 
 /**
- * Inline editable table cell with zero cursor-jump (Chinese IME safe) and clean SSR rendering.
+ * Inline editable table cell with zero cursor-jump (Chinese IME safe),
+ * optional vertical clamping for long multi-line cells, and clean SSR rendering.
  */
-function EditableCell({ value, className = "", placeholder = "", onChange }) {
+function EditableCell({
+  value,
+  className = "",
+  placeholder = "",
+  collapsible = false,
+  forceExpanded = false,
+  onChange
+}) {
   const ref = useRef(null);
   const text = String(value ?? "");
   const initialRef = useRef(text);
   const composingRef = useRef(false);
+  const [expanded, setExpanded] = useState(false);
+  const [overflows, setOverflows] = useState(false);
 
-  useEffect(() => {
+  const isExpanded = !collapsible || forceExpanded || expanded;
+  const lineCount = useMemo(() => {
+    if (!collapsible || !text) return 0;
+    return text.split("\n").filter((l) => l.trim()).length;
+  }, [collapsible, text]);
+
+  useLayoutEffect(() => {
     const el = ref.current;
-    if (!el) return;
-    if (typeof document !== "undefined" && document.activeElement === el) return;
-    if (el.innerText !== text) {
+    if (!el) return undefined;
+    if (!(typeof document !== "undefined" && document.activeElement === el) && el.innerText !== text) {
       el.innerText = text;
     }
-  }, [text]);
 
-  return (
+    if (!collapsible) {
+      setOverflows(false);
+      return undefined;
+    }
+
+    const measure = () => {
+      // Threshold 236px (slightly above 216px clamp) avoids toggling for a tiny overflow
+      setOverflows(el.scrollHeight > 236);
+    };
+
+    measure();
+    if (typeof ResizeObserver === "undefined") return undefined;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [collapsible, text, isExpanded]);
+
+  const editableNode = (
     <div
       ref={ref}
-      className={`report-excel-editable ${className}`}
+      className={`report-excel-editable ${className} ${collapsible && overflows && !isExpanded ? "is-clamped" : ""}`}
       contentEditable
       suppressContentEditableWarning
       role="textbox"
       aria-multiline="true"
       data-placeholder={placeholder}
+      onFocus={() => {
+        if (collapsible && overflows && !expanded) setExpanded(true);
+      }}
       onCompositionStart={() => {
         composingRef.current = true;
       }}
@@ -116,6 +150,27 @@ function EditableCell({ value, className = "", placeholder = "", onChange }) {
       }}
     >
       {initialRef.current}
+    </div>
+  );
+
+  if (!collapsible) return editableNode;
+
+  return (
+    <div className="report-excel-collapsible">
+      <div className={`report-excel-clip-wrap ${overflows && !isExpanded ? "is-clamped" : ""}`}>
+        {editableNode}
+      </div>
+      {overflows && !forceExpanded ? (
+        <button
+          type="button"
+          className="report-excel-expand-btn"
+          onClick={() => setExpanded((v) => !v)}
+        >
+          {isExpanded
+            ? "收起"
+            : (lineCount > 1 ? `展开全部（共 ${lineCount} 条）` : "展开全部")}
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -168,6 +223,7 @@ export function ReportView({
   const [excelLayout, setExcelLayout] = useState("assessment"); // "assessment" | "standard" (monthly only)
   const [tone, setTone] = useState("chat"); // "chat" | "formal" | "exec"
   const [sidebarOpen, setSidebarOpen] = useState(() => !(typeof window !== "undefined" && window.innerWidth <= 768));
+  const [expandAllRows, setExpandAllRows] = useState(false);
 
   // Selection & inline edit overrides (automatically reset when scope/period changes)
   const [excludedIds, setExcludedIds] = useState(() => new Set());
@@ -765,6 +821,38 @@ export function ReportView({
     fallback
   });
 
+  const hasAnyNextPlan = useMemo(() => rows.some((row) => {
+    const val = String(resolveReportCellValue(row, "next", {
+      editedCells,
+      aiRows: activeAiTableRows,
+      fallback: row.nextText
+    }) || "").trim();
+    return val !== "" && val !== "—";
+  }), [rows, editedCells, activeAiTableRows]);
+
+  const hasAnyRisk = useMemo(() => rows.some((row) => {
+    const val = String(resolveReportCellValue(row, "risk", {
+      editedCells,
+      aiRows: activeAiTableRows,
+      fallback: row.risk
+    }) || "").trim();
+    return val !== "" && val !== "—";
+  }), [rows, editedCells, activeAiTableRows]);
+
+  const hasLongStandardCells = useMemo(() => rows.some((row) => {
+    const prog = String(resolveReportCellValue(row, "progress", {
+      editedCells,
+      aiRows: activeAiTableRows,
+      fallback: row.progressText
+    }) || "");
+    const next = String(resolveReportCellValue(row, "next", {
+      editedCells,
+      aiRows: activeAiTableRows,
+      fallback: row.nextText
+    }) || "");
+    return prog.length > 220 || prog.split("\n").length > 6 || next.length > 220 || next.split("\n").length > 6;
+  }), [rows, editedCells, activeAiTableRows]);
+
   const renderPickerItem = (item, inProject) => {
     const checked = selectedIds.has(item.id);
     return (
@@ -804,7 +892,7 @@ export function ReportView({
 
   return (
     <div className="stage-scroll">
-      <div className="stage-container">
+      <div className="stage-container report-stage">
         <div className="report-shell">
           {/* Top Compact Control Bar */}
           <div className="card report-topbar-card">
@@ -918,7 +1006,7 @@ export function ReportView({
                     </button>
                     <CustomWeekPicker
                       variant="compact"
-                      style={{ width: 172 }}
+                      style={{ width: 204 }}
                       value={selectedMonday}
                       onChange={setSelectedMonday}
                     />
@@ -1260,6 +1348,16 @@ export function ReportView({
                         简明表
                       </button>
                     </div>
+                  ) : null}
+
+                  {viewMode === "excel" && !isMonthlyAssessment && !isMobile && hasLongStandardCells ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary report-subbar-btn"
+                      onClick={() => setExpandAllRows((v) => !v)}
+                    >
+                      {expandAllRows ? "折叠长内容" : "展开全部内容"}
+                    </button>
                   ) : null}
 
                   {viewMode === "text" ? (
@@ -1714,15 +1812,24 @@ export function ReportView({
                     ) : null}
                     <div className={`report-excel-wrap ${aiBusy ? "report-body-busy" : ""}`}>
                       <table className="report-excel-table standard-table">
+                      <colgroup>
+                        <col style={{ width: 44 }} />
+                        <col style={{ width: 172 }} />
+                        <col style={{ width: 106 }} />
+                        <col style={{ width: 96 }} />
+                        <col />
+                        <col style={{ width: hasAnyNextPlan ? 204 : 104 }} />
+                        <col style={{ width: hasAnyRisk ? 136 : 96 }} />
+                      </colgroup>
                       <thead>
                         <tr>
-                          <th style={{ width: 46 }}>序号</th>
-                          <th style={{ width: 220 }}>项目 / 工作事项</th>
-                          <th style={{ width: 112 }}>责任人 / 组员</th>
-                          <th style={{ width: 96 }}>起止时间</th>
-                          <th>{mode === "daily" ? "今日进展与完成情况" : mode === "monthly" ? "本月进展与完成情况" : "本周进展与完成情况"}</th>
-                          <th style={{ width: 230 }}>{mode === "daily" ? "明日计划" : mode === "monthly" ? "下月计划" : "下周计划"}</th>
-                          <th style={{ width: 136 }}>状态 / 风险备注</th>
+                          <th>序号</th>
+                          <th className="col-left">项目 / 工作事项</th>
+                          <th>责任人 / 组员</th>
+                          <th>起止时间</th>
+                          <th className="col-left">{mode === "daily" ? "今日进展与完成情况" : mode === "monthly" ? "本月进展与完成情况" : "本周进展与完成情况"}</th>
+                          <th className="col-left">{mode === "daily" ? "明日计划" : mode === "monthly" ? "下月计划" : "下周计划"}</th>
+                          <th>状态 / 风险备注</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1735,7 +1842,7 @@ export function ReportView({
                                 value={cellVal(row, "name", row.name)}
                                 onChange={(val) => handleCellChange(row.id, "name", val)}
                               />
-                              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 5 }}>
+                              <div style={{ display: "flex", flexWrap: "wrap", gap: 4, marginTop: 6 }}>
                                 <span className={`badge ${row.isProjectGroup ? "badge-done" : "badge-neutral"}`}>
                                   {row.isProjectGroup ? `项目 · 含 ${row.subTaskCount} 项` : row.category}
                                 </span>
@@ -1744,39 +1851,45 @@ export function ReportView({
                                 ) : null}
                               </div>
                             </td>
-                            <td>
+                            <td className="report-excel-people">
                               <div style={{ fontWeight: 500 }}>{row.owner}</div>
                               {row.members && row.members !== "—" ? (
-                                <div className="report-excel-muted" style={{ marginTop: 2 }}>{row.members}</div>
+                                <div className="report-excel-muted" style={{ marginTop: 3 }}>{row.members}</div>
                               ) : null}
                             </td>
-                            <td className="report-excel-center report-excel-muted tabular" style={{ whiteSpace: "nowrap" }}>
-                              {row.startLabel}
-                              {row.endLabel && row.endLabel !== row.startLabel ? (
-                                <>
-                                  <br />~ {row.endLabel}
-                                </>
-                              ) : null}
+                            <td className="report-excel-center report-excel-muted tabular">
+                              <div className="report-excel-dates">
+                                <span>{row.startLabel}</span>
+                                {row.endLabel && row.endLabel !== row.startLabel ? (
+                                  <span className="report-excel-date-end">至 {row.endLabel}</span>
+                                ) : null}
+                              </div>
                             </td>
                             <td>
                               <EditableCell
+                                className="report-excel-progress"
+                                collapsible
+                                forceExpanded={expandAllRows}
                                 value={cellVal(row, "progress", row.progressText)}
                                 onChange={(val) => handleCellChange(row.id, "progress", val)}
                               />
                             </td>
                             <td>
                               <EditableCell
-                                className="report-excel-muted"
+                                className="report-excel-muted report-excel-next"
+                                collapsible
+                                forceExpanded={expandAllRows}
                                 value={cellVal(row, "next", row.nextText)}
                                 onChange={(val) => handleCellChange(row.id, "next", val)}
                               />
                             </td>
-                            <td>
+                            <td className="report-excel-status-cell">
                               <span className={`badge ${row.status === "已完成" ? "badge-done" : row.status === "推进中" ? "badge-active" : "badge-neutral"}`}>
                                 {row.status}
                               </span>
                               <EditableCell
-                                className={row.risk ? "report-excel-risk" : "report-excel-muted"}
+                                className={row.risk ? "report-excel-risk" : "report-excel-muted report-excel-risk-empty"}
+                                placeholder="补充备注…"
                                 value={cellVal(row, "risk", row.risk)}
                                 onChange={(val) => handleCellChange(row.id, "risk", val)}
                               />
@@ -1786,7 +1899,7 @@ export function ReportView({
                       </tbody>
                     </table>
                     </div>
-                    <div className="report-text-footer tabular">
+                    <div className="report-excel-footer tabular">
                       <span>点击表格内文字可直接微调，导出与复制保留修改</span>
                       <span>共 {rows.length} 行</span>
                     </div>
